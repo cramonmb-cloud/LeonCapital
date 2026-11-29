@@ -1363,96 +1363,140 @@ export async function accumulateAssumedPaymentsAction(
     overdueAbonos?: { loanId: string; amount: number; gestor?: string }[]
 ) {
     try {
-        const [plansSnap, clientsSnap] = await Promise.all([
+        const [plansSnap, clientsSnap, configSnap] = await Promise.all([
             getDocs(collection(db, 'loanPlans')),
-            getDocs(collection(db, 'clients'))
+            getDocs(collection(db, 'clients')),
+            getDoc(doc(db, 'config', 'main'))
         ]);
         const loanPlans = plansSnap.docs.map(d => ({ id: d.id, ...d.data() } as LoanPlan));
         const clients = clientsSnap.docs.map(d => ({ id: d.id, ...d.data() } as Client));
+        const penaltyThreshold = getExtraWeekThreshold(configSnap.data() as AppConfig | undefined);
 
         let totalAccumulated = 0;
         let count = 0;
         let overdueCount = 0;
 
-        await runTransaction(db, async (transaction) => {
-            const walletRef = doc(db, 'wallet', 'main');
-            
-            const loanSnapshots = await Promise.all(
-                loanIds.map(id => transaction.get(doc(db, 'loans', id)))
-            );
-            const configSnap = await transaction.get(doc(db, 'config', 'main'));
-            const penaltyThreshold = getExtraWeekThreshold(configSnap.data() as AppConfig | undefined);
+        const mexicoNow = getMexicoNow();
+        const referenceDate = cutoffDateStr ? getSaturdayOfWeek(parseLocalDate(cutoffDateStr)) : mexicoNow;
 
-            const updateOps: { ref: any, data: any }[] = [];
-            const txOps: any[] = [];
+        // Particionar loanIds en bloques seguros (CHUNK_SIZE = 40) para garantizar
+        // que no se exceda el límite de 500 operaciones por transacción de Firestore
+        const CHUNK_SIZE = 40;
+        const chunks: string[][] = [];
+        for (let i = 0; i < loanIds.length; i += CHUNK_SIZE) {
+            chunks.push(loanIds.slice(i, i + CHUNK_SIZE));
+        }
 
-            const mexicoNow = getMexicoNow();
-            const referenceDate = cutoffDateStr ? getSaturdayOfWeek(parseLocalDate(cutoffDateStr)) : mexicoNow;
+        // Si loanIds está vacío pero vienen overdueAbonos (ej. abonos individuales de cartera vencida)
+        if (chunks.length === 0 && (overdueAbonos || []).length > 0) {
+            chunks.push([]);
+        }
 
-            for (const loanSnap of loanSnapshots) {
-                if (!loanSnap.exists()) continue;
+        for (let chunkIdx = 0; chunkIdx < chunks.length; chunkIdx++) {
+            const chunk = chunks[chunkIdx];
+            // Procesar los overdueAbonos en el último chunk (o único chunk)
+            const chunkOverdue = (chunkIdx === chunks.length - 1) ? (overdueAbonos || []) : [];
 
-                const loan = loanSnap.data() as Loan;
-                const plan = loanPlans.find(p => p.id === loan.loanPlanId);
-                if (!plan) continue;
-
-                const client = clients.find(c => c.id === loan.clientId);
-                const weeklyPayment = (loan.amount / 1000) * plan.weeklyPaymentRate;
-                const loanStartDate = parseFirestoreDate(loan.startDate);
-                const loanStartSat = getSaturdayOfWeek(loanStartDate);
+            await runTransaction(db, async (transaction) => {
+                const walletRef = doc(db, 'wallet', 'main');
                 
-                // Si se especificó fecha de corte, ignorar préstamos con fecha de inicio posterior a esa fecha
-                if (cutoffDateStr && loanStartSat.getTime() > referenceDate.getTime()) {
-                    continue;
-                }
+                const loanSnapshots = chunk.length > 0 
+                    ? await Promise.all(chunk.map(id => transaction.get(doc(db, 'loans', id))))
+                    : [];
 
-                // La semana hasta la cual se debe llenar se calcula en base a la fecha de referencia elegida,
-                // garantizando que NUNCA se adelanten pagos de semanas futuras a la semana en curso real
-                const realCurrentLoanWeek = getCurrentLoanWeekNumber(loanStartDate, mexicoNow);
-                const targetLoanWeek = getCurrentLoanWeekNumber(loanStartDate, referenceDate);
-                const currentWeekToFill = Math.max(0, Math.min(targetLoanWeek, realCurrentLoanWeek, plan.termInWeeks));
-                
-                const currentPayments = loan.payments || [];
-                let hasChanges = false;
-                const newPayments = currentPayments.map(p => {
-                    const weekSatMs = loanStartSat.getTime() + (p.weekNumber * 7 * 24 * 3600 * 1000);
-                    const pCollectionDate = p.date ? parseLocalDate(p.date) : (p.registeredWeekDate ? parseLocalDate(p.registeredWeekDate) : null);
-                    const regTime = pCollectionDate ? getSaturdayOfWeek(pCollectionDate).getTime() : weekSatMs;
-                    const isAdv = Boolean(p.isAdvance || p.paymentType === 'adelanto_entrante' || regTime < weekSatMs);
+                let chunkAccumulated = 0;
+                let chunkCount = 0;
+                let chunkOverdueCount = 0;
 
-                    if (p.weekNumber <= currentWeekToFill && !p.isAccumulated && !p.isReverted) {
-                        hasChanges = true;
-                        return { 
-                            ...p, 
-                            isAccumulated: true,
-                            isAdvance: isAdv,
-                            paymentType: isAdv ? 'adelanto_entrante' : (p.paymentType || 'regular')
-                        };
+                const updateOps: { ref: any, data: any }[] = [];
+                const txOps: any[] = [];
+
+                for (const loanSnap of loanSnapshots) {
+                    if (!loanSnap.exists()) continue;
+
+                    const loan = loanSnap.data() as Loan;
+                    const plan = loanPlans.find(p => p.id === loan.loanPlanId);
+                    if (!plan) continue;
+
+                    const client = clients.find(c => c.id === loan.clientId);
+                    const weeklyPayment = (loan.amount / 1000) * plan.weeklyPaymentRate;
+                    const loanStartDate = parseFirestoreDate(loan.startDate);
+                    const loanStartSat = getSaturdayOfWeek(loanStartDate);
+                    
+                    // Si se especificó fecha de corte, ignorar préstamos con fecha de inicio posterior a esa fecha
+                    if (cutoffDateStr && loanStartSat.getTime() > referenceDate.getTime()) {
+                        continue;
                     }
-                    if (isAdv && (!p.isAdvance || p.paymentType !== 'adelanto_entrante')) {
-                        hasChanges = true;
-                        return {
-                            ...p,
-                            isAdvance: true,
-                            paymentType: 'adelanto_entrante'
-                        };
-                    }
-                    return p;
-                });
 
-                for (let w = 1; w <= currentWeekToFill; w++) {
-                    const existingIndex = newPayments.findIndex(p => p.weekNumber === w);
-                    if (existingIndex >= 0) {
-                        if (newPayments[existingIndex].isReverted) {
-                            newPayments[existingIndex] = {
+                    // La semana hasta la cual se debe llenar se calcula en base a la fecha de referencia elegida,
+                    // garantizando que NUNCA se adelanten pagos de semanas futuras a la semana en curso real
+                    const realCurrentLoanWeek = getCurrentLoanWeekNumber(loanStartDate, mexicoNow);
+                    const targetLoanWeek = getCurrentLoanWeekNumber(loanStartDate, referenceDate);
+                    const currentWeekToFill = Math.max(0, Math.min(targetLoanWeek, realCurrentLoanWeek, plan.termInWeeks));
+                    
+                    const currentPayments = loan.payments || [];
+                    let hasChanges = false;
+                    const newPayments = currentPayments.map(p => {
+                        const weekSatMs = loanStartSat.getTime() + (p.weekNumber * 7 * 24 * 3600 * 1000);
+                        const pCollectionDate = p.date ? parseLocalDate(p.date) : (p.registeredWeekDate ? parseLocalDate(p.registeredWeekDate) : null);
+                        const regTime = pCollectionDate ? getSaturdayOfWeek(pCollectionDate).getTime() : weekSatMs;
+                        const isAdv = Boolean(p.isAdvance || p.paymentType === 'adelanto_entrante' || regTime < weekSatMs);
+
+                        if (p.weekNumber <= currentWeekToFill && !p.isAccumulated && !p.isReverted) {
+                            hasChanges = true;
+                            return { 
+                                ...p, 
+                                isAccumulated: true,
+                                isAdvance: isAdv,
+                                paymentType: isAdv ? 'adelanto_entrante' : (p.paymentType || 'regular')
+                            };
+                        }
+                        if (isAdv && (!p.isAdvance || p.paymentType !== 'adelanto_entrante')) {
+                            hasChanges = true;
+                            return {
+                                ...p,
+                                isAdvance: true,
+                                paymentType: 'adelanto_entrante'
+                            };
+                        }
+                        return p;
+                    });
+
+                    for (let w = 1; w <= currentWeekToFill; w++) {
+                        const existingIndex = newPayments.findIndex(p => p.weekNumber === w);
+                        if (existingIndex >= 0) {
+                            if (newPayments[existingIndex].isReverted) {
+                                newPayments[existingIndex] = {
+                                    date: new Date().toISOString(),
+                                    amount: weeklyPayment,
+                                    weekNumber: w,
+                                    isAccumulated: true,
+                                    paymentType: 'assumed'
+                                };
+                                chunkAccumulated += weeklyPayment;
+                                chunkCount++;
+                                hasChanges = true;
+
+                                txOps.push({
+                                    type: 'credit',
+                                    amount: weeklyPayment,
+                                    date: new Date(),
+                                    description: `Abono asumido (Hoja) de ${client?.name || 'N/A'} - Sem ${w}`,
+                                    loanId: loanSnap.id,
+                                    clientId: loan.clientId,
+                                    userId: userId || null
+                                });
+                            }
+                        } else {
+                            newPayments.push({
                                 date: new Date().toISOString(),
                                 amount: weeklyPayment,
                                 weekNumber: w,
                                 isAccumulated: true,
                                 paymentType: 'assumed'
-                            };
-                            totalAccumulated += weeklyPayment;
-                            count++;
+                            });
+                            chunkAccumulated += weeklyPayment;
+                            chunkCount++;
                             hasChanges = true;
 
                             txOps.push({
@@ -1465,177 +1509,160 @@ export async function accumulateAssumedPaymentsAction(
                                 userId: userId || null
                             });
                         }
-                    } else {
-                        newPayments.push({
-                            date: new Date().toISOString(),
-                            amount: weeklyPayment,
-                            weekNumber: w,
-                            isAccumulated: true,
-                            paymentType: 'assumed'
-                        });
-                        totalAccumulated += weeklyPayment;
-                        count++;
-                        hasChanges = true;
+                    }
 
-                        txOps.push({
-                            type: 'credit',
-                            amount: weeklyPayment,
-                            date: new Date(),
-                            description: `Abono asumido (Hoja) de ${client?.name || 'N/A'} - Sem ${w}`,
-                            loanId: loanSnap.id,
-                            clientId: loan.clientId,
-                            userId: userId || null
+                    // REGLA DINÁMICA DE CARTERA VENCIDA Y LIQUIDACIÓN AUTOMÁTICA
+                    const baseTerm = plan.termInWeeks;
+                    const hasPenalty = doesLoanHavePenalty({ ...loan, payments: newPayments }, baseTerm, weeklyPayment, penaltyThreshold, mexicoNow);
+                    
+                    const totalTerm = baseTerm + (hasPenalty ? 1 : 0);
+                    const totalExpected = totalTerm * weeklyPayment;
+                    const newTotalPaid = newPayments.reduce((acc, p) => acc + p.amount, 0);
+                    const balance = Math.max(0, totalExpected - newTotalPaid);
+
+                    const isExpired = realCurrentLoanWeek > baseTerm + 1;
+                    const totalPaidInBaseTerm = newPayments
+                        .filter(p => p.weekNumber >= 1 && p.weekNumber <= baseTerm && !p.isReverted)
+                        .reduce((sum, p) => sum + p.amount, 0);
+
+                    let newStatus = loan.status;
+                    if (balance <= 0) {
+                        newStatus = (isExpired && totalPaidInBaseTerm < (baseTerm * weeklyPayment)) ? 'Pagado desde CV' : 'Paid Off';
+                    } else {
+                        newStatus = (isExpired || realCurrentLoanWeek > totalTerm + 1) ? 'Overdue' : 'Active';
+                    }
+
+                    const penaltyChanged = (hasPenalty ? true : false) !== (loan.hasPenalty ? true : false);
+                    if (hasChanges || newStatus !== loan.status || penaltyChanged) {
+                        updateOps.push({ 
+                            ref: loanSnap.ref, 
+                            data: { 
+                                payments: newPayments, 
+                                status: newStatus,
+                                hasPenalty: hasPenalty ? true : false
+                            } 
                         });
                     }
                 }
 
-                // REGLA DINÁMICA DE CARTERA VENCIDA Y LIQUIDACIÓN AUTOMÁTICA
-                const baseTerm = plan.termInWeeks;
-                const hasPenalty = doesLoanHavePenalty({ ...loan, payments: newPayments }, baseTerm, weeklyPayment, penaltyThreshold, mexicoNow);
-                
-                const totalTerm = baseTerm + (hasPenalty ? 1 : 0);
-                const totalExpected = totalTerm * weeklyPayment;
-                const newTotalPaid = newPayments.reduce((acc, p) => acc + p.amount, 0);
-                const balance = Math.max(0, totalExpected - newTotalPaid);
+                // PROCESAR ABONOS DE CARTERA VENCIDA (Si fueron ingresados en la parte inferior de la hoja)
+                const validOverdueAbonos = chunkOverdue.filter(a => a.amount > 0);
+                if (validOverdueAbonos.length > 0) {
+                    const overdueSnaps = await Promise.all(
+                        validOverdueAbonos.map(a => transaction.get(doc(db, 'loans', a.loanId)))
+                    );
 
-                const isExpired = realCurrentLoanWeek > baseTerm + 1;
-                const totalPaidInBaseTerm = newPayments
-                    .filter(p => p.weekNumber >= 1 && p.weekNumber <= baseTerm && !p.isReverted)
-                    .reduce((sum, p) => sum + p.amount, 0);
+                    for (let i = 0; i < validOverdueAbonos.length; i++) {
+                        const abonoItem = validOverdueAbonos[i];
+                        const oSnap = overdueSnaps[i];
+                        if (!oSnap.exists()) continue;
 
-                let newStatus = loan.status;
-                if (balance <= 0) {
-                    newStatus = (isExpired && totalPaidInBaseTerm < (baseTerm * weeklyPayment)) ? 'Pagado desde CV' : 'Paid Off';
-                } else {
-                    newStatus = (isExpired || realCurrentLoanWeek > totalTerm + 1) ? 'Overdue' : 'Active';
-                }
+                        const oLoan = oSnap.data() as Loan;
+                        const oPlan = loanPlans.find(p => p.id === oLoan.loanPlanId);
+                        if (!oPlan) continue;
+                        const oClient = clients.find(c => c.id === oLoan.clientId);
 
-                const penaltyChanged = (hasPenalty ? true : false) !== (loan.hasPenalty ? true : false);
-                if (hasChanges || newStatus !== loan.status || penaltyChanged) {
-                    updateOps.push({ 
-                        ref: loanSnap.ref, 
-                        data: { 
-                            payments: newPayments, 
-                            status: newStatus,
-                            hasPenalty: hasPenalty ? true : false
-                        } 
-                    });
-                }
-            }
+                        const wp = (oLoan.amount / 1000) * oPlan.weeklyPaymentRate;
+                        const baseTerm = oPlan.termInWeeks;
+                        let remaining = abonoItem.amount;
+                        const updatedPayments = [...(oLoan.payments || [])];
 
-            // PROCESAR ABONOS DE CARTERA VENCIDA (Si fueron ingresados en la parte inferior de la hoja)
-            const validOverdueAbonos = (overdueAbonos || []).filter(a => a.amount > 0);
-            if (validOverdueAbonos.length > 0) {
-                const overdueSnaps = await Promise.all(
-                    validOverdueAbonos.map(a => transaction.get(doc(db, 'loans', a.loanId)))
-                );
-
-                for (let i = 0; i < validOverdueAbonos.length; i++) {
-                    const abonoItem = validOverdueAbonos[i];
-                    const oSnap = overdueSnaps[i];
-                    if (!oSnap.exists()) continue;
-
-                    const oLoan = oSnap.data() as Loan;
-                    const oPlan = loanPlans.find(p => p.id === oLoan.loanPlanId);
-                    if (!oPlan) continue;
-                    const oClient = clients.find(c => c.id === oLoan.clientId);
-
-                    const wp = (oLoan.amount / 1000) * oPlan.weeklyPaymentRate;
-                    const baseTerm = oPlan.termInWeeks;
-                    let remaining = abonoItem.amount;
-                    const updatedPayments = [...(oLoan.payments || [])];
-
-                    // 1. Cubrir semanas atrasadas/fallos
-                    for (let w = 1; w <= baseTerm; w++) {
-                        if (remaining <= 0) break;
-                        const idx = updatedPayments.findIndex(p => p.weekNumber === w);
-                        if (idx >= 0) {
-                            const p = updatedPayments[idx];
-                            if (!p.isReverted && p.amount < wp) {
-                                const needed = wp - p.amount;
-                                const toAdd = Math.min(needed, remaining);
-                                updatedPayments[idx] = {
-                                    ...p,
-                                    amount: p.amount + toAdd,
+                        // 1. Cubrir semanas atrasadas/fallos
+                        for (let w = 1; w <= baseTerm; w++) {
+                            if (remaining <= 0) break;
+                            const idx = updatedPayments.findIndex(p => p.weekNumber === w);
+                            if (idx >= 0) {
+                                const p = updatedPayments[idx];
+                                if (!p.isReverted && p.amount < wp) {
+                                    const needed = wp - p.amount;
+                                    const toAdd = Math.min(needed, remaining);
+                                    updatedPayments[idx] = {
+                                        ...p,
+                                        amount: p.amount + toAdd,
+                                        isRecovered: true,
+                                        isAccumulated: true,
+                                        paymentType: 'recovered'
+                                    };
+                                    remaining -= toAdd;
+                                }
+                            } else {
+                                const toPay = Math.min(wp, remaining);
+                                updatedPayments.push({
+                                    date: new Date().toISOString(),
+                                    amount: toPay,
+                                    weekNumber: w,
                                     isRecovered: true,
                                     isAccumulated: true,
                                     paymentType: 'recovered'
-                                };
-                                remaining -= toAdd;
+                                });
+                                remaining -= toPay;
                             }
-                        } else {
+                        }
+
+                        // 2. Si aún sobra, cubrir semanas de penalización
+                        while (remaining > 0) {
+                            const maxW = Math.max(0, ...updatedPayments.map(p => p.weekNumber));
+                            const nextW = Math.max(baseTerm + 1, maxW + 1);
                             const toPay = Math.min(wp, remaining);
                             updatedPayments.push({
                                 date: new Date().toISOString(),
                                 amount: toPay,
-                                weekNumber: w,
+                                weekNumber: nextW,
                                 isRecovered: true,
                                 isAccumulated: true,
                                 paymentType: 'recovered'
                             });
                             remaining -= toPay;
                         }
-                    }
 
-                    // 2. Si aún sobra, cubrir semanas de penalización
-                    while (remaining > 0) {
-                        const maxW = Math.max(0, ...updatedPayments.map(p => p.weekNumber));
-                        const nextW = Math.max(baseTerm + 1, maxW + 1);
-                        const toPay = Math.min(wp, remaining);
-                        updatedPayments.push({
-                            date: new Date().toISOString(),
-                            amount: toPay,
-                            weekNumber: nextW,
-                            isRecovered: true,
-                            isAccumulated: true,
-                            paymentType: 'recovered'
+                        // 3. Recalcular saldo y status
+                        const newTotalPaid = updatedPayments.filter(p => !p.isReverted).reduce((sum, p) => sum + p.amount, 0);
+                        const hasPenalty = doesLoanHavePenalty({ ...oLoan, payments: updatedPayments }, baseTerm, wp, penaltyThreshold, mexicoNow);
+                        const totalExpected = (baseTerm + (hasPenalty ? 1 : 0)) * wp;
+                        const newBalance = Math.max(0, totalExpected - newTotalPaid);
+                        const newStatus: Loan['status'] = newBalance <= 0 ? 'Pagado desde CV' : 'Overdue';
+
+                        const updateData: any = {
+                            payments: updatedPayments,
+                            status: newStatus,
+                            hasPenalty: hasPenalty ? true : false
+                        };
+                        if (abonoItem.gestor) {
+                            updateData.gestor = abonoItem.gestor;
+                        }
+
+                        updateOps.push({ ref: oSnap.ref, data: updateData });
+
+                        txOps.push({
+                            type: 'credit',
+                            amount: abonoItem.amount,
+                            date: new Date(),
+                            description: `Abono Cartera Vencida (Hoja) de ${oClient?.name || 'Cliente'} ($${abonoItem.amount})`,
+                            loanId: oSnap.id,
+                            clientId: oLoan.clientId,
+                            userId: userId || null
                         });
-                        remaining -= toPay;
+
+                        chunkAccumulated += abonoItem.amount;
+                        chunkOverdueCount++;
                     }
-
-                    // 3. Recalcular saldo y status
-                    const newTotalPaid = updatedPayments.filter(p => !p.isReverted).reduce((sum, p) => sum + p.amount, 0);
-                    const hasPenalty = doesLoanHavePenalty({ ...oLoan, payments: updatedPayments }, baseTerm, wp, penaltyThreshold, mexicoNow);
-                    const totalExpected = (baseTerm + (hasPenalty ? 1 : 0)) * wp;
-                    const newBalance = Math.max(0, totalExpected - newTotalPaid);
-                    const newStatus: Loan['status'] = newBalance <= 0 ? 'Pagado desde CV' : 'Overdue';
-
-                    const updateData: any = {
-                        payments: updatedPayments,
-                        status: newStatus,
-                        hasPenalty: hasPenalty ? true : false
-                    };
-                    if (abonoItem.gestor) {
-                        updateData.gestor = abonoItem.gestor;
-                    }
-
-                    updateOps.push({ ref: oSnap.ref, data: updateData });
-
-                    txOps.push({
-                        type: 'credit',
-                        amount: abonoItem.amount,
-                        date: new Date(),
-                        description: `Abono Cartera Vencida (Hoja) de ${oClient?.name || 'Cliente'} ($${abonoItem.amount})`,
-                        loanId: oSnap.id,
-                        clientId: oLoan.clientId,
-                        userId: userId || null
-                    });
-
-                    totalAccumulated += abonoItem.amount;
-                    overdueCount++;
                 }
-            }
-            
-            updateOps.forEach(op => transaction.update(op.ref, cleanFirestoreData(op.data)));
-            txOps.forEach(op => {
-                const txRef = doc(collection(db, 'walletTransactions'));
-                transaction.set(txRef, op);
-            });
+                
+                updateOps.forEach(op => transaction.update(op.ref, cleanFirestoreData(op.data)));
+                txOps.forEach(op => {
+                    const txRef = doc(collection(db, 'walletTransactions'));
+                    transaction.set(txRef, op);
+                });
 
-            if (totalAccumulated > 0) {
-                transaction.update(walletRef, { balance: increment(totalAccumulated) });
-            }
-        });
+                if (chunkAccumulated > 0) {
+                    transaction.update(walletRef, { balance: increment(chunkAccumulated) });
+                }
+
+                totalAccumulated += chunkAccumulated;
+                count += chunkCount;
+                overdueCount += chunkOverdueCount;
+            });
+        }
 
         revalidatePath('/inicio', 'layout');
         let message = `Se formalizaron ${count} abonos asumidos`;
@@ -1644,7 +1671,7 @@ export async function accumulateAssumedPaymentsAction(
         }
         message += ` por un total de ${new Intl.NumberFormat('es-MX', { style: 'currency', currency: 'MXN' }).format(totalAccumulated)}.`;
         
-        return { success: true, message };
+        return { success: true, count, totalAccumulated, message };
     } catch (error: any) {
         console.error('Error accumulating payments:', error);
         return { success: false, message: `Error: ${error.message}` };

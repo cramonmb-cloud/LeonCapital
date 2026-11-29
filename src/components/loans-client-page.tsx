@@ -1,7 +1,7 @@
 'use client';
 
 import { useState, useEffect, useMemo } from 'react';
-import { MoreHorizontal, CheckCircle2, XCircle, Circle, AlertCircle, FileDown, Loader2, CalendarCog, BadgeDollarSign, Filter, ChevronDown, ChevronUp, RotateCcw, Search, Coins, ArrowUpRight, Check, History, ShieldAlert, UserCog, CalendarX2, Unlock } from 'lucide-react';
+import { MoreHorizontal, CheckCircle2, XCircle, Circle, AlertCircle, FileDown, Loader2, CalendarCog, BadgeDollarSign, Filter, ChevronDown, ChevronUp, RotateCcw, Search, Coins, ArrowUpRight, Check, History, ShieldAlert, UserCog, CalendarX2, Unlock, Building2, User } from 'lucide-react';
 import { Button } from '@/components/ui/button';
 import {
   Card,
@@ -140,6 +140,7 @@ export function LoansClientPage({ initialClients, initialLoanPlans, initialPlaza
   const [isAccumulating, setIsAccumulating] = useState(false);
   const [isAccumulatingAll, setIsAccumulatingAll] = useState(false);
   const [accumulateAllDialogOpen, setAccumulateAllDialogOpen] = useState(false);
+  const [accumulateScope, setAccumulateScope] = useState<'plaza' | 'promotora'>('plaza');
   const [selectedCutoffWeek, setSelectedCutoffWeek] = useState<string>('');
   const [isReverting, setIsReverting] = useState(false);
   const [isChangingDate, setIsChangingDate] = useState(false);
@@ -351,10 +352,61 @@ export function LoansClientPage({ initialClients, initialLoanPlans, initialPlaza
     ).sort((a, b) => new Date(b).getTime() - new Date(a).getTime())
   , [loans, loanPlans]);
 
+  const selectedPlazaObj = useMemo(() => {
+    return plazas.find(p => p.id === selectedPlaza);
+  }, [plazas, selectedPlaza]);
+
+  const plazaLocalidadIds = useMemo(() => {
+    if (!selectedPlaza) return new Set<string>();
+    return new Set(localidades.filter(l => l.plazaId === selectedPlaza).map(l => l.id));
+  }, [localidades, selectedPlaza]);
+
+  const plazaPromotoras = useMemo(() => {
+    if (!selectedPlaza) return [];
+    return promotoras.filter(p => plazaLocalidadIds.has(p.localidadId));
+  }, [promotoras, plazaLocalidadIds, selectedPlaza]);
+
+  const plazaPromotoraIds = useMemo(() => {
+    return new Set(plazaPromotoras.map(p => p.id));
+  }, [plazaPromotoras]);
+
+  const allPlazaActiveLoans = useMemo(() => {
+    if (!selectedPlaza || plazaPromotoraIds.size === 0) return [];
+    return loans.filter(l => l.promotoraId && plazaPromotoraIds.has(l.promotoraId) && isLoanActive(l));
+  }, [loans, plazaPromotoraIds, selectedPlaza, loanPlans, penaltyThreshold]);
+
+  const allPromotoraActiveLoans = useMemo(() => {
+    if (!selectedPromotora) return [];
+    return loans.filter(l => l.promotoraId === selectedPromotora && isLoanActive(l));
+  }, [loans, selectedPromotora, loanPlans, penaltyThreshold]);
+
+  const targetLoansForAccumulation = useMemo(() => {
+    if (accumulateScope === 'promotora' && selectedPromotora) {
+      return allPromotoraActiveLoans.filter(l => l.status !== 'Paid Off' && l.status !== 'Pagado desde CV');
+    }
+    return allPlazaActiveLoans.filter(l => l.status !== 'Paid Off' && l.status !== 'Pagado desde CV');
+  }, [accumulateScope, selectedPromotora, allPromotoraActiveLoans, allPlazaActiveLoans]);
+
   const availableCutoffWeeks = useMemo(() => {
-    const currentSatIso = getSaturdayOfWeek(getMexicoNow()).toISOString();
-    const set = new Set<string>([currentSatIso, ...loanWeeks]);
-    return Array.from(set).sort((a, b) => new Date(b).getTime() - new Date(a).getTime());
+    const mexicoNow = getMexicoNow();
+    const currentSat = getSaturdayOfWeek(mexicoNow);
+    
+    // Generar sábados desde el sábado actual hacia atrás (16 semanas para abarcar ciclos completos)
+    const weeks: string[] = [];
+    let cur = new Date(currentSat.getTime());
+    for (let i = 0; i < 16; i++) {
+      weeks.push(cur.toISOString());
+      cur = new Date(cur.getTime() - (7 * 24 * 3600 * 1000));
+    }
+
+    // Agregar semanas de inicio de préstamos si alguna es más antigua
+    loanWeeks.forEach(w => {
+      if (!weeks.includes(w) && new Date(w).getTime() <= currentSat.getTime()) {
+        weeks.push(w);
+      }
+    });
+
+    return weeks.sort((a, b) => new Date(b).getTime() - new Date(a).getTime());
   }, [loanWeeks]);
 
 
@@ -378,11 +430,6 @@ export function LoansClientPage({ initialClients, initialLoanPlans, initialPlaza
     return promotoras.find(p => p.id === selectedPromotora);
   }, [promotoras, selectedPromotora]);
 
-  const allPromotoraActiveLoans = useMemo(() => {
-    if (!selectedPromotora) return [];
-    return loans.filter(l => l.promotoraId === selectedPromotora && isLoanActive(l));
-  }, [loans, selectedPromotora, loanPlans]);
-
   const hasAssumedPaymentsInPromotora = useMemo(() => {
     if (allPromotoraActiveLoans.length === 0) return false;
     const mexicoNow = getMexicoNow();
@@ -398,24 +445,52 @@ export function LoansClientPage({ initialClients, initialLoanPlans, initialPlaza
       const currentWeek = Math.min(currentLoanWeek, term);
 
       for (let w = 1; w <= currentWeek; w++) {
-        const exists = (loan.payments || []).some(p => p.weekNumber === w && !p.isReverted);
-        if (!exists) return true;
+        const p = (loan.payments || []).find(p => p.weekNumber === w && !p.isReverted);
+        if (!p || !p.isAccumulated) return true;
       }
       return false;
     });
-  }, [allPromotoraActiveLoans, loanPlans]);
+  }, [allPromotoraActiveLoans, loanPlans, penaltyThreshold]);
+
+  const hasAssumedPaymentsInPlaza = useMemo(() => {
+    if (allPlazaActiveLoans.length === 0) return false;
+    const mexicoNow = getMexicoNow();
+    return allPlazaActiveLoans.some(loan => {
+      if (loan.status === 'Paid Off' || loan.status === 'Pagado desde CV') return false;
+      const loanPlan = loanPlans.find(p => p.id === loan.loanPlanId);
+      if (!loanPlan) return false;
+
+      const currentLoanWeek = getCurrentLoanWeekNumber(loan.startDate, mexicoNow);
+      const wp = getWeeklyPaymentAmount(loan);
+      const hasPenalty = doesLoanHavePenalty(loan, loanPlan.termInWeeks, wp, penaltyThreshold, mexicoNow);
+      const term = loanPlan.termInWeeks + (hasPenalty ? 1 : 0);
+      const currentWeek = Math.min(currentLoanWeek, term);
+
+      for (let w = 1; w <= currentWeek; w++) {
+        const p = (loan.payments || []).find(p => p.weekNumber === w && !p.isReverted);
+        if (!p || !p.isAccumulated) return true;
+      }
+      return false;
+    });
+  }, [allPlazaActiveLoans, loanPlans, penaltyThreshold]);
 
   const totalEnteredOverdueAbonos = useMemo(() => {
     return Object.values(overdueAbonos).reduce((sum, val) => sum + (Number(val) || 0), 0);
   }, [overdueAbonos]);
 
   const accumulatePreview = useMemo(() => {
-    if (!selectedCutoffWeek || !selectedPromotora || allPromotoraActiveLoans.length === 0) {
-      return { loansCount: 0, totalEligibleLoans: 0, paymentsCount: 0, totalAmount: 0 };
+    if (!selectedCutoffWeek || targetLoansForAccumulation.length === 0) {
+      return { 
+        loansCount: 0, 
+        totalEligibleLoans: 0, 
+        paymentsCount: 0, 
+        totalAmount: 0,
+        promotorasCount: 0 
+      };
     }
 
     const cutoffSat = getSaturdayOfWeek(new Date(selectedCutoffWeek));
-    const eligibleLoans = allPromotoraActiveLoans.filter(l => {
+    const eligibleLoans = targetLoansForAccumulation.filter(l => {
       const loanSat = getSaturdayOfWeek(l.startDate);
       return loanSat.getTime() <= cutoffSat.getTime();
     });
@@ -423,6 +498,7 @@ export function LoansClientPage({ initialClients, initialLoanPlans, initialPlaza
     let paymentsCount = 0;
     let totalAmount = 0;
     let affectedLoansCount = 0;
+    const affectedPromotoraIds = new Set<string>();
 
     eligibleLoans.forEach(loan => {
       const plan = loanPlans.find(p => p.id === loan.loanPlanId);
@@ -436,28 +512,47 @@ export function LoansClientPage({ initialClients, initialLoanPlans, initialPlaza
 
       let loanHasNewPayments = false;
       for (let w = 1; w <= maxWeekToFill; w++) {
-        const exists = (loan.payments || []).some(p => p.weekNumber === w && !p.isReverted);
-        if (!exists) {
+        const p = (loan.payments || []).find(p => p.weekNumber === w && !p.isReverted);
+        if (!p) {
           paymentsCount++;
           totalAmount += wp;
+          loanHasNewPayments = true;
+        } else if (!p.isAccumulated) {
+          paymentsCount++;
           loanHasNewPayments = true;
         }
       }
       if (loanHasNewPayments) {
         affectedLoansCount++;
+        if (loan.promotoraId) {
+          affectedPromotoraIds.add(loan.promotoraId);
+        }
       }
     });
 
-    const overdueCount = Object.values(overdueAbonos).filter(amt => amt > 0).length;
-    const overdueAmt = totalEnteredOverdueAbonos;
+    const overdueCount = (accumulateScope === 'promotora') 
+      ? Object.values(overdueAbonos).filter(amt => amt > 0).length 
+      : 0;
+    const overdueAmt = (accumulateScope === 'promotora') 
+      ? totalEnteredOverdueAbonos 
+      : 0;
 
     return {
       loansCount: affectedLoansCount + overdueCount,
       totalEligibleLoans: eligibleLoans.length,
       paymentsCount: paymentsCount + overdueCount,
-      totalAmount: totalAmount + overdueAmt
+      totalAmount: totalAmount + overdueAmt,
+      promotorasCount: affectedPromotoraIds.size
     };
-  }, [selectedCutoffWeek, selectedPromotora, allPromotoraActiveLoans, loanPlans, overdueAbonos, totalEnteredOverdueAbonos]);
+  }, [
+    selectedCutoffWeek, 
+    targetLoansForAccumulation, 
+    loanPlans, 
+    penaltyThreshold, 
+    accumulateScope, 
+    overdueAbonos, 
+    totalEnteredOverdueAbonos
+  ]);
 
   const overdueLoansForPromotora = useMemo(() => {
     if (!selectedPromotora) return [];
@@ -944,34 +1039,39 @@ export function LoansClientPage({ initialClients, initialLoanPlans, initialPlaza
     };
 
     const handleAccumulateAllWeeksPayments = async () => {
-        if (!selectedPromotora || allPromotoraActiveLoans.length === 0 || !selectedCutoffWeek) return;
+        if (targetLoansForAccumulation.length === 0 || !selectedCutoffWeek) return;
         
         setIsAccumulatingAll(true);
         try {
             const cutoffSat = getSaturdayOfWeek(new Date(selectedCutoffWeek));
-            const eligibleLoans = allPromotoraActiveLoans.filter(l => {
+            const eligibleLoans = targetLoansForAccumulation.filter(l => {
                 const loanSat = getSaturdayOfWeek(l.startDate);
                 return loanSat.getTime() <= cutoffSat.getTime();
             });
             const loanIds = eligibleLoans.map(l => l.id);
-            const overdueList = Object.entries(overdueAbonos)
-              .filter(([_, amt]) => amt > 0)
-              .map(([loanId, amt]) => ({
-                loanId,
-                amount: amt,
-                gestor: overdueGestores[loanId]
-              }));
+            const overdueList = (accumulateScope === 'promotora')
+              ? Object.entries(overdueAbonos)
+                  .filter(([_, amt]) => amt > 0)
+                  .map(([loanId, amt]) => ({
+                    loanId,
+                    amount: amt,
+                    gestor: overdueGestores[loanId]
+                  }))
+              : [];
 
             const result = await accumulateAssumedPaymentsAction(loanIds, appUser?.id, selectedCutoffWeek, overdueList);
             if (result && result.success) {
-                setOverdueAbonos({});
+                if (accumulateScope === 'promotora') {
+                    setOverdueAbonos({});
+                }
                 toast({
-                    title: 'Proceso Completado',
-                    description: `Se formalizaron los pagos hasta la semana del ${formatDate(selectedCutoffWeek)}. ${result.message}`,
+                    title: 'Proceso de Acumulación Exitoso',
+                    description: `Se formalizaron los pagos hasta el ${formatDate(selectedCutoffWeek)}. ${result.message}`,
                 });
                 setAccumulateAllDialogOpen(false);
+                router.refresh();
             } else {
-                throw new Error(result?.message || 'Ocurrió un error inesperado al acumular pagos de todas las semanas.');
+                throw new Error(result?.message || 'Ocurrió un error inesperado al acumular pagos.');
             }
         } catch (error: any) {
             toast({
@@ -1688,24 +1788,24 @@ export function LoansClientPage({ initialClients, initialLoanPlans, initialPlaza
             )}
             <Button 
                 variant="outline" 
-                size="icon"
                 onClick={() => {
+                    setAccumulateScope('plaza');
                     const defaultWeek = (selectedWeek && availableCutoffWeeks.includes(selectedWeek))
                         ? selectedWeek
                         : (availableCutoffWeeks[0] || '');
                     setSelectedCutoffWeek(defaultWeek);
                     setAccumulateAllDialogOpen(true);
                 }} 
-                disabled={!selectedPromotora || allPromotoraActiveLoans.length === 0 || !hasAssumedPaymentsInPromotora || isAccumulatingAll}
-                className="text-emerald-700 dark:text-emerald-400 border-emerald-300 dark:border-emerald-800 hover:bg-emerald-50 dark:hover:bg-emerald-950/40 shrink-0"
-                title={!selectedPromotora 
-                    ? "Selecciona una promotora primero" 
-                    : !hasAssumedPaymentsInPromotora 
-                        ? "No hay pagos asumidos pendientes por acumular en esta promotora" 
-                        : "Acumular pagos asumidos de todas las semanas activas de la promotora"}
-                aria-label="Acumular pagos de todas las semanas activas"
+                disabled={!selectedPlaza || allPlazaActiveLoans.length === 0 || isAccumulatingAll}
+                className="bg-emerald-50 hover:bg-emerald-100 text-emerald-800 border-emerald-300 dark:bg-emerald-950/40 dark:hover:bg-emerald-900/50 dark:text-emerald-300 dark:border-emerald-700 font-semibold shadow-sm shrink-0"
+                title={!selectedPlaza 
+                    ? "Selecciona una plaza primero para acumular pagos" 
+                    : allPlazaActiveLoans.length === 0 
+                        ? "No hay préstamos activos en esta plaza" 
+                        : "Acumular pagos pendientes de la plaza o promotora hasta la semana deseada"}
             >
-                {isAccumulatingAll ? <Loader2 className="h-4 w-4 animate-spin" /> : <Coins className="h-4 w-4" />}
+                {isAccumulatingAll ? <Loader2 className="mr-1.5 h-4 w-4 animate-spin" /> : <Coins className="mr-1.5 h-4 w-4 text-emerald-600 dark:text-emerald-400" />}
+                Acumular Pagos
             </Button>
             <Button variant="outline" onClick={handleExportPDF} disabled={filteredLoans.length === 0} className='flex-1 md:flex-none'>
                 <FileDown className="mr-2 h-4 w-4" />
@@ -2517,7 +2617,7 @@ export function LoansClientPage({ initialClients, initialLoanPlans, initialPlaza
     </AlertDialog>
 
     <AlertDialog open={accumulateAllDialogOpen} onOpenChange={setAccumulateAllDialogOpen}>
-        <AlertDialogContent className="sm:max-w-md">
+        <AlertDialogContent className="sm:max-w-lg">
             <AlertDialogHeader>
                 <AlertDialogTitle className="text-lg font-black tracking-tight text-foreground flex items-center gap-2">
                     <Coins className="h-5 w-5 text-emerald-600 dark:text-emerald-400" />
@@ -2525,10 +2625,67 @@ export function LoansClientPage({ initialClients, initialLoanPlans, initialPlaza
                 </AlertDialogTitle>
                 <AlertDialogDescription asChild>
                     <div className="space-y-4 pt-1 text-left text-sm text-foreground/80">
-                        <p>
-                            Formalizar abonos para la promotora <strong className="text-foreground font-black">{selectedPromotoraObj?.name || 'seleccionada'}</strong>.
-                        </p>
+                        {/* Selector de Alcance (Plaza Completa vs Promotora) */}
+                        {selectedPromotora ? (
+                            <div className="space-y-1.5">
+                                <label className="text-xs font-bold text-slate-700 dark:text-slate-300">
+                                    Alcance de acumulación:
+                                </label>
+                                <div className="grid grid-cols-2 gap-2">
+                                    <button
+                                        type="button"
+                                        onClick={() => setAccumulateScope('plaza')}
+                                        className={cn(
+                                            "flex flex-col items-start p-2.5 rounded-lg border text-xs text-left transition-all",
+                                            accumulateScope === 'plaza'
+                                                ? "bg-emerald-50 border-emerald-500 text-emerald-950 font-bold dark:bg-emerald-950/50 dark:border-emerald-600 dark:text-emerald-200 shadow-sm"
+                                                : "bg-muted/40 border-muted-foreground/20 text-muted-foreground hover:bg-muted"
+                                        )}
+                                    >
+                                        <span className="font-extrabold flex items-center gap-1.5 text-xs">
+                                            <Building2 className="h-4 w-4 text-emerald-600 dark:text-emerald-400" />
+                                            Toda la Plaza
+                                        </span>
+                                        <span className="text-[10px] opacity-80 mt-0.5 truncate max-w-full">
+                                            {selectedPlazaObj?.name || 'Plaza'} ({plazaPromotoras.length} promotoras)
+                                        </span>
+                                    </button>
 
+                                    <button
+                                        type="button"
+                                        onClick={() => setAccumulateScope('promotora')}
+                                        className={cn(
+                                            "flex flex-col items-start p-2.5 rounded-lg border text-xs text-left transition-all",
+                                            accumulateScope === 'promotora'
+                                                ? "bg-emerald-50 border-emerald-500 text-emerald-950 font-bold dark:bg-emerald-950/50 dark:border-emerald-600 dark:text-emerald-200 shadow-sm"
+                                                : "bg-muted/40 border-muted-foreground/20 text-muted-foreground hover:bg-muted"
+                                        )}
+                                    >
+                                        <span className="font-extrabold flex items-center gap-1.5 text-xs">
+                                            <User className="h-4 w-4 text-emerald-600 dark:text-emerald-400" />
+                                            Solo Promotora
+                                        </span>
+                                        <span className="text-[10px] opacity-80 mt-0.5 truncate max-w-full">
+                                            {selectedPromotoraObj?.name || 'Promotora'}
+                                        </span>
+                                    </button>
+                                </div>
+                            </div>
+                        ) : (
+                            <div className="p-3 bg-emerald-50/80 dark:bg-emerald-950/30 rounded-lg border border-emerald-200 dark:border-emerald-800 flex items-center gap-2.5">
+                                <Building2 className="h-5 w-5 text-emerald-600 dark:text-emerald-400 shrink-0" />
+                                <div className="text-xs">
+                                    <span className="font-bold text-emerald-950 dark:text-emerald-200">
+                                        Acumulación por Plaza Completa: {selectedPlazaObj?.name || 'Plaza'}
+                                    </span>
+                                    <p className="text-[11px] text-emerald-700 dark:text-emerald-400">
+                                        Se acumularán todas las {plazaPromotoras.length} promotoras y localidades de esta plaza.
+                                    </p>
+                                </div>
+                            </div>
+                        )}
+
+                        {/* Selector de Fecha de Corte */}
                         <div className="space-y-1.5">
                             <label className="text-xs font-bold text-slate-700 dark:text-slate-300">
                                 ¿Hasta qué fecha / semana deseas acumular?
@@ -2537,50 +2694,72 @@ export function LoansClientPage({ initialClients, initialLoanPlans, initialPlaza
                                 <SelectTrigger className="w-full font-bold h-10 border-emerald-300 dark:border-emerald-800">
                                     <SelectValue placeholder="Selecciona una semana..." />
                                 </SelectTrigger>
-                                <SelectContent>
+                                <SelectContent className="max-h-64">
                                     {availableCutoffWeeks.map((weekIso, index) => {
                                         const isCurrent = index === 0;
+                                        const subtitle = isCurrent 
+                                            ? '(Semana en curso)' 
+                                            : index === 1 
+                                                ? '(Hace 1 semana)' 
+                                                : `(Hace ${index} semanas)`;
                                         return (
-                                            <SelectItem key={weekIso} value={weekIso} className="font-semibold text-xs">
-                                                Sábado {formatDate(weekIso)} {isCurrent ? '(Semana en curso)' : ''}
+                                            <SelectItem key={weekIso} value={weekIso} className="font-semibold text-xs py-1.5">
+                                                <span className="font-bold">Sábado {formatDate(weekIso)}</span>
+                                                <span className="ml-2 text-muted-foreground font-normal">{subtitle}</span>
                                             </SelectItem>
                                         );
                                     })}
                                 </SelectContent>
                             </Select>
                             <p className="text-[11px] text-muted-foreground">
-                                Solo se acumularán préstamos y abonos hasta el sábado seleccionado. Las semanas posteriores permanecerán sin cambios.
+                                Se acumularán automáticamente todas las semanas que no tengan acumulado hasta el sábado seleccionado. Las semanas posteriores permanecerán sin cambios.
                             </p>
                         </div>
 
-                        <div className="bg-muted/60 p-3 rounded-xl border space-y-2 text-xs text-muted-foreground">
+                        {/* Tarjeta de Resumen */}
+                        <div className="bg-muted/60 p-3.5 rounded-xl border space-y-2 text-xs text-muted-foreground">
+                            {accumulateScope === 'plaza' && (
+                                <div className="flex justify-between">
+                                    <span>Promotoras con abonos pendientes:</span>
+                                    <strong className="text-foreground font-bold">
+                                        {accumulatePreview.promotorasCount} de {plazaPromotoras.length} promotoras
+                                    </strong>
+                                </div>
+                            )}
                             <div className="flex justify-between">
-                                <span>Préstamos que aplican (≤ corte):</span>
+                                <span>Préstamos que aplican (iniciados ≤ corte):</span>
                                 <strong className="text-foreground">{accumulatePreview.totalEligibleLoans}</strong>
                             </div>
                             <div className="flex justify-between">
-                                <span>Préstamos con nuevos abonos:</span>
+                                <span>Préstamos con semanas sin acumular:</span>
                                 <strong className="text-foreground font-bold">{accumulatePreview.loansCount}</strong>
                             </div>
                             <div className="flex justify-between">
-                                <span>Total de abonos a formalizar:</span>
+                                <span>Total de abonos a acumular:</span>
                                 <strong className="text-foreground font-bold">{accumulatePreview.paymentsCount}</strong>
                             </div>
-                            <div className="flex justify-between border-t pt-1.5 text-sm font-black text-emerald-600 dark:text-emerald-400">
-                                <span>Monto a ingresar en cartera:</span>
+                            <div className="flex justify-between border-t pt-2 text-sm font-black text-emerald-600 dark:text-emerald-400">
+                                <span>Monto total a ingresar en cartera:</span>
                                 <span>{formatCurrency(accumulatePreview.totalAmount)}</span>
                             </div>
                         </div>
 
-                        {accumulatePreview.paymentsCount === 0 && (
-                            <div className="p-2.5 rounded-lg bg-amber-50 dark:bg-amber-950/30 border border-amber-200 dark:border-amber-800 text-[11px] text-amber-800 dark:text-amber-300 font-medium">
-                                No hay abonos pendientes para la semana seleccionada ({selectedCutoffWeek ? formatDate(selectedCutoffWeek) : 'N/A'}).
+                        {accumulatePreview.paymentsCount === 0 ? (
+                            <div className="p-3 rounded-lg bg-emerald-50 dark:bg-emerald-950/30 border border-emerald-200 dark:border-emerald-800 text-xs text-emerald-800 dark:text-emerald-300 font-medium flex items-center gap-2">
+                                <CheckCircle2 className="h-4 w-4 shrink-0 text-emerald-600 dark:text-emerald-400" />
+                                <span>
+                                    No hay abonos pendientes por acumular para el corte seleccionado ({selectedCutoffWeek ? formatDate(selectedCutoffWeek) : 'N/A'}). ¡Todo está al día!
+                                </span>
+                            </div>
+                        ) : (
+                            <div className="p-2.5 rounded-lg bg-blue-50 dark:bg-blue-950/30 border border-blue-200 dark:border-blue-800 text-[11px] text-blue-800 dark:text-blue-300 font-medium">
+                                💡 Al confirmar, se formalizarán en el sistema todos los abonos pendientes hasta el corte para garantizar que queden al corriente.
                             </div>
                         )}
                     </div>
                 </AlertDialogDescription>
             </AlertDialogHeader>
-            <AlertDialogFooter className="mt-2">
+            <AlertDialogFooter className="mt-3">
                 <AlertDialogCancel disabled={isAccumulatingAll}>Cancelar</AlertDialogCancel>
                 <AlertDialogAction 
                     onClick={handleAccumulateAllWeeksPayments} 
@@ -2588,7 +2767,11 @@ export function LoansClientPage({ initialClients, initialLoanPlans, initialPlaza
                     className="bg-emerald-600 hover:bg-emerald-700 text-white font-bold"
                 >
                     {isAccumulatingAll ? <Loader2 className="mr-2 h-4 w-4 animate-spin" /> : <CheckCircle2 className="mr-2 h-4 w-4" />}
-                    {selectedCutoffWeek ? `Acumular hasta ${formatDate(selectedCutoffWeek)}` : 'Confirmar y Acumular'}
+                    {isAccumulatingAll 
+                        ? 'Acumulando abonos...' 
+                        : selectedCutoffWeek 
+                            ? `Acumular ${accumulateScope === 'plaza' ? 'Plaza Completa' : 'Promotora'} hasta ${formatDate(selectedCutoffWeek)}` 
+                            : 'Confirmar y Acumular'}
                 </AlertDialogAction>
             </AlertDialogFooter>
         </AlertDialogContent>
