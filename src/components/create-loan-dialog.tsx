@@ -44,7 +44,7 @@ import {
 import { Badge } from '@/components/ui/badge';
 import { Alert, AlertDescription, AlertTitle } from '@/components/ui/alert';
 import type { Client, Loan, LoanPlan, Promotora, Plaza, Localidad } from '@/lib/types';
-import { PlusCircle, Loader2, AlertTriangle, BadgeDollarSign, Calendar, CheckCircle2, X, Check, User } from 'lucide-react';
+import { PlusCircle, Loader2, AlertTriangle, BadgeDollarSign, Calendar, CheckCircle2, X, Check, User, ShieldCheck } from 'lucide-react';
 import { useToast } from '@/hooks/use-toast';
 import { createLoanAction, payOffLoanAction } from '@/app/inicio/actions';
 import { useRouter } from 'next/navigation';
@@ -181,7 +181,8 @@ export function CreateLoanDialog({ clients, loanPlans, loans, plazas, localidade
 
   const { toast } = useToast();
   const router = useRouter();
-  const { appUser } = useAuth();
+  const { appUser, user } = useAuth();
+  const registeringUsername = (appUser?.username || user?.displayName || user?.email?.split('@')[0] || 'Usuario').trim();
   const { data: realtimeData } = useRealtimeData(undefined, {
     enabledCollections: ['config', 'personal']
   });
@@ -190,10 +191,8 @@ export function CreateLoanDialog({ clients, loanPlans, loans, plazas, localidade
   const [showGuarantorLimitAlert, setShowGuarantorLimitAlert] = useState(false);
   const [matchingGuarantors, setMatchingGuarantors] = useState<GuarantorSuggestion[]>([]);
   const [blockedGuarantorDetails, setBlockedGuarantorDetails] = useState<{ clientName: string; plaza: string; localidad: string; promotora: string }[]>([]);
-  const [showAuthCodeModal, setShowAuthCodeModal] = useState(false);
-  const [authCodeInput, setAuthCodeInput] = useState('');
-  const [authCodeError, setAuthCodeError] = useState(false);
-  const [pendingAuthCode, setPendingAuthCode] = useState<string | null>(null);
+  const [showAuthConfirmModal, setShowAuthConfirmModal] = useState(false);
+  const [pendingGuarantorAuth, setPendingGuarantorAuth] = useState(false);
 
   const [clientColonies, setClientColonies] = useState<string[]>([]);
   const [showClientColonies, setShowClientColonies] = useState(false);
@@ -493,10 +492,8 @@ export function CreateLoanDialog({ clients, loanPlans, loans, plazas, localidade
       setStep(1);
       setMatchingClients([]);
       setMatchingGuarantors([]);
-      setShowAuthCodeModal(false);
-      setAuthCodeInput('');
-      setAuthCodeError(false);
-      setPendingAuthCode(null);
+      setShowAuthConfirmModal(false);
+      setPendingGuarantorAuth(false);
       setSelectedClient(null);
       setActiveLoanDetails(null);
       form.reset({
@@ -522,10 +519,8 @@ export function CreateLoanDialog({ clients, loanPlans, loans, plazas, localidade
       // Clean up auxiliary search states on close
       setMatchingClients([]);
       setMatchingGuarantors([]);
-      setShowAuthCodeModal(false);
-      setAuthCodeInput('');
-      setAuthCodeError(false);
-      setPendingAuthCode(null);
+      setShowAuthConfirmModal(false);
+      setPendingGuarantorAuth(false);
       setSelectedClient(null);
       setActiveLoanDetails(null);
     }
@@ -859,9 +854,9 @@ export function CreateLoanDialog({ clients, loanPlans, loans, plazas, localidade
     }
   };
   
-    const proceedWithSubmission = async (values: LoanFormValues, authCodeUsed?: string | null) => {
+    const proceedWithSubmission = async (values: LoanFormValues, isGuarantorAuthorized?: boolean) => {
         setIsSubmitting(true);
-        const effectiveAuthCode = authCodeUsed !== undefined ? authCodeUsed : pendingAuthCode;
+        const isAuthorized = isGuarantorAuthorized !== undefined ? isGuarantorAuthorized : pendingGuarantorAuth;
         try {
             const cleanedGuarantee = cleanGuaranteeValue(values.guarantee);
             const cleanedEndorsementGuarantee = cleanGuaranteeValue(values.endorsementGuarantee);
@@ -907,10 +902,10 @@ export function CreateLoanDialog({ clients, loanPlans, loans, plazas, localidade
                 clientData.id = selectedClient.id;
             }
 
-            const authorizationData = effectiveAuthCode ? {
-                code: effectiveAuthCode,
+            const authorizationData = isAuthorized ? {
+                authorizedByUser: true,
                 userId: appUser?.id || '',
-                userName: appUser?.username || 'Usuario',
+                userName: registeringUsername,
             } : undefined;
 
             const result = await createLoanAction({
@@ -922,7 +917,7 @@ export function CreateLoanDialog({ clients, loanPlans, loans, plazas, localidade
             });
 
             if (result.success) {
-                setPendingAuthCode(null);
+                setPendingGuarantorAuth(false);
                 const plan = loanPlans.find(p => p.id === values.loanPlanId);
                 const weeklyPayment = plan ? (Number(values.amount) / 1000) * plan.weeklyPaymentRate : 0;
                 const ratePerThousand = plan ? plan.weeklyPaymentRate : 0;
@@ -1041,6 +1036,7 @@ export function CreateLoanDialog({ clients, loanPlans, loans, plazas, localidade
     }
 
     // Check guarantor client limit if configured
+    setPendingGuarantorAuth(false);
     if (maxGuarantorClients > 0 && values.endorsement) {
       const activeBackings = getGuarantorActiveBacking(values.endorsement);
       if (activeBackings.length >= maxGuarantorClients) {
@@ -1112,38 +1108,21 @@ export function CreateLoanDialog({ clients, loanPlans, loans, plazas, localidade
   };
 
   const handleAuthorize = () => {
-    const correctCode = realtimeData?.config?.guarantorAuthCode;
-    if (!correctCode) {
-      toast({
-        variant: 'destructive',
-        title: 'Error de Configuración',
-        description: 'No se ha configurado ninguna clave de autorización en Ajustes. Configure una antes de continuar.'
-      });
-      return;
-    }
-    setShowAuthCodeModal(true);
+    setShowAuthConfirmModal(true);
   };
 
   const handleConfirmAuthorization = () => {
-    const correctCode = realtimeData?.config?.guarantorAuthCode;
-    const enteredCode = authCodeInput.trim();
-    if (enteredCode === correctCode) {
-      setShowAuthCodeModal(false);
-      setShowGuarantorLimitAlert(false);
-      setAuthCodeInput('');
-      setAuthCodeError(false);
-      setPendingAuthCode(enteredCode);
-      if (formValues) {
-        const missing = checkIsIncomplete(formValues);
-        if (missing.length > 0) {
-          setMissingFields(missing);
-          setShowIncompleteModal(true);
-          return;
-        }
-        proceedWithSubmission(formValues, enteredCode);
+    setShowAuthConfirmModal(false);
+    setShowGuarantorLimitAlert(false);
+    setPendingGuarantorAuth(true);
+    if (formValues) {
+      const missing = checkIsIncomplete(formValues);
+      if (missing.length > 0) {
+        setMissingFields(missing);
+        setShowIncompleteModal(true);
+        return;
       }
-    } else {
-      setAuthCodeError(true);
+      proceedWithSubmission(formValues, true);
     }
   };
   
@@ -2209,7 +2188,7 @@ export function CreateLoanDialog({ clients, loanPlans, loans, plazas, localidade
                     e.preventDefault();
                     if (formValues && !isSubmitting) {
                       setShowIncompleteModal(false);
-                      await proceedWithSubmission(formValues, pendingAuthCode);
+                      await proceedWithSubmission(formValues, pendingGuarantorAuth);
                     }
                   }} 
                   disabled={isSubmitting}
@@ -2293,41 +2272,36 @@ export function CreateLoanDialog({ clients, loanPlans, loans, plazas, localidade
             </AlertDialogFooter>
         </AlertDialogContent>
     </AlertDialog>
-    <AlertDialog open={showAuthCodeModal} onOpenChange={setShowAuthCodeModal}>
-        <AlertDialogContent className="rounded-xl max-w-sm">
+    <AlertDialog open={showAuthConfirmModal} onOpenChange={setShowAuthConfirmModal}>
+        <AlertDialogContent className="rounded-xl max-w-md">
             <AlertDialogHeader>
-                <AlertDialogTitle className="font-black text-slate-900 dark:text-slate-100 uppercase tracking-tight">
-                    Código de Autorización
+                <AlertDialogTitle className="font-black text-blue-600 dark:text-blue-400 uppercase tracking-tight flex items-center gap-2">
+                    <ShieldCheck className="h-5 w-5 shrink-0" />
+                    Autorización de Límite de Aval
                 </AlertDialogTitle>
                 <AlertDialogDescription asChild>
-                    <div className="space-y-4 pt-2">
-                        <Input 
-                            type="password"
-                            maxLength={6}
-                            placeholder="******"
-                            value={authCodeInput}
-                            onChange={(e) => {
-                                setAuthCodeInput(e.target.value);
-                                setAuthCodeError(false);
-                            }}
-                            className={`h-11 text-center font-black tracking-widest text-lg bg-white dark:bg-zinc-950 ${authCodeError ? 'border-red-500 focus-visible:ring-red-500' : ''}`}
-                            autoFocus
-                        />
-                        {authCodeError && (
-                            <p className="text-[10px] text-red-500 font-bold text-center">Clave incorrecta. Por favor verifique.</p>
-                        )}
+                    <div className="space-y-3 pt-2 text-xs text-slate-700 dark:text-zinc-300">
+                        <div className="rounded-xl border border-blue-200 dark:border-blue-900/60 bg-blue-50/70 dark:bg-blue-950/30 p-3.5 space-y-2">
+                            <p className="text-sm font-semibold text-slate-800 dark:text-zinc-100 leading-relaxed">
+                                Esta opción quedó autorizada por el usuario:{' '}
+                                <span className="inline-flex items-center gap-1 font-black text-blue-700 dark:text-blue-300 uppercase bg-white dark:bg-zinc-900 px-2 py-0.5 rounded-md border border-blue-200 dark:border-blue-800">
+                                    <User className="h-3.5 w-3.5" />
+                                    {registeringUsername.toUpperCase()}
+                                </span>
+                            </p>
+                            <p className="text-xs text-slate-600 dark:text-zinc-400 leading-relaxed">
+                                Esta autorización y su historial completo estarán disponibles para consulta en la <strong className="text-slate-800 dark:text-zinc-200">Bitácora</strong>.
+                            </p>
+                        </div>
                     </div>
                 </AlertDialogDescription>
             </AlertDialogHeader>
-            <AlertDialogFooter className="gap-2 flex justify-end">
+            <AlertDialogFooter className="gap-2 flex justify-end pt-2">
                 <Button 
                     type="button" 
                     variant="outline" 
-                    onClick={() => {
-                        setShowAuthCodeModal(false);
-                        setAuthCodeInput('');
-                        setAuthCodeError(false);
-                    }} 
+                    onClick={() => setShowAuthConfirmModal(false)} 
+                    disabled={isSubmitting}
                     className="rounded-lg font-bold"
                 >
                     Cancelar
@@ -2335,9 +2309,11 @@ export function CreateLoanDialog({ clients, loanPlans, loans, plazas, localidade
                 <Button 
                     type="button" 
                     onClick={handleConfirmAuthorization} 
+                    disabled={isSubmitting}
                     className="rounded-lg font-bold bg-blue-600 hover:bg-blue-700 text-white"
                 >
-                    Confirmar
+                    {isSubmitting ? <Loader2 className="mr-1.5 h-4 w-4 animate-spin" /> : null}
+                    Aceptar
                 </Button>
             </AlertDialogFooter>
         </AlertDialogContent>

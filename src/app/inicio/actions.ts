@@ -38,7 +38,8 @@ export type CreateLoanInput = {
     amount: number;
     client: Omit<Client, 'id' | 'avatarUrl'> & { id?: string };
     authorization?: {
-        code: string;
+        code?: string;
+        authorizedByUser?: boolean;
         userId?: string;
         userName?: string;
     };
@@ -147,8 +148,8 @@ export async function createLoanAction(input: CreateLoanInput) {
         
         const docRef = await addDoc(collection(db, 'loans'), newLoan);
 
-        // Si se utilizó un código de autorización (ej. límite de aval superado), registrarlo en la bitácora
-        if (input.authorization?.code) {
+        // Si se autorizó una excepción (ej. límite de aval superado), registrarlo en la bitácora
+        if (input.authorization?.authorizedByUser || input.authorization?.code) {
             let endorsementName = 'N/A';
             if (input.client.endorsement) {
                 const match = input.client.endorsement.match(/(.*) \((.*)\)/);
@@ -164,8 +165,11 @@ export async function createLoanAction(input: CreateLoanInput) {
             
             const authUserName = (input.authorization.userName || '').trim() || 'Usuario';
             const clientName = input.client.name.trim().toUpperCase();
+            const authPrefix = input.authorization.code
+                ? `AUTORIZACIÓN CON CÓDIGO [${input.authorization.code}]`
+                : `AUTORIZACIÓN DE LÍMITE DE AVAL [USUARIO: ${authUserName.toUpperCase()}]`;
 
-            const auditDescription = `AUTORIZACIÓN CON CÓDIGO [${input.authorization.code}] — Crédito de ${formattedAmount} (${planName}) autorizado para el cliente ${clientName} con aval ${endorsementName.toUpperCase()} (Límite superado) por el usuario ${authUserName.toUpperCase()}.`;
+            const auditDescription = `${authPrefix} — Crédito de ${formattedAmount} (${planName}) autorizado para el cliente ${clientName} con aval ${endorsementName.toUpperCase()} (Límite superado) por el usuario ${authUserName.toUpperCase()}.`;
 
             const auditTx = {
                 type: 'debit' as const,
