@@ -13,7 +13,7 @@ import 'jspdf-autotable';
 import type { UserOptions } from 'jspdf-autotable';
 import { useToast } from '@/hooks/use-toast';
 import type { DateRange } from 'react-day-picker';
-import { getCurrentLoanWeekNumber, getExtraWeekThreshold, doesLoanHavePenalty, isWeekMissedOrRecovered } from '@/lib/utils';
+import { getCurrentLoanWeekNumber, getExtraWeekThreshold, doesLoanHavePenalty, isWeekMissedOrRecovered, parseEndorsement } from '@/lib/utils';
 
 interface jsPDFWithAutoTable extends jsPDF {
   autoTable: (options: UserOptions) => jsPDF;
@@ -36,6 +36,62 @@ const parseDate = (d: any): Date => {
   if (!d) return new Date();
   if (d instanceof Date) return d;
   return new Date(d);
+};
+
+const formatClientFullAddress = (client?: Client): string => {
+  if (!client) return '';
+  return [
+    client.street,
+    client.neighborhood,
+    client.postalCode ? `C.P. ${client.postalCode}` : '',
+    client.city,
+  ]
+    .filter(Boolean)
+    .join(', ')
+    .trim()
+    .toUpperCase();
+};
+
+const extractEndorsementData = (endorsement: unknown) => {
+  if (!endorsement) {
+    return { name: '', address: '', phone: '' };
+  }
+  if (typeof endorsement === 'object') {
+    const obj = endorsement as Record<string, any>;
+    const address = [
+      obj.street,
+      obj.neighborhood,
+      obj.postalCode ? `C.P. ${obj.postalCode}` : '',
+      obj.city,
+    ]
+      .filter(Boolean)
+      .join(', ')
+      .trim()
+      .toUpperCase();
+    return {
+      name: String(obj.name || '').trim().toUpperCase(),
+      address,
+      phone: String(obj.phone || '').trim().toUpperCase(),
+    };
+  }
+
+  const parsed = parseEndorsement(String(endorsement));
+  const address = [
+    parsed.street,
+    parsed.neighborhood,
+    parsed.postalCode ? `C.P. ${parsed.postalCode}` : '',
+    parsed.city,
+  ]
+    .filter(Boolean)
+    .join(', ')
+    .trim()
+    .toUpperCase();
+
+  return {
+    name: parsed.name,
+    address,
+    phone: parsed.phone,
+  };
 };
 
 export function ReportsSection({ loans, clients, loanPlans, plazas, localidades, promotoras, appConfig }: ReportsSectionProps) {
@@ -211,6 +267,9 @@ export function ReportsSection({ loans, clients, loanPlans, plazas, localidades,
           const expiryDate = new Date(loanStartDate);
           expiryDate.setDate(loanStartDate.getDate() + (totalTerm * 7));
 
+          const endorsement = extractEndorsementData(client?.endorsement);
+          const clientAddress = formatClientFullAddress(client);
+
           return {
             id: loan.id,
             plaza: plaza?.name || 'N/A',
@@ -218,6 +277,10 @@ export function ReportsSection({ loans, clients, loanPlans, plazas, localidades,
             promotora: promotora?.name || 'N/A',
             cliente: client?.name || 'N/A',
             telefono: client?.phone || '',
+            direccion: clientAddress,
+            aval: endorsement.name,
+            avalDireccion: endorsement.address,
+            avalTelefono: endorsement.phone,
             plan: plan?.name || 'N/A',
             montoPrestado: loan.amount,
             fechaInicio: loanStartDate,
@@ -298,8 +361,6 @@ export function ReportsSection({ loans, clients, loanPlans, plazas, localidades,
           if (!plan) return;
           const weeklyPayment = (loan.amount / 1000) * plan.weeklyPaymentRate;
           const baseTerm = plan.termInWeeks;
-          
-          const currentLoanWeek = Math.max(1, getCurrentLoanWeekNumber(loan.startDate));
 
           const currentPayments = loan.payments || [];
           const actualTotalPaid = currentPayments.reduce((acc, p) => acc + p.amount, 0);
@@ -308,35 +369,28 @@ export function ReportsSection({ loans, clients, loanPlans, plazas, localidades,
           totalDebt += Math.max(0, (totalTerm * weeklyPayment) - actualTotalPaid);
         });
 
-        // Simplified endorsement format parsing
-        let avalName = client.endorsement;
-        let avalPhone = '';
-        const match = client.endorsement.match(/(.*) \((.*)\)/);
-        if (match) {
-          avalName = match[1];
-          const details = match[2].split(',').map(s => s.trim());
-          const phoneMatch = details.find(d => d.toLowerCase().startsWith('tel:'));
-          if (phoneMatch) avalPhone = phoneMatch.replace(/tel:/i, '').trim();
-        }
+        const endorsement = extractEndorsementData(client.endorsement);
+        const clientAddress = formatClientFullAddress(client);
 
         return {
           id: client.id,
-          cliente: client.name,
-          telefono: client.phone,
-          direccion: `${client.street}, ${client.neighborhood}`,
-          aval: avalName,
-          avalTelefono: avalPhone,
+          cliente: client.name || '',
+          telefono: client.phone || '',
+          direccion: clientAddress,
+          aval: endorsement.name,
+          avalDireccion: endorsement.address,
+          avalTelefono: endorsement.phone,
           prestamosActivosCount: clientLoans.length,
           deudaTotal: totalDebt,
-          calle: client.street,
-          colonia: client.neighborhood,
-          cp: client.postalCode,
-          ciudad: client.city,
-          garantia: client.guarantee
+          calle: client.street || '',
+          colonia: client.neighborhood || '',
+          cp: client.postalCode || '',
+          ciudad: client.city || '',
+          garantia: client.guarantee || ''
         };
       });
 
-  }, [reportType, loans, clients, loanPlans, plazas, localidades, promotoras, selectedPlaza, selectedLocalidad, selectedPromotora, selectedPlan, dateRange, clientStatusFilter]);
+  }, [reportType, loans, clients, loanPlans, plazas, localidades, promotoras, selectedPlaza, selectedLocalidad, selectedPromotora, selectedPlan, dateRange, clientStatusFilter, penaltyThreshold]);
 
   // Real-time Preview stats summary
   const summaryStats = useMemo(() => {
@@ -371,16 +425,24 @@ export function ReportsSection({ loans, clients, loanPlans, plazas, localidades,
       let dataToExport: any[] = [];
       let sheetName = 'Informe';
 
+      const buildBaseLoanExcelFields = (item: any) => ({
+        'Plaza': item.plaza,
+        'Localidad': item.localidad,
+        'Promotora': item.promotora,
+        'Cliente': item.cliente,
+        'Teléfono Cliente': item.telefono,
+        'Dirección Cliente': item.direccion,
+        'Aval': item.aval,
+        'Dirección Aval': item.avalDireccion,
+        'Teléfono Aval': item.avalTelefono,
+        'Plan': item.plan,
+        'Cantidad Prestada': item.montoPrestado,
+      });
+
       if (reportType === 'loans_active') {
         sheetName = 'Prestamos Activos';
         dataToExport = (reportData as any[]).map(item => ({
-          'Plaza': item.plaza,
-          'Localidad': item.localidad,
-          'Promotora': item.promotora,
-          'Cliente': item.cliente,
-          'Teléfono': item.telefono,
-          'Plan': item.plan,
-          'Cantidad Prestada': item.montoPrestado,
+          ...buildBaseLoanExcelFields(item),
           'Fecha de Inicio': item.fechaInicio.toLocaleDateString('es-MX'),
           'Abonos Realizados': item.abonos,
           'Saldo Pendiente': item.saldo
@@ -388,13 +450,7 @@ export function ReportsSection({ loans, clients, loanPlans, plazas, localidades,
       } else if (reportType === 'loans_overdue') {
         sheetName = 'Cartera Vencida';
         dataToExport = (reportData as any[]).map(item => ({
-          'Plaza': item.plaza,
-          'Localidad': item.localidad,
-          'Promotora': item.promotora,
-          'Cliente': item.cliente,
-          'Teléfono': item.telefono,
-          'Plan': item.plan,
-          'Cantidad Prestada': item.montoPrestado,
+          ...buildBaseLoanExcelFields(item),
           'Fecha de Vencimiento': item.fechaVencimiento.toLocaleDateString('es-MX'),
           'Abonos Realizados': item.abonos,
           'Adeudo Vencido': item.saldo
@@ -402,13 +458,7 @@ export function ReportsSection({ loans, clients, loanPlans, plazas, localidades,
       } else if (reportType === 'loans_pending') {
         sheetName = 'Pagos Pendientes';
         dataToExport = (reportData as any[]).map(item => ({
-          'Plaza': item.plaza,
-          'Localidad': item.localidad,
-          'Promotora': item.promotora,
-          'Cliente': item.cliente,
-          'Teléfono': item.telefono,
-          'Plan': item.plan,
-          'Cantidad Prestada': item.montoPrestado,
+          ...buildBaseLoanExcelFields(item),
           'Semanas con Fallos': item.fallosCount,
           'Monto del Fallo': item.fallosMonto,
           'Saldo Restante': item.saldo
@@ -417,13 +467,15 @@ export function ReportsSection({ loans, clients, loanPlans, plazas, localidades,
         sheetName = 'Directorio Clientes';
         dataToExport = (reportData as any[]).map(item => ({
           'Cliente': item.cliente,
-          'Teléfono': item.telefono,
+          'Teléfono Cliente': item.telefono,
+          'Dirección Cliente': item.direccion,
           'Calle y Número': item.calle,
           'Colonia': item.colonia,
           'C.P.': item.cp,
           'Ciudad': item.ciudad,
           'Garantía': item.garantia,
           'Aval': item.aval,
+          'Dirección Aval': item.avalDireccion,
           'Teléfono Aval': item.avalTelefono,
           'Préstamos Activos': item.prestamosActivosCount,
           'Deuda Total': item.deudaTotal
@@ -442,9 +494,9 @@ export function ReportsSection({ loans, clients, loanPlans, plazas, localidades,
       dataToExport.forEach((row, rowIndex) => {
         Object.keys(row).forEach((key, colIndex) => {
           if (row[key] && String(row[key]).length > colWidths[colIndex].wch) {
-            colWidths[colIndex].wch = String(row[key]).length + 2;
+            colWidths[colIndex].wch = Math.min(55, String(row[key]).length + 2);
           }
-          const isCurrency = key.includes('Monto') || key.includes('Cantidad') || key.includes('Saldo') || key.includes('Abonos') || key.includes('Fallo') || key.includes('Deuda') || key.includes('Adeudo');
+          const isCurrency = key.includes('Monto') || key.includes('Cantidad') || key.includes('Saldo') || key.includes('Abonos') || key.includes('Deuda') || key.includes('Adeudo');
           if (isCurrency) {
             const cellRef = XLSX.utils.encode_cell({ c: colIndex, r: rowIndex + 1 });
             if (worksheet[cellRef]) worksheet[cellRef].z = currencyFormat;
@@ -485,113 +537,183 @@ export function ReportsSection({ loans, clients, loanPlans, plazas, localidades,
     setIsExportingPDF(true);
 
     try {
-      const doc = new jsPDF({ orientation: 'landscape', unit: 'pt', format: 'letter' }) as jsPDFWithAutoTable;
+      // Tamaño Oficio (Legal: 8.5" x 14") en orientación horizontal (1008 pt x 612 pt)
+      const doc = new jsPDF({ orientation: 'landscape', unit: 'pt', format: 'legal' }) as jsPDFWithAutoTable;
+      const pageWidth = doc.internal.pageSize.getWidth();
+      const pageHeight = doc.internal.pageSize.getHeight();
+      const marginX = 24;
       const todayString = new Date().toLocaleString('es-MX');
+
+      const formatMoneyPDF = (val: number) =>
+        `$${(val || 0).toLocaleString('es-MX', { minimumFractionDigits: 2, maximumFractionDigits: 2 })}`;
 
       let title = '';
       let headers: string[] = [];
       let body: any[][] = [];
+      let columnStyles: UserOptions['columnStyles'] = {};
       let totalAmount = 0;
+      let totalAbonos = 0;
+      let totalFallosMonto = 0;
       let totalSaldo = 0;
+      let totalPrestamosActivos = 0;
+
+      const baseLoanColumnStyles: NonNullable<UserOptions['columnStyles']> = {
+        0: { cellWidth: 46 },
+        1: { cellWidth: 56 },
+        2: { cellWidth: 64 },
+        3: { cellWidth: 88 },
+        4: { cellWidth: 52 },
+        5: { cellWidth: 118 },
+        6: { cellWidth: 82 },
+        7: { cellWidth: 118 },
+        8: { cellWidth: 52 },
+        9: { cellWidth: 46 },
+        10: { cellWidth: 58, halign: 'right' },
+      };
+
+      const baseLoanHeaders = [
+        'Plaza',
+        'Localidad',
+        'Promotora',
+        'Cliente',
+        'Tel. Cliente',
+        'Dirección Cliente',
+        'Aval',
+        'Dirección Aval',
+        'Tel. Aval',
+        'Plan',
+        'Cant. Prest.',
+      ];
+
+      const mapBaseLoanCells = (item: any) => [
+        (item.plaza || '').toUpperCase(),
+        (item.localidad || '').toUpperCase(),
+        (item.promotora || '').toUpperCase(),
+        (item.cliente || '').toUpperCase(),
+        item.telefono || '',
+        (item.direccion || '').toUpperCase(),
+        (item.aval || '').toUpperCase(),
+        (item.avalDireccion || '').toUpperCase(),
+        item.avalTelefono || '',
+        item.plan || '',
+        formatMoneyPDF(item.montoPrestado),
+      ];
 
       // 1. Structure the table content and title according to selection
       if (reportType === 'loans_active') {
         title = 'REPORTE DE CONTROL: PRÉSTAMOS ACTIVOS (VIGENTES)';
-        headers = ['Plaza', 'Localidad', 'Promotora', 'Cliente', 'Teléfono', 'Plan', 'Cant. Prestada', 'F. Inicio', 'Abonos', 'Saldo'];
+        headers = [...baseLoanHeaders, 'F. Inicio', 'Abonos', 'Saldo'];
+        columnStyles = {
+          ...baseLoanColumnStyles,
+          11: { cellWidth: 48, halign: 'center' },
+          12: { cellWidth: 62, halign: 'right' },
+          13: { cellWidth: 70, halign: 'right' },
+        };
         body = (reportData as any[]).map(item => {
           totalAmount += item.montoPrestado;
+          totalAbonos += item.abonos;
           totalSaldo += item.saldo;
           return [
-            item.plaza,
-            item.localidad,
-            item.promotora,
-            item.cliente.toUpperCase(),
-            item.telefono,
-            item.plan,
-            `$${item.montoPrestado.toLocaleString('es-MX', { minimumFractionDigits: 2 })}`,
+            ...mapBaseLoanCells(item),
             item.fechaInicio.toLocaleDateString('es-MX'),
-            `$${item.abonos.toLocaleString('es-MX', { minimumFractionDigits: 2 })}`,
-            `$${item.saldo.toLocaleString('es-MX', { minimumFractionDigits: 2 })}`
+            formatMoneyPDF(item.abonos),
+            formatMoneyPDF(item.saldo),
           ];
         });
         body.push([
-          'TOTAL CONSOLIDADO', '', '', '', '', '',
-          `$${totalAmount.toLocaleString('es-MX', { minimumFractionDigits: 2 })}`,
+          { content: 'TOTAL CONSOLIDADO', colSpan: 10, styles: { halign: 'left' } },
+          { content: formatMoneyPDF(totalAmount), styles: { halign: 'right' } },
           '',
-          '',
-          `$${totalSaldo.toLocaleString('es-MX', { minimumFractionDigits: 2 })}`
+          { content: formatMoneyPDF(totalAbonos), styles: { halign: 'right' } },
+          { content: formatMoneyPDF(totalSaldo), styles: { halign: 'right' } },
         ]);
       } else if (reportType === 'loans_overdue') {
         title = 'REPORTE DE CONTROL: CARTERA VENCIDA (EXPIRADOS CON ADEUDO)';
-        headers = ['Plaza', 'Localidad', 'Promotora', 'Cliente', 'Teléfono', 'Plan', 'Cant. Prestada', 'F. Vencimiento', 'Abonos', 'Adeudo Vencido'];
+        headers = [...baseLoanHeaders, 'F. Venc.', 'Abonos', 'Adeudo Vencido'];
+        columnStyles = {
+          ...baseLoanColumnStyles,
+          11: { cellWidth: 48, halign: 'center' },
+          12: { cellWidth: 62, halign: 'right' },
+          13: { cellWidth: 70, halign: 'right' },
+        };
         body = (reportData as any[]).map(item => {
           totalAmount += item.montoPrestado;
+          totalAbonos += item.abonos;
           totalSaldo += item.saldo;
           return [
-            item.plaza,
-            item.localidad,
-            item.promotora,
-            item.cliente.toUpperCase(),
-            item.telefono,
-            item.plan,
-            `$${item.montoPrestado.toLocaleString('es-MX', { minimumFractionDigits: 2 })}`,
+            ...mapBaseLoanCells(item),
             item.fechaVencimiento.toLocaleDateString('es-MX'),
-            `$${item.abonos.toLocaleString('es-MX', { minimumFractionDigits: 2 })}`,
-            `$${item.saldo.toLocaleString('es-MX', { minimumFractionDigits: 2 })}`
+            formatMoneyPDF(item.abonos),
+            formatMoneyPDF(item.saldo),
           ];
         });
         body.push([
-          'TOTAL CONSOLIDADO', '', '', '', '', '',
-          `$${totalAmount.toLocaleString('es-MX', { minimumFractionDigits: 2 })}`,
+          { content: 'TOTAL CONSOLIDADO', colSpan: 10, styles: { halign: 'left' } },
+          { content: formatMoneyPDF(totalAmount), styles: { halign: 'right' } },
           '',
-          '',
-          `$${totalSaldo.toLocaleString('es-MX', { minimumFractionDigits: 2 })}`
+          { content: formatMoneyPDF(totalAbonos), styles: { halign: 'right' } },
+          { content: formatMoneyPDF(totalSaldo), styles: { halign: 'right' } },
         ]);
       } else if (reportType === 'loans_pending') {
         title = 'REPORTE DE CONTROL: PAGOS PENDIENTES (VIGENTES CON FALLOS)';
-        headers = ['Plaza', 'Localidad', 'Promotora', 'Cliente', 'Teléfono', 'Plan', 'Cant. Prestada', 'Semanas Falladas', 'Monto Fallado', 'Saldo Restante'];
+        headers = [...baseLoanHeaders, 'Fallos', 'Monto Fallo', 'Saldo Restante'];
+        columnStyles = {
+          ...baseLoanColumnStyles,
+          11: { cellWidth: 40, halign: 'center' },
+          12: { cellWidth: 66, halign: 'right' },
+          13: { cellWidth: 74, halign: 'right' },
+        };
         body = (reportData as any[]).map(item => {
           totalAmount += item.montoPrestado;
+          totalFallosMonto += item.fallosMonto;
           totalSaldo += item.saldo;
           return [
-            item.plaza,
-            item.localidad,
-            item.promotora,
-            item.cliente.toUpperCase(),
-            item.telefono,
-            item.plan,
-            `$${item.montoPrestado.toLocaleString('es-MX', { minimumFractionDigits: 2 })}`,
+            ...mapBaseLoanCells(item),
             item.fallosCount,
-            `$${item.fallosMonto.toLocaleString('es-MX', { minimumFractionDigits: 2 })}`,
-            `$${item.saldo.toLocaleString('es-MX', { minimumFractionDigits: 2 })}`
+            formatMoneyPDF(item.fallosMonto),
+            formatMoneyPDF(item.saldo),
           ];
         });
         body.push([
-          'TOTAL CONSOLIDADO', '', '', '', '', '',
-          `$${totalAmount.toLocaleString('es-MX', { minimumFractionDigits: 2 })}`,
+          { content: 'TOTAL CONSOLIDADO', colSpan: 10, styles: { halign: 'left' } },
+          { content: formatMoneyPDF(totalAmount), styles: { halign: 'right' } },
           '',
-          '',
-          `$${totalSaldo.toLocaleString('es-MX', { minimumFractionDigits: 2 })}`
+          { content: formatMoneyPDF(totalFallosMonto), styles: { halign: 'right' } },
+          { content: formatMoneyPDF(totalSaldo), styles: { halign: 'right' } },
         ]);
       } else if (reportType === 'clients_list') {
         title = 'REPORTE DE CONTROL: DIRECTORIO GENERAL DE CLIENTES';
-        headers = ['Cliente', 'Teléfono', 'Domicilio Completo', 'Garantía', 'Aval', 'Teléfono Aval', 'Préstamos Act.', 'Deuda Total'];
+        headers = ['Cliente', 'Tel. Cliente', 'Dirección Cliente', 'Garantía', 'Aval', 'Dirección Aval', 'Tel. Aval', 'Prést. Act.', 'Deuda Total'];
+        columnStyles = {
+          0: { cellWidth: 115 },
+          1: { cellWidth: 65 },
+          2: { cellWidth: 185 },
+          3: { cellWidth: 110 },
+          4: { cellWidth: 110 },
+          5: { cellWidth: 185 },
+          6: { cellWidth: 65 },
+          7: { cellWidth: 50, halign: 'center' },
+          8: { cellWidth: 75, halign: 'right' },
+        };
         body = (reportData as any[]).map(item => {
+          totalPrestamosActivos += item.prestamosActivosCount || 0;
           totalSaldo += item.deudaTotal;
           return [
-            item.cliente.toUpperCase(),
-            item.telefono,
-            item.direccion.toUpperCase(),
-            item.garantia.toUpperCase(),
-            item.aval.toUpperCase(),
-            item.avalTelefono,
+            (item.cliente || '').toUpperCase(),
+            item.telefono || '',
+            (item.direccion || '').toUpperCase(),
+            (item.garantia || '').toUpperCase(),
+            (item.aval || '').toUpperCase(),
+            (item.avalDireccion || '').toUpperCase(),
+            item.avalTelefono || '',
             item.prestamosActivosCount,
-            `$${item.deudaTotal.toLocaleString('es-MX', { minimumFractionDigits: 2 })}`
+            formatMoneyPDF(item.deudaTotal),
           ];
         });
         body.push([
-          'TOTAL CONSOLIDADO', '', '', '', '', '', '',
-          `$${totalSaldo.toLocaleString('es-MX', { minimumFractionDigits: 2 })}`
+          { content: 'TOTAL CONSOLIDADO', colSpan: 7, styles: { halign: 'left' } },
+          { content: totalPrestamosActivos, styles: { halign: 'center' } },
+          { content: formatMoneyPDF(totalSaldo), styles: { halign: 'right' } },
         ]);
       }
 
@@ -600,50 +722,65 @@ export function ReportsSection({ loans, clients, loanPlans, plazas, localidades,
       const localidadName = selectedLocalidad === 'all' ? 'TODAS' : localidades.find(l => l.id === selectedLocalidad)?.name.toUpperCase() || '';
       const promotoraName = selectedPromotora === 'all' ? 'TODAS' : promotoras.find(p => p.id === selectedPromotora)?.name.toUpperCase() || '';
       const planName = selectedPlan === 'all' ? 'TODOS' : loanPlans.find(p => p.id === selectedPlan)?.name.toUpperCase() || '';
+      const clientStatusLabels: Record<typeof clientStatusFilter, string> = {
+        all: 'TODOS LOS CLIENTES',
+        with_debt: 'CON DEUDA / PRÉSTAMO ACTIVO',
+        up_to_date: 'AL CORRIENTE / SIN RETRASOS',
+        no_active_loans: 'SIN PRÉSTAMOS ACTIVOS',
+      };
+      const extraFilterLabel = reportType === 'clients_list'
+        ? `ESTATUS: ${clientStatusLabels[clientStatusFilter]}`
+        : `PLAN: ${planName}`;
+      const businessLabel = appConfig?.appName?.trim() ? `${appConfig.appName.trim().toUpperCase()}  |  ` : '';
 
-      // PDF Draw Decorator
-      // Corporate Header Style
+      // Corporate Header Style (Full Legal Landscape Width)
       doc.setFillColor(31, 41, 55); // zinc-800 background
-      doc.rect(40, 30, 712, 65, 'F');
+      doc.rect(marginX, 24, pageWidth - marginX * 2, 58, 'F');
 
       doc.setTextColor(255, 255, 255);
       doc.setFont('helvetica', 'bold');
-      doc.setFontSize(14);
-      doc.text(title, 55, 53);
+      doc.setFontSize(13);
+      doc.text(title, marginX + 14, 46);
 
       doc.setFont('helvetica', 'normal');
       doc.setFontSize(8);
-      doc.text(`GENERADO EL: ${todayString}`, 55, 78);
-      doc.text(`FILTROS: PLAZA: ${plazaName} | LOCALIDAD: ${localidadName} | PROMOTORA: ${promotoraName} | PLAN: ${planName}`, 55, 87);
+      doc.text(`${businessLabel}GENERADO EL: ${todayString}  |  FORMATO: OFICIO HORIZONTAL`, marginX + 14, 61);
+      doc.text(`FILTROS: PLAZA: ${plazaName} | LOCALIDAD: ${localidadName} | PROMOTORA: ${promotoraName} | ${extraFilterLabel}`, marginX + 14, 73);
+
+      const isClientReport = reportType === 'clients_list';
 
       // Render the tabular structure
       doc.autoTable({
         head: [headers],
         body: body,
-        startY: 110,
-        margin: { left: 40, right: 40 },
+        startY: 94,
+        margin: { left: marginX, right: marginX, bottom: 28 },
+        tableWidth: pageWidth - marginX * 2,
         theme: 'striped',
         styles: {
-          fontSize: 8,
-          cellPadding: 5,
+          fontSize: isClientReport ? 7.5 : 6.8,
+          cellPadding: isClientReport ? 4.5 : { top: 4, right: 3, bottom: 4, left: 3 },
           font: 'helvetica',
-          valign: 'middle'
+          valign: 'middle',
+          overflow: 'linebreak',
         },
         headStyles: {
           fillColor: reportType === 'loans_overdue' ? [220, 38, 38] : [59, 130, 246], // red-600 for overdue, blue-500 for others
           textColor: [255, 255, 255],
-          fontStyle: 'bold'
+          fontStyle: 'bold',
+          fontSize: isClientReport ? 7.5 : 6.8,
         },
         alternateRowStyles: {
           fillColor: [249, 250, 251]
         },
+        columnStyles,
         didParseCell: (cellData) => {
           // Format total summary row
           const totalRowIndex = body.length - 1;
-          if (cellData.row.index === totalRowIndex) {
+          if (cellData.section === 'body' && cellData.row.index === totalRowIndex) {
             cellData.cell.styles.fontStyle = 'bold';
             cellData.cell.styles.fillColor = [229, 231, 235]; // gray-200
-            cellData.cell.styles.fontSize = 8.5;
+            cellData.cell.styles.fontSize = isClientReport ? 8 : 7.3;
           }
         }
       });
@@ -654,7 +791,7 @@ export function ReportsSection({ loans, clients, loanPlans, plazas, localidades,
         doc.setTextColor(156, 163, 175);
         doc.setFontSize(8);
         doc.setFont('helvetica', 'normal');
-        doc.text(`Página ${i} de ${pageCount}`, 700, 580);
+        doc.text(`Página ${i} de ${pageCount}`, pageWidth - marginX, pageHeight - 16, { align: 'right' });
       }
 
       const fileName = `${title.replace(/[\s:]+/g, '_')}_${new Date().toISOString().slice(0,10)}.pdf`;
