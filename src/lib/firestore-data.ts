@@ -1,6 +1,6 @@
 import { collection, getDocs, doc, getDoc, addDoc, updateDoc, writeBatch, query, where, Timestamp, orderBy, limit } from 'firebase/firestore';
 import { db } from './firebase';
-import type { Client, Loan, LoanPlan, Plaza, Localidad, Promotora, Wallet, WalletTransaction, AppUser, AppConfig, Personal } from './types';
+import type { Client, Loan, LoanPlan, Plaza, Localidad, Promotora, Wallet, WalletTransaction, AppUser, AppConfig, Personal, WeeklyClosure } from './types';
 import { errorEmitter } from '@/firebase/error-emitter';
 import { FirestorePermissionError, type SecurityRuleContext } from '@/firebase/errors';
 
@@ -284,6 +284,21 @@ export async function getUsers(): Promise<AppUser[]> {
         return userSnapshot.docs.map(doc => ({ id: doc.id, ...doc.data() } as AppUser));
     } catch (err) {
         return handleFirestoreError(err, usersCol.path, 'list');
+    }
+}
+
+// Fetch all weekly closures
+export async function getWeeklyClosures(): Promise<WeeklyClosure[]> {
+    const closuresCol = collection(db, 'weeklyClosures');
+    try {
+        const snapshot = await getDocs(closuresCol);
+        return snapshot.docs.map(d => ({ id: d.id, ...d.data() } as WeeklyClosure));
+    } catch (err) {
+        if (typeof window === 'undefined') {
+            console.warn('Could not fetch weeklyClosures on server (operating in fallback mode):', err);
+            return [];
+        }
+        return handleFirestoreError(err, closuresCol.path, 'list');
     }
 }
 

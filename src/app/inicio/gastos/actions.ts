@@ -4,6 +4,8 @@ import { db } from '@/lib/firebase';
 import { doc, getDoc, setDoc, collection, getDocs, query, orderBy, limit, increment } from 'firebase/firestore';
 import { revalidatePath } from 'next/cache';
 import type { Precaptura, PrecapturaGasto } from '@/lib/types';
+import { validateOperationalWeekForPlazaServer } from '@/lib/closure-server';
+import { toWeekStr } from '@/lib/closure-utils';
 
 /**
  * Registers or updates concepts in the `gastoConcepts` collection so datalist/autocomplete learns them.
@@ -39,6 +41,11 @@ export async function saveGastosForPrecapturaAction(
   try {
     if (!plazaId || !weekDate) {
       return { success: false, message: 'Plaza y semana son requeridas.' };
+    }
+
+    const weekCheck = await validateOperationalWeekForPlazaServer(plazaId, toWeekStr(weekDate));
+    if (!weekCheck.allowed) {
+      return { success: false, message: weekCheck.message || 'Semana bloqueada hasta cerrar la semana activa.' };
     }
 
     const precapturaId = `${plazaId}_${weekDate}`;
@@ -94,6 +101,11 @@ export async function addGastoAction(
   try {
     if (!plazaId || !weekDate) {
       return { success: false, message: 'Plaza y semana requeridas.' };
+    }
+
+    const weekCheck = await validateOperationalWeekForPlazaServer(plazaId, toWeekStr(weekDate));
+    if (!weekCheck.allowed) {
+      return { success: false, message: weekCheck.message || 'Semana bloqueada hasta cerrar la semana activa.' };
     }
 
     const precapturaId = `${plazaId}_${weekDate}`;
@@ -200,6 +212,11 @@ export async function importGastosAction(
     }
     if (!newGastos || newGastos.length === 0) {
       return { success: false, message: 'No hay gastos para importar.' };
+    }
+
+    const weekCheck = await validateOperationalWeekForPlazaServer(plazaId, toWeekStr(weekDate));
+    if (!weekCheck.allowed) {
+      return { success: false, message: weekCheck.message || 'Semana bloqueada hasta cerrar la semana activa.' };
     }
 
     const precapturaId = `${plazaId}_${weekDate}`;

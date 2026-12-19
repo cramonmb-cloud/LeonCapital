@@ -9,18 +9,27 @@ import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from '@
 import { Badge } from '@/components/ui/badge';
 import { Dialog, DialogContent, DialogDescription, DialogFooter, DialogHeader, DialogTitle } from '@/components/ui/dialog';
 import { useToast } from '@/hooks/use-toast';
-import { collection, query, where, onSnapshot, limit } from 'firebase/firestore';
+import { collection, query, where, onSnapshot, doc } from 'firebase/firestore';
 import { db } from '@/lib/firebase';
-import { getSaturdayOfWeek, getMexicoNow } from '@/lib/utils';
-import type { Plaza, AppConfig, Precaptura, PrecapturaGasto } from '@/lib/types';
+import { getSaturdayOfWeek, getMexicoNow, parseLocalDate } from '@/lib/utils';
+import { formatWeekLabelDMY, getActiveOperationalWeekForPlaza, getClosureStartWeek, getMaxActiveOperationalWeekAcrossPlazas, getWeekSaturdayDate, toWeekStr } from '@/lib/closure-utils';
+import type { Plaza, AppConfig, Precaptura, PrecapturaGasto, WeeklyClosure } from '@/lib/types';
 import { addGastoAction, removeGastoAction, getGastoConceptsAction, saveGastoConceptAction } from '@/app/inicio/gastos/actions';
 import { ImportGastosExcelDialog } from '@/components/import-gastos-excel-dialog';
 import { useAuth } from '@/hooks/use-auth';
-import { Loader2 } from 'lucide-react';
+import { FileDown, Loader2 } from 'lucide-react';
+import jsPDF from 'jspdf';
+import 'jspdf-autotable';
+import type { UserOptions } from 'jspdf-autotable';
+
+interface jsPDFWithAutoTable extends jsPDF {
+  autoTable: (options: UserOptions) => jsPDF;
+}
 
 interface GastosClientPageProps {
   initialPlazas: Plaza[];
   initialConfig?: AppConfig | null;
+  initialClosures?: WeeklyClosure[];
 }
 
 interface EnrichedGasto extends PrecapturaGasto {
@@ -40,6 +49,7 @@ const formatCurrency = (val: number) => {
 export function GastosClientPage({
   initialPlazas,
   initialConfig,
+  initialClosures = [],
 }: GastosClientPageProps) {
   const { toast } = useToast();
   const { appUser } = useAuth();
@@ -49,45 +59,50 @@ export function GastosClientPage({
   const [selectedPlazaFilter, setSelectedPlazaFilter] = useState<string>('all');
   const [searchQuery, setSearchQuery] = useState<string>('');
 
-  // Check if current week loans exist to allow next week
-  const [hasCurrentWeekLoans, setHasCurrentWeekLoans] = useState(false);
+  // Track weeklyClosures & config live to gate selectable weeks per plaza
+  const [weeklyClosures, setWeeklyClosures] = useState<WeeklyClosure[]>(initialClosures);
+  const [liveConfig, setLiveConfig] = useState<AppConfig | null>(initialConfig ?? null);
 
   useEffect(() => {
-    const today = getMexicoNow();
-    const currentSaturday = getSaturdayOfWeek(today);
-    const startOfCurrentWeek = new Date(currentSaturday);
-    startOfCurrentWeek.setDate(startOfCurrentWeek.getDate() - 6);
-    startOfCurrentWeek.setHours(0, 0, 0, 0);
-    const startOfCurrentWeekStr = startOfCurrentWeek.toISOString().split('T')[0];
-
-    const loansCol = collection(db, 'loans');
-    const q = query(
-      loansCol,
-      where('startDate', '>=', startOfCurrentWeekStr),
-      limit(1)
+    const unsubClosures = onSnapshot(
+      collection(db, 'weeklyClosures'),
+      (snapshot) => {
+        setWeeklyClosures(snapshot.docs.map(d => ({ id: d.id, ...d.data() } as WeeklyClosure)));
+      },
+      (err) => console.error('Error al escuchar cierres semanales en Gastos:', err)
     );
-
-    const unsubscribe = onSnapshot(q, (snapshot) => {
-      setHasCurrentWeekLoans(!snapshot.empty);
-    }, (err) => {
-      console.error('Error al verificar préstamos de la semana actual:', err);
-    });
-
-    return () => unsubscribe();
+    const unsubConfig = onSnapshot(
+      doc(db, 'config', 'main'),
+      (snap) => {
+        if (snap.exists()) {
+          setLiveConfig(snap.data() as AppConfig);
+        }
+      },
+      (err) => console.error('Error al escuchar configuración en Gastos:', err)
+    );
+    return () => {
+      unsubClosures();
+      unsubConfig();
+    };
   }, []);
 
-  // Available weeks (Saturdays descending)
+  const closureStartWeek = useMemo(() => getClosureStartWeek(liveConfig), [liveConfig]);
+
+  const maxSelectableWeekStr = useMemo(() => {
+    const nowRef = getMexicoNow();
+    if (selectedPlazaFilter !== 'all') {
+      return getActiveOperationalWeekForPlaza(selectedPlazaFilter, weeklyClosures, nowRef, closureStartWeek);
+    }
+    const plazaIds = initialPlazas.map(p => p.id);
+    return getMaxActiveOperationalWeekAcrossPlazas(plazaIds, weeklyClosures, nowRef, closureStartWeek);
+  }, [selectedPlazaFilter, weeklyClosures, initialPlazas, closureStartWeek]);
+
+  // Available weeks (Saturdays descending) gated by closure status
   const allAvailableWeeks = useMemo(() => {
     const saturdays: Date[] = [];
-    const today = getMexicoNow();
-    const currentSaturday = getSaturdayOfWeek(today);
     const startLimitDate = new Date('2026-07-04T00:00:00');
     const startSaturday = getSaturdayOfWeek(startLimitDate);
-
-    let maxDate = new Date(currentSaturday);
-    if (hasCurrentWeekLoans) {
-      maxDate.setDate(maxDate.getDate() + 7);
-    }
+    const maxDate = getWeekSaturdayDate(maxSelectableWeekStr);
 
     const currentTemp = new Date(startSaturday);
     while (currentTemp <= maxDate) {
@@ -95,20 +110,17 @@ export function GastosClientPage({
       currentTemp.setDate(currentTemp.getDate() + 7);
     }
     return saturdays.sort((a, b) => b.getTime() - a.getTime());
-  }, [hasCurrentWeekLoans]);
+  }, [maxSelectableWeekStr]);
 
-  // Set default week to current Saturday
+  // Keep selectedWeek within unlocked weeks for the currently selected filter
   useEffect(() => {
-    if (allAvailableWeeks.length > 0 && !selectedWeek) {
-      const currentSatStr = getSaturdayOfWeek(getMexicoNow()).toISOString().split('T')[0];
-      const hasCurrent = allAvailableWeeks.some(w => w.toISOString().split('T')[0] === currentSatStr);
-      if (hasCurrent) {
-        setSelectedWeek(currentSatStr);
-      } else {
-        setSelectedWeek(allAvailableWeeks[0].toISOString().split('T')[0]);
-      }
+    if (allAvailableWeeks.length === 0) return;
+    const validWeekStrs = allAvailableWeeks.map(w => toWeekStr(w));
+    if (!selectedWeek || !validWeekStrs.includes(selectedWeek)) {
+      const target = validWeekStrs.includes(maxSelectableWeekStr) ? maxSelectableWeekStr : validWeekStrs[0];
+      setSelectedWeek(target);
     }
-  }, [allAvailableWeeks, selectedWeek]);
+  }, [allAvailableWeeks, selectedWeek, maxSelectableWeekStr]);
 
   // Concepts autocomplete list
   const [gastoConcepts, setGastoConcepts] = useState<string[]>([]);
@@ -212,6 +224,17 @@ export function GastosClientPage({
       toast({
         title: 'Plaza requerida',
         description: 'Selecciona una plaza para registrar el gasto.',
+        variant: 'destructive',
+      });
+      return;
+    }
+
+    const activeWeekForTarget = getActiveOperationalWeekForPlaza(targetPlaza, weeklyClosures, getMexicoNow(), closureStartWeek);
+    if (selectedWeek && selectedWeek > activeWeekForTarget) {
+      const plazaObj = initialPlazas.find(p => p.id === targetPlaza);
+      toast({
+        title: 'Semana no habilitada para esta plaza',
+        description: `Primero debes cerrar la semana ${formatWeekLabelDMY(activeWeekForTarget)} de ${plazaObj?.name || 'esta plaza'} en Cierre Semanal.`,
         variant: 'destructive',
       });
       return;
@@ -327,6 +350,184 @@ export function GastosClientPage({
   // Excel Import Dialog State
   const [isImportModalOpen, setIsImportModalOpen] = useState(false);
 
+  const businessName = useMemo(() => {
+    return (initialConfig?.appName?.trim() || 'LEÓN CAPITAL').toUpperCase();
+  }, [initialConfig?.appName]);
+
+  const handleExportPDF = () => {
+    if (filteredGastos.length === 0) {
+      toast({
+        title: 'Sin gastos para exportar',
+        description: 'No hay registros en la semana y filtro seleccionados.',
+        variant: 'destructive',
+      });
+      return;
+    }
+
+    try {
+      const doc = new jsPDF({
+        orientation: 'portrait',
+        unit: 'pt',
+        format: 'letter',
+      }) as jsPDFWithAutoTable;
+
+      const pageWidth = doc.internal.pageSize.getWidth();
+      const pageHeight = doc.internal.pageSize.getHeight();
+      const marginX = 40;
+
+      const weekFormatted = selectedWeek
+        ? parseLocalDate(selectedWeek).toLocaleDateString('es-MX', {
+            day: '2-digit',
+            month: 'short',
+            year: 'numeric',
+          })
+        : '';
+      const selectedPlazaObj = selectedPlazaFilter !== 'all'
+        ? initialPlazas.find(p => p.id === selectedPlazaFilter)
+        : null;
+      const scopeLabel = selectedPlazaObj ? `Plaza: ${selectedPlazaObj.name}` : 'Todas las plazas';
+
+      // Minimalist header
+      doc.setFont('helvetica', 'bold');
+      doc.setFontSize(8.5);
+      doc.setTextColor(100, 116, 139);
+      doc.text(businessName, marginX, 38);
+
+      doc.setFontSize(16);
+      doc.setTextColor(15, 23, 42);
+      doc.text('RESUMEN DE GASTOS', marginX, 56);
+
+      doc.setFont('helvetica', 'normal');
+      doc.setFontSize(9);
+      doc.setTextColor(71, 85, 105);
+      doc.text(`Semana: ${weekFormatted} (${selectedWeek})   ·   ${scopeLabel}`, marginX, 72);
+
+      // Minimalist total callout (top-right)
+      doc.setFont('helvetica', 'bold');
+      doc.setFontSize(8);
+      doc.setTextColor(100, 116, 139);
+      doc.text('TOTAL', pageWidth - marginX, 42, { align: 'right' });
+
+      doc.setFontSize(16);
+      doc.setTextColor(15, 23, 42);
+      doc.text(formatCurrency(totalAmount), pageWidth - marginX, 60, { align: 'right' });
+
+      doc.setFont('helvetica', 'normal');
+      doc.setFontSize(8);
+      doc.setTextColor(100, 116, 139);
+      doc.text(
+        `${filteredGastos.length} ${filteredGastos.length === 1 ? 'concepto' : 'conceptos'}`,
+        pageWidth - marginX,
+        72,
+        { align: 'right' }
+      );
+
+      // Subtle divider line
+      doc.setDrawColor(203, 213, 225);
+      doc.setLineWidth(0.75);
+      doc.line(marginX, 84, pageWidth - marginX, 84);
+
+      const head = [['#', 'Concepto', 'Observaciones', 'Importe']];
+
+      const body = filteredGastos.map((g, i) => [
+        String(i + 1),
+        g.concepto,
+        g.observaciones?.trim() || '—',
+        formatCurrency(g.importe),
+      ]);
+
+      body.push(['', 'TOTAL', '', formatCurrency(totalAmount)]);
+
+      const totalRowIndex = body.length - 1;
+      const columnStyles: UserOptions['columnStyles'] = {
+        0: { cellWidth: 26, halign: 'center', textColor: [100, 116, 139] },
+        1: { cellWidth: 196, fontStyle: 'bold' },
+        2: { cellWidth: 214, textColor: [71, 85, 105] },
+        3: { cellWidth: 96, halign: 'right', fontStyle: 'bold' },
+      };
+
+      doc.autoTable({
+        startY: 96,
+        head,
+        body,
+        theme: 'plain',
+        margin: { left: marginX, right: marginX, bottom: 42 },
+        styles: {
+          font: 'helvetica',
+          fontSize: 8.5,
+          cellPadding: { top: 6, right: 6, bottom: 6, left: 6 },
+          textColor: [15, 23, 42],
+          valign: 'middle',
+        },
+        headStyles: {
+          fillColor: [248, 250, 252],
+          textColor: [71, 85, 105],
+          fontStyle: 'bold',
+          fontSize: 8,
+        },
+        columnStyles,
+        alternateRowStyles: {
+          fillColor: [252, 252, 253],
+        },
+        didParseCell: (data) => {
+          if (data.section === 'head' && data.column.index === 3) {
+            data.cell.styles.halign = 'right';
+          }
+          if (data.section === 'body' && data.row.index === totalRowIndex) {
+            data.cell.styles.fillColor = [241, 245, 249];
+            data.cell.styles.fontStyle = 'bold';
+            data.cell.styles.fontSize = 9.5;
+            data.cell.styles.textColor = [15, 23, 42];
+          }
+        },
+        didDrawCell: (data) => {
+          if (data.section === 'head') {
+            doc.setDrawColor(15, 23, 42);
+            doc.setLineWidth(0.75);
+            doc.line(data.cell.x, data.cell.y + data.cell.height, data.cell.x + data.cell.width, data.cell.y + data.cell.height);
+          } else if (data.section === 'body' && data.row.index === totalRowIndex) {
+            doc.setDrawColor(15, 23, 42);
+            doc.setLineWidth(0.9);
+            doc.line(data.cell.x, data.cell.y, data.cell.x + data.cell.width, data.cell.y);
+          } else if (data.section === 'body') {
+            doc.setDrawColor(226, 232, 240);
+            doc.setLineWidth(0.4);
+            doc.line(data.cell.x, data.cell.y + data.cell.height, data.cell.x + data.cell.width, data.cell.y + data.cell.height);
+          }
+        },
+      });
+
+      const totalPages = doc.getNumberOfPages();
+      for (let i = 1; i <= totalPages; i++) {
+        doc.setPage(i);
+        doc.setFont('helvetica', 'normal');
+        doc.setFontSize(7.5);
+        doc.setTextColor(148, 163, 184);
+        doc.text(businessName, marginX, pageHeight - 20);
+        doc.text(`Página ${i} de ${totalPages}`, pageWidth - marginX, pageHeight - 20, { align: 'right' });
+      }
+
+      const fileName = `Resumen_Gastos_${selectedWeek || 'semana'}.pdf`;
+      const blob = doc.output('blob');
+      const blobUrl = URL.createObjectURL(blob);
+      const win = window.open(blobUrl, '_blank');
+      if (!win) {
+        doc.save(fileName);
+      }
+      toast({
+        title: 'PDF generado',
+        description: `Resumen de gastos de la semana ${weekFormatted || selectedWeek}.`,
+      });
+    } catch (err: any) {
+      console.error('Error generating Gastos PDF:', err);
+      toast({
+        title: 'Error al generar PDF',
+        description: err.message || 'No se pudo exportar el resumen.',
+        variant: 'destructive',
+      });
+    }
+  };
+
   return (
     <div className="flex-1 space-y-4 p-4 md:p-6 pt-4 max-w-[1600px] mx-auto">
       
@@ -341,7 +542,7 @@ export function GastosClientPage({
           </p>
         </div>
 
-        {/* Header Action Button */}
+        {/* Header Action Buttons */}
         <div className="flex items-center gap-2">
           <Button
             variant="outline"
@@ -349,6 +550,13 @@ export function GastosClientPage({
             className="text-xs h-8 px-3 font-medium"
           >
             Importar desde Excel
+          </Button>
+          <Button
+            onClick={handleExportPDF}
+            className="text-xs h-8 px-3 font-semibold"
+          >
+            <FileDown className="mr-1.5 h-3.5 w-3.5" />
+            Exportar PDF
           </Button>
         </div>
       </div>
@@ -478,11 +686,15 @@ export function GastosClientPage({
                   <SelectValue placeholder="Plaza" />
                 </SelectTrigger>
                 <SelectContent>
-                  {initialPlazas.map(p => (
-                    <SelectItem key={p.id} value={p.id} className="text-xs">
-                      {p.name}
-                    </SelectItem>
-                  ))}
+                  {initialPlazas.map(p => {
+                    const pActiveWeek = getActiveOperationalWeekForPlaza(p.id, weeklyClosures, getMexicoNow(), closureStartWeek);
+                    const isWeekLockedForPlaza = Boolean(selectedWeek && selectedWeek > pActiveWeek);
+                    return (
+                      <SelectItem key={p.id} value={p.id} disabled={isWeekLockedForPlaza} className="text-xs">
+                        {p.name}{isWeekLockedForPlaza ? ` (Pendiente cierre ${formatWeekLabelDMY(pActiveWeek)})` : ''}
+                      </SelectItem>
+                    );
+                  })}
                 </SelectContent>
               </Select>
             </div>

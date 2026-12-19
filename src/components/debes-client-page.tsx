@@ -8,10 +8,11 @@ import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from '@
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from '@/components/ui/table';
 import { useToast } from '@/hooks/use-toast';
 import { useRealtimeData } from '@/hooks/use-realtime-data';
-import { collection, query, where, onSnapshot, limit } from 'firebase/firestore';
+import { collection, query, where, onSnapshot, doc } from 'firebase/firestore';
 import { db } from '@/lib/firebase';
-import { cn, getSaturdayOfWeek, getMexicoNow, getExtraWeekThreshold, getLoanAbonoSalienteForWeek, isLoanInSemanaExtraForWeek, getLoanSemanaExtraPaidAmountForWeek } from '@/lib/utils';
-import type { Client, LoanPlan, Loan, Plaza, Localidad, Promotora, PromotoraSettlement } from '@/lib/types';
+import { cn, getSaturdayOfWeek, getMexicoNow, getExtraWeekThreshold, getLoanAbonoSalienteForWeek, isLoanInSemanaExtraForWeek, getLoanSemanaExtraPaidAmountForWeek, getPaymentCollectionDate, calculateLoanAdelantoEntranteForWeek, calculateLoanRecuperadoForWeek } from '@/lib/utils';
+import { getActiveOperationalWeekForPlaza, getClosureStartWeek, getMaxActiveOperationalWeekAcrossPlazas, getWeekSaturdayDate, toWeekStr } from '@/lib/closure-utils';
+import type { Client, LoanPlan, Loan, Plaza, Localidad, Promotora, PromotoraSettlement, AppConfig, WeeklyClosure } from '@/lib/types';
 import { saveSettlementAction, deleteSettlementAction, deleteGroupSettlementsAction } from '@/app/inicio/debes/actions';
 import { computePromotoraWeekMetrics } from '@/lib/settlement-calculator';
 import { useAuth } from '@/hooks/use-auth';
@@ -31,6 +32,8 @@ interface DebesClientPageProps {
   initialPlazas: Plaza[];
   initialLocalidades: Localidad[];
   initialPromotoras: Promotora[];
+  initialConfig?: AppConfig | null;
+  initialClosures?: WeeklyClosure[];
 }
 
 function parseLocalDate(dateInput: any): Date {
@@ -54,6 +57,8 @@ export function DebesClientPage({
   initialPlazas,
   initialLocalidades,
   initialPromotoras,
+  initialConfig = null,
+  initialClosures = [],
 }: DebesClientPageProps) {
   const { toast } = useToast();
   const { appUser } = useAuth();
@@ -64,49 +69,50 @@ export function DebesClientPage({
   const [selectedLocalidad, setSelectedLocalidad] = useState<string>('');
   const [isBorradorModalOpen, setIsBorradorModalOpen] = useState<boolean>(false);
 
-  // Verificar si ya existen préstamos registrados para la semana en curso (o posterior)
-  const [hasCurrentWeekLoans, setHasCurrentWeekLoans] = useState(false);
+  // Track weeklyClosures & config live to gate selectable weeks per plaza
+  const [weeklyClosures, setWeeklyClosures] = useState<WeeklyClosure[]>(initialClosures);
+  const [liveConfig, setLiveConfig] = useState<AppConfig | null>(initialConfig);
 
   useEffect(() => {
-    const today = getMexicoNow();
-    const currentSaturday = getSaturdayOfWeek(today);
-    // Inicio de la semana operativa en curso (domingo previo, 6 días antes del sábado actual)
-    const startOfCurrentWeek = new Date(currentSaturday);
-    startOfCurrentWeek.setDate(startOfCurrentWeek.getDate() - 6);
-    startOfCurrentWeek.setHours(0, 0, 0, 0);
-    const startOfCurrentWeekStr = startOfCurrentWeek.toISOString().split('T')[0];
-
-    const loansCol = collection(db, 'loans');
-    const q = query(
-      loansCol,
-      where('startDate', '>=', startOfCurrentWeekStr),
-      limit(1)
+    const unsubClosures = onSnapshot(
+      collection(db, 'weeklyClosures'),
+      (snapshot) => {
+        setWeeklyClosures(snapshot.docs.map(d => ({ id: d.id, ...d.data() } as WeeklyClosure)));
+      },
+      (err) => console.error('Error al escuchar cierres semanales en Debes:', err)
     );
-
-    const unsubscribe = onSnapshot(q, (snapshot) => {
-      setHasCurrentWeekLoans(!snapshot.empty);
-    }, (err) => {
-      console.error('Error al verificar préstamos de la semana actual:', err);
-    });
-
-    return () => unsubscribe();
+    const unsubConfig = onSnapshot(
+      doc(db, 'config', 'main'),
+      (snap) => {
+        if (snap.exists()) {
+          setLiveConfig(snap.data() as AppConfig);
+        }
+      },
+      (err) => console.error('Error al escuchar configuración en Debes:', err)
+    );
+    return () => {
+      unsubClosures();
+      unsubConfig();
+    };
   }, []);
 
-  const isNextWeekAllowed = hasCurrentWeekLoans;
+  const closureStartWeek = useMemo(() => getClosureStartWeek(liveConfig), [liveConfig]);
 
-  // Get Saturdays list where there was activity, sorted descending (newest first)
+  const maxSelectableWeekStr = useMemo(() => {
+    const nowRef = getMexicoNow();
+    if (selectedPlaza) {
+      return getActiveOperationalWeekForPlaza(selectedPlaza, weeklyClosures, nowRef, closureStartWeek);
+    }
+    const plazaIds = initialPlazas.map(p => p.id);
+    return getMaxActiveOperationalWeekAcrossPlazas(plazaIds, weeklyClosures, nowRef, closureStartWeek);
+  }, [selectedPlaza, weeklyClosures, initialPlazas, closureStartWeek]);
+
+  // Get Saturdays list gated strictly by plaza weekly closure status (newest first)
   const allAvailableWeeks = useMemo(() => {
     const saturdays: Date[] = [];
-    const today = getMexicoNow();
-    const currentSaturday = getSaturdayOfWeek(today);
     const startLimitDate = new Date('2026-07-04T00:00:00');
     const startSaturday = getSaturdayOfWeek(startLimitDate);
-
-    // Si ya hay préstamos registrados para la semana en curso, extender para permitir consultar la siguiente semana
-    let maxDate = new Date(currentSaturday);
-    if (isNextWeekAllowed) {
-      maxDate.setDate(maxDate.getDate() + 7);
-    }
+    const maxDate = getWeekSaturdayDate(maxSelectableWeekStr);
 
     const currentTemp = new Date(startSaturday);
 
@@ -115,22 +121,19 @@ export function DebesClientPage({
       currentTemp.setDate(currentTemp.getDate() + 7);
     }
     return saturdays.sort((a, b) => b.getTime() - a.getTime());
-  }, [isNextWeekAllowed]);
+  }, [maxSelectableWeekStr]);
 
   const [selectedWeek, setSelectedWeek] = useState<string>('');
 
-  // Initialize selectedWeek to current Saturday (or latest available) once
+  // Keep selectedWeek within unlocked weeks for the currently selected plaza
   useEffect(() => {
-    if (allAvailableWeeks.length > 0 && !selectedWeek) {
-      const currentSatStr = getSaturdayOfWeek(getMexicoNow()).toISOString().split('T')[0];
-      const hasCurrent = allAvailableWeeks.some(w => w.toISOString().split('T')[0] === currentSatStr);
-      if (hasCurrent) {
-        setSelectedWeek(currentSatStr);
-      } else {
-        setSelectedWeek(allAvailableWeeks[0].toISOString().split('T')[0]);
-      }
+    if (allAvailableWeeks.length === 0) return;
+    const validWeekStrs = allAvailableWeeks.map(w => toWeekStr(w));
+    if (!selectedWeek || !validWeekStrs.includes(selectedWeek)) {
+      const target = validWeekStrs.includes(maxSelectableWeekStr) ? maxSelectableWeekStr : validWeekStrs[0];
+      setSelectedWeek(target);
     }
-  }, [allAvailableWeeks, selectedWeek]);
+  }, [allAvailableWeeks, selectedWeek, maxSelectableWeekStr]);
 
   const activePromotoraIds = useMemo(() => {
     if (selectedLocalidad) {
@@ -421,8 +424,6 @@ export function DebesClientPage({
           if (!plan) return;
 
           const breakdown = getLoanAbonoSalienteForWeek(loan, plan, week, realtime?.config);
-          const loanSaturday = getSaturdayOfWeek(parseLocalDate(loan.startDate));
-          const loanSaturdayTime = loanSaturday.getTime();
           const targetWeekNumber = breakdown.targetWeekNumber;
 
           const expectedForLoan = breakdown.isActive ? breakdown.netDebe : 0;
@@ -434,7 +435,7 @@ export function DebesClientPage({
           const paymentsInWeek = (loan.payments || []).filter(p => {
             if (p.isReverted) return false;
 
-            const pCollectionDate = p.date ? parseLocalDate(p.date) : (p.registeredWeekDate ? parseLocalDate(p.registeredWeekDate) : null);
+            const pCollectionDate = getPaymentCollectionDate(p);
             const regTime = pCollectionDate ? getSaturdayOfWeek(pCollectionDate).getTime() : 0;
 
             // El abono debe haberse recaudado físicamente en la semana operativa evaluada
@@ -488,48 +489,10 @@ export function DebesClientPage({
           realRecuperado += loanRecuperado;
 
           // Sumar abonos de semanas anteriores marcados como recuperados cobrados en esta semana operativa
-          (loan.payments || []).forEach(p => {
-            if (p.isReverted) return;
-            const isRec = Boolean(p.isRecovered || p.paymentType === 'recovered');
-            if (!isRec) return;
-
-            const pCollectionDate = p.registeredWeekDate ? parseLocalDate(p.registeredWeekDate) : (p.date ? parseLocalDate(p.date) : null);
-            const pSatTime = pCollectionDate ? getSaturdayOfWeek(pCollectionDate).getTime() : 0;
-            if (pSatTime !== weekTime) return;
-
-            if (!p.weekNumber || p.weekNumber !== targetWeekNumber) {
-              realRecuperado += p.amount;
-            } else if (expectedForLoan === 0) {
-              realRecuperado += p.amount;
-            }
-          });
+          realRecuperado += calculateLoanRecuperadoForWeek(loan, plan, week, targetWeekNumber, expectedForLoan);
 
           // Cálculo automático de Adelantos Entrantes desde los abonos de los préstamos
-          const advPayments = (loan.payments || []).filter(p => !p.isReverted && (p.isAdvance || p.paymentType === 'adelanto_entrante'));
-          if (loanSaturdayTime === weekTime) {
-            if (advPayments.length > 0) {
-              if (loan.status === 'Paid Off' || loan.status === 'Pagado desde CV') {
-                const totalPaid = (loan.payments || []).filter(p => !p.isReverted).reduce((sum, p) => sum + p.amount, 0);
-                realAdelEnt += totalPaid;
-              } else {
-                realAdelEnt += advPayments.reduce((sum, p) => sum + p.amount, 0);
-              }
-            }
-          } else {
-            (loan.payments || []).forEach(p => {
-              if (p.isReverted) return;
-
-              const pCollectionDate = p.date ? parseLocalDate(p.date) : (p.registeredWeekDate ? parseLocalDate(p.registeredWeekDate) : null);
-              const pSatTime = pCollectionDate ? getSaturdayOfWeek(pCollectionDate).getTime() : 0;
-              if (pSatTime !== weekTime) return;
-
-              const isFutureWeek = (p.weekNumber && targetWeekNumber > 0) ? (p.weekNumber > targetWeekNumber) : Boolean(p.isAdvance || p.paymentType === 'adelanto_entrante');
-
-              if (isFutureWeek && (p.isAdvance || p.paymentType === 'adelanto_entrante' || (p.weekNumber && p.weekNumber > targetWeekNumber))) {
-                realAdelEnt += p.amount;
-              }
-            });
-          }
+          realAdelEnt += calculateLoanAdelantoEntranteForWeek(loan, week, targetWeekNumber);
         });
 
         const getVenta = (weekDate: Date) => {
@@ -569,7 +532,11 @@ export function DebesClientPage({
         const defaultAdelSal = realAdelSal;
 
         const falla = local.falla !== undefined ? local.falla : (saved?.falla !== undefined ? saved.falla : defaultFalla);
-        const recuperado = local.recuperado !== undefined ? local.recuperado : (saved?.recuperado !== undefined ? saved.recuperado : defaultRecuperado);
+        const recuperado = local.recuperado !== undefined
+          ? local.recuperado
+          : (saved?.isClosed && saved?.recuperado !== undefined && saved.recuperado > 0
+              ? saved.recuperado
+              : (defaultRecuperado > 0 ? defaultRecuperado : (saved?.recuperado ?? 0)));
         const adelEnt = local.adelEnt !== undefined 
           ? local.adelEnt 
           : (saved?.isClosed && saved?.adelEnt !== undefined && saved.adelEnt > 0 

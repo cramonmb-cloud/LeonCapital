@@ -1,13 +1,15 @@
-import { getClients, getLoanPlans, getPlazas, getLocalidades, getPromotoras } from '@/lib/firestore-data';
+import { getClients, getLoanPlans, getPlazas, getLocalidades, getPromotoras, getAppConfig, getWeeklyClosures } from '@/lib/firestore-data';
 import { DebesClientPage } from '@/components/debes-client-page';
 
 export default async function DebesPageContainer() {
-  const [clients, loanPlans, plazas, localidades, promotoras] = await Promise.all([
+  const [clients, loanPlans, plazas, localidades, promotoras, appConfig, closures] = await Promise.all([
     getClients(),
     getLoanPlans(),
     getPlazas(),
     getLocalidades(),
     getPromotoras(),
+    getAppConfig(),
+    getWeeklyClosures(),
   ]);
 
   return <DebesClientPage 
@@ -16,5 +18,7 @@ export default async function DebesPageContainer() {
             initialPlazas={plazas} 
             initialLocalidades={localidades} 
             initialPromotoras={promotoras} 
+            initialConfig={appConfig}
+            initialClosures={closures}
         />;
 }

@@ -4,9 +4,17 @@ import { db } from '@/lib/firebase';
 import { doc, setDoc, getDoc, deleteDoc, collection, getDocs, query, orderBy, limit, increment } from 'firebase/firestore';
 import { revalidatePath } from 'next/cache';
 import type { Precaptura, PrecapturaGasto } from '@/lib/types';
+import { validateOperationalWeekForPlazaServer } from '@/lib/closure-server';
+import { toWeekStr } from '@/lib/closure-utils';
 
 export async function savePrecapturaAction(precaptura: Precaptura) {
   try {
+    if (precaptura.plazaId && precaptura.weekDate) {
+      const check = await validateOperationalWeekForPlazaServer(precaptura.plazaId, toWeekStr(precaptura.weekDate));
+      if (!check.allowed) {
+        return { success: false, message: check.message || 'Semana bloqueada hasta cerrar la semana anterior.' };
+      }
+    }
     const docRef = doc(db, 'precapturas', precaptura.id);
 
     // Also auto-record concepts from any gastos in this precaptura

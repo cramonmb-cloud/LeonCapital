@@ -12,10 +12,11 @@ import { Badge } from '@/components/ui/badge';
 import { Dialog, DialogContent, DialogDescription, DialogFooter, DialogHeader, DialogTitle } from '@/components/ui/dialog';
 import { useToast } from '@/hooks/use-toast';
 import { useRealtimeData } from '@/hooks/use-realtime-data';
-import { collection, query, where, doc, onSnapshot, limit } from 'firebase/firestore';
+import { collection, query, where, doc, onSnapshot } from 'firebase/firestore';
 import { db } from '@/lib/firebase';
-import { cn, getSaturdayOfWeek, getMexicoNow, parseLocalDate, getLoanAbonoSalienteForWeek } from '@/lib/utils';
-import type { Client, LoanPlan, Loan, Plaza, Localidad, Promotora, AppConfig, Precaptura, PrecapturaRow, PrecapturaGasto, Personal } from '@/lib/types';
+import { cn, getSaturdayOfWeek, getMexicoNow, parseLocalDate, getLoanAbonoSalienteForWeek, getPaymentCollectionDate, calculateLoanAdelantoEntranteForWeek, calculateLoanRecuperadoForWeek } from '@/lib/utils';
+import { getActiveOperationalWeekForPlaza, getClosureStartWeek, getMaxActiveOperationalWeekAcrossPlazas, getWeekSaturdayDate, toWeekStr } from '@/lib/closure-utils';
+import type { Client, LoanPlan, Loan, Plaza, Localidad, Promotora, AppConfig, Precaptura, PrecapturaRow, PrecapturaGasto, Personal, WeeklyClosure } from '@/lib/types';
 import { savePrecapturaAction, getGastoConceptsAction, saveGastoConceptAction } from '@/app/inicio/precaptura/actions';
 import { addGastoAction, removeGastoAction } from '@/app/inicio/gastos/actions';
 import { ImportGastosExcelDialog } from '@/components/import-gastos-excel-dialog';
@@ -40,6 +41,7 @@ interface PrecapturaClientPageProps {
   initialLocalidades: Localidad[];
   initialPromotoras: Promotora[];
   initialConfig?: AppConfig | null;
+  initialClosures?: WeeklyClosure[];
 }
 
 const formatCurrency = (val: number) => {
@@ -429,6 +431,7 @@ export function PrecapturaClientPage({
   initialLocalidades,
   initialPromotoras,
   initialConfig,
+  initialClosures = [],
 }: PrecapturaClientPageProps) {
   const { toast } = useToast();
   const { appUser } = useAuth();
@@ -437,47 +440,50 @@ export function PrecapturaClientPage({
   const [selectedPlaza, setSelectedPlaza] = useState<string>('');
   const [selectedWeek, setSelectedWeek] = useState<string>('');
   
-  // Verificar si ya existen préstamos registrados para la semana en curso (o posterior)
-  const [hasCurrentWeekLoans, setHasCurrentWeekLoans] = useState(false);
+  // Track weeklyClosures & config live to gate selectable weeks per plaza
+  const [weeklyClosures, setWeeklyClosures] = useState<WeeklyClosure[]>(initialClosures);
+  const [liveConfig, setLiveConfig] = useState<AppConfig | null>(initialConfig ?? null);
 
   useEffect(() => {
-    const today = getMexicoNow();
-    const currentSaturday = getSaturdayOfWeek(today);
-    const startOfCurrentWeek = new Date(currentSaturday);
-    startOfCurrentWeek.setDate(startOfCurrentWeek.getDate() - 6);
-    startOfCurrentWeek.setHours(0, 0, 0, 0);
-    const startOfCurrentWeekStr = startOfCurrentWeek.toISOString().split('T')[0];
-
-    const loansCol = collection(db, 'loans');
-    const q = query(
-      loansCol,
-      where('startDate', '>=', startOfCurrentWeekStr),
-      limit(1)
+    const unsubClosures = onSnapshot(
+      collection(db, 'weeklyClosures'),
+      (snapshot) => {
+        setWeeklyClosures(snapshot.docs.map(d => ({ id: d.id, ...d.data() } as WeeklyClosure)));
+      },
+      (err) => console.error('Error al escuchar cierres semanales en Precaptura:', err)
     );
-
-    const unsubscribe = onSnapshot(q, (snapshot) => {
-      setHasCurrentWeekLoans(!snapshot.empty);
-    }, (err) => {
-      console.error('Error al verificar préstamos de la semana actual:', err);
-    });
-
-    return () => unsubscribe();
+    const unsubConfig = onSnapshot(
+      doc(db, 'config', 'main'),
+      (snap) => {
+        if (snap.exists()) {
+          setLiveConfig(snap.data() as AppConfig);
+        }
+      },
+      (err) => console.error('Error al escuchar configuración en Precaptura:', err)
+    );
+    return () => {
+      unsubClosures();
+      unsubConfig();
+    };
   }, []);
 
-  const isNextWeekAllowed = hasCurrentWeekLoans;
+  const closureStartWeek = useMemo(() => getClosureStartWeek(liveConfig), [liveConfig]);
 
-  // Available weeks (Saturdays descending)
+  const maxSelectableWeekStr = useMemo(() => {
+    const nowRef = getMexicoNow();
+    if (selectedPlaza) {
+      return getActiveOperationalWeekForPlaza(selectedPlaza, weeklyClosures, nowRef, closureStartWeek);
+    }
+    const plazaIds = initialPlazas.map(p => p.id);
+    return getMaxActiveOperationalWeekAcrossPlazas(plazaIds, weeklyClosures, nowRef, closureStartWeek);
+  }, [selectedPlaza, weeklyClosures, initialPlazas, closureStartWeek]);
+
+  // Available weeks (Saturdays descending), strictly gated by plaza weekly closure status
   const allAvailableWeeks = useMemo(() => {
     const saturdays: Date[] = [];
-    const today = getMexicoNow();
-    const currentSaturday = getSaturdayOfWeek(today);
     const startLimitDate = new Date('2026-07-04T00:00:00');
     const startSaturday = getSaturdayOfWeek(startLimitDate);
-
-    let maxDate = new Date(currentSaturday);
-    if (isNextWeekAllowed) {
-      maxDate.setDate(maxDate.getDate() + 7);
-    }
+    const maxDate = getWeekSaturdayDate(maxSelectableWeekStr);
 
     const currentTemp = new Date(startSaturday);
 
@@ -486,20 +492,17 @@ export function PrecapturaClientPage({
       currentTemp.setDate(currentTemp.getDate() + 7);
     }
     return saturdays.sort((a, b) => b.getTime() - a.getTime());
-  }, [isNextWeekAllowed]);
+  }, [maxSelectableWeekStr]);
 
-  // Set default week to current Saturday
+  // Keep selectedWeek within unlocked weeks for the currently selected plaza
   useEffect(() => {
-    if (allAvailableWeeks.length > 0 && !selectedWeek) {
-      const currentSatStr = getSaturdayOfWeek(getMexicoNow()).toISOString().split('T')[0];
-      const hasCurrent = allAvailableWeeks.some(w => w.toISOString().split('T')[0] === currentSatStr);
-      if (hasCurrent) {
-        setSelectedWeek(currentSatStr);
-      } else {
-        setSelectedWeek(allAvailableWeeks[0].toISOString().split('T')[0]);
-      }
+    if (allAvailableWeeks.length === 0) return;
+    const validWeekStrs = allAvailableWeeks.map(w => toWeekStr(w));
+    if (!selectedWeek || !validWeekStrs.includes(selectedWeek)) {
+      const target = validWeekStrs.includes(maxSelectableWeekStr) ? maxSelectableWeekStr : validWeekStrs[0];
+      setSelectedWeek(target);
     }
-  }, [allAvailableWeeks, selectedWeek]);
+  }, [allAvailableWeeks, selectedWeek, maxSelectableWeekStr]);
 
   // Set default plaza to first available plaza
   useEffect(() => {
@@ -748,8 +751,6 @@ export function PrecapturaClientPage({
         if (!plan) return;
 
         const breakdown = getLoanAbonoSalienteForWeek(loan, plan, week, realtime?.config);
-        const loanSaturday = getSaturdayOfWeek(parseLocalDate(loan.startDate));
-        const loanSaturdayTime = loanSaturday.getTime();
         const targetWeekNumber = breakdown.targetWeekNumber;
 
         const expectedForLoan = breakdown.isActive ? breakdown.netDebe : 0;
@@ -760,19 +761,21 @@ export function PrecapturaClientPage({
 
         const paymentsInWeek = (loan.payments || []).filter(p => {
           if (p.isReverted) return false;
-          const pCollectionDate = p.date ? parseLocalDate(p.date) : (p.registeredWeekDate ? parseLocalDate(p.registeredWeekDate) : null);
+          const pCollectionDate = getPaymentCollectionDate(p);
           const regTime = pCollectionDate ? getSaturdayOfWeek(pCollectionDate).getTime() : 0;
 
-          if (p.isAdvance || p.paymentType === 'adelanto_entrante' || (regTime < weekTime && (p.weekNumber && p.weekNumber === targetWeekNumber))) {
+          if (regTime !== weekTime) {
+            return false;
+          }
+
+          if (p.isAdvance || p.paymentType === 'adelanto_entrante') {
             return false;
           }
 
           if (p.weekNumber && p.weekNumber > 0) {
             return p.weekNumber === targetWeekNumber;
           }
-          const paymentDate = parseLocalDate(p.date);
-          const paymentSaturday = getSaturdayOfWeek(paymentDate);
-          return paymentSaturday.getTime() === weekTime;
+          return true;
         });
         // Regla de Negocio CrediControl:
         // Solo se registra Falla si se capturó MANUALMENTE un abono parcial o en $0.
@@ -811,46 +814,9 @@ export function PrecapturaClientPage({
         realRecuperado += loanRecuperado;
 
         // Sumar abonos de semanas anteriores marcados como recuperados cobrados en esta semana operativa
-        (loan.payments || []).forEach(p => {
-          if (p.isReverted) return;
-          const isRec = Boolean(p.isRecovered || p.paymentType === 'recovered');
-          if (!isRec) return;
+        realRecuperado += calculateLoanRecuperadoForWeek(loan, plan, week, targetWeekNumber, expectedForLoan);
 
-          const pCollectionDate = p.registeredWeekDate ? parseLocalDate(p.registeredWeekDate) : (p.date ? parseLocalDate(p.date) : null);
-          const pSatTime = pCollectionDate ? getSaturdayOfWeek(pCollectionDate).getTime() : 0;
-          if (pSatTime !== weekTime) return;
-
-          if (!p.weekNumber || p.weekNumber !== targetWeekNumber) {
-            realRecuperado += p.amount;
-          } else if (expectedForLoan === 0) {
-            realRecuperado += p.amount;
-          }
-        });
-
-        const advPayments = (loan.payments || []).filter(p => !p.isReverted && (p.isAdvance || p.paymentType === 'adelanto_entrante'));
-        if (loanSaturdayTime === weekTime) {
-          if (advPayments.length > 0) {
-            if (loan.status === 'Paid Off' || loan.status === 'Pagado desde CV') {
-              const totalPaid = (loan.payments || []).filter(p => !p.isReverted).reduce((sum, p) => sum + p.amount, 0);
-              realAdelEnt += totalPaid;
-            } else {
-              realAdelEnt += advPayments.reduce((sum, p) => sum + p.amount, 0);
-            }
-          }
-        } else {
-          (loan.payments || []).forEach(p => {
-            if (p.isReverted) return;
-            const pCollectionDate = p.date ? parseLocalDate(p.date) : (p.registeredWeekDate ? parseLocalDate(p.registeredWeekDate) : null);
-            const pSatTime = pCollectionDate ? getSaturdayOfWeek(pCollectionDate).getTime() : 0;
-            if (pSatTime !== weekTime) return;
-
-            const isFutureWeek = (p.weekNumber && targetWeekNumber > 0) ? (p.weekNumber > targetWeekNumber) : Boolean(p.isAdvance || p.paymentType === 'adelanto_entrante');
-
-            if (isFutureWeek && (p.isAdvance || p.paymentType === 'adelanto_entrante' || (p.weekNumber && p.weekNumber > targetWeekNumber))) {
-              realAdelEnt += p.amount;
-            }
-          });
-        }
+        realAdelEnt += calculateLoanAdelantoEntranteForWeek(loan, week, targetWeekNumber);
       });
 
       return {
@@ -952,7 +918,9 @@ export function PrecapturaClientPage({
             adelEnt: (saved?.isClosed && saved?.adelEnt !== undefined && saved.adelEnt > 0) ? saved.adelEnt : metrics.realAdelEnt,
             adelSal: (saved?.isClosed && saved?.adelSal !== undefined && saved.adelSal > 0) ? saved.adelSal : metrics.realAdelSal,
             defaultFalla: effectiveFalla,
-            defaultRecuperado: (saved?.recuperado !== undefined) ? saved.recuperado : metrics.realRecuperado
+            defaultRecuperado: (saved?.isClosed && saved?.recuperado !== undefined && saved.recuperado > 0)
+              ? saved.recuperado
+              : (metrics.realRecuperado > 0 ? metrics.realRecuperado : (saved?.recuperado ?? 0))
           };
           break;
         }

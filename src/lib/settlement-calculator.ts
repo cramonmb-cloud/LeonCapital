@@ -1,5 +1,5 @@
 import type { Loan, LoanPlan, AppConfig, PromotoraSettlement, PrecapturaRow } from '@/lib/types';
-import { getSaturdayOfWeek, parseLocalDate, getLoanAbonoSalienteForWeek, getLoanSemanaExtraPaidAmountForWeek } from '@/lib/utils';
+import { getSaturdayOfWeek, parseLocalDate, getLoanAbonoSalienteForWeek, getLoanSemanaExtraPaidAmountForWeek, getPaymentCollectionDate, calculateLoanAdelantoEntranteForWeek, calculateLoanRecuperadoForWeek } from '@/lib/utils';
 
 /**
  * Returns previous Saturday date string (YYYY-MM-DD)
@@ -57,8 +57,6 @@ export function computePromotoraWeekMetrics({
     if (!plan) return;
 
     const breakdown = getLoanAbonoSalienteForWeek(loan, plan, targetDate, config);
-    const loanSaturday = getSaturdayOfWeek(parseLocalDate(loan.startDate));
-    const loanSaturdayTime = loanSaturday.getTime();
     const targetWeekNumber = breakdown.targetWeekNumber;
 
     const expectedForLoan = breakdown.isActive ? breakdown.netDebe : 0;
@@ -70,7 +68,7 @@ export function computePromotoraWeekMetrics({
     const paymentsInWeek = (loan.payments || []).filter(p => {
       if (p.isReverted) return false;
 
-      const pCollectionDate = p.date ? parseLocalDate(p.date) : (p.registeredWeekDate ? parseLocalDate(p.registeredWeekDate) : null);
+      const pCollectionDate = getPaymentCollectionDate(p);
       const regTime = pCollectionDate ? getSaturdayOfWeek(pCollectionDate).getTime() : 0;
 
       // El abono debe haberse recaudado físicamente en la semana operativa evaluada
@@ -125,49 +123,10 @@ export function computePromotoraWeekMetrics({
     realRecuperado += loanRecuperado;
 
     // Sumar abonos de semanas anteriores marcados como recuperados cobrados en esta semana operativa
-    (loan.payments || []).forEach(p => {
-      if (p.isReverted) return;
-      const isRec = Boolean(p.isRecovered || p.paymentType === 'recovered');
-      if (!isRec) return;
-
-      const pCollectionDate = p.registeredWeekDate ? parseLocalDate(p.registeredWeekDate) : (p.date ? parseLocalDate(p.date) : null);
-      const pSatTime = pCollectionDate ? getSaturdayOfWeek(pCollectionDate).getTime() : 0;
-      if (pSatTime !== weekTime) return;
-
-      // Si pertenece a una semana diferente a targetWeekNumber (o si en targetWeekNumber no se cobró como cuota esperada)
-      if (!p.weekNumber || p.weekNumber !== targetWeekNumber) {
-        realRecuperado += p.amount;
-      } else if (expectedForLoan === 0) {
-        realRecuperado += p.amount;
-      }
-    });
+    realRecuperado += calculateLoanRecuperadoForWeek(loan, plan, targetDate, targetWeekNumber, expectedForLoan);
 
     // Adelantos entrantes
-    const advPayments = (loan.payments || []).filter(p => !p.isReverted && (p.isAdvance || p.paymentType === 'adelanto_entrante'));
-    if (loanSaturdayTime === weekTime) {
-      if (advPayments.length > 0) {
-        if (loan.status === 'Paid Off' || loan.status === 'Pagado desde CV') {
-          const totalPaid = (loan.payments || []).filter(p => !p.isReverted).reduce((sum, p) => sum + p.amount, 0);
-          realAdelEnt += totalPaid;
-        } else {
-          realAdelEnt += advPayments.reduce((sum, p) => sum + p.amount, 0);
-        }
-      }
-    } else {
-      (loan.payments || []).forEach(p => {
-        if (p.isReverted) return;
-
-        const pCollectionDate = p.date ? parseLocalDate(p.date) : (p.registeredWeekDate ? parseLocalDate(p.registeredWeekDate) : null);
-        const pSatTime = pCollectionDate ? getSaturdayOfWeek(pCollectionDate).getTime() : 0;
-        if (pSatTime !== weekTime) return;
-
-        const isFutureWeek = (p.weekNumber && targetWeekNumber > 0) ? (p.weekNumber > targetWeekNumber) : Boolean(p.isAdvance || p.paymentType === 'adelanto_entrante');
-
-        if (isFutureWeek && (p.isAdvance || p.paymentType === 'adelanto_entrante' || (p.weekNumber && p.weekNumber > targetWeekNumber))) {
-          realAdelEnt += p.amount;
-        }
-      });
-    }
+    realAdelEnt += calculateLoanAdelantoEntranteForWeek(loan, targetDate, targetWeekNumber);
   });
 
   // Extra week calculation
@@ -236,9 +195,16 @@ export function computePromotoraWeekMetrics({
     if (savedSettlement.supervision !== undefined && Number(savedSettlement.supervision) > 0) supervision = Number(savedSettlement.supervision);
     else supervision = Math.round(venta * (supervisionPercent / 100));
     
-    if (savedSettlement.adelEnt !== undefined) adelEnt = Number(savedSettlement.adelEnt);
-    if (savedSettlement.adelSal !== undefined) adelSal = Number(savedSettlement.adelSal);
-    else adelSal = realAdelSal;
+    if (savedSettlement.isClosed && savedSettlement.adelEnt !== undefined && Number(savedSettlement.adelEnt) > 0) {
+      adelEnt = Number(savedSettlement.adelEnt);
+    } else {
+      adelEnt = realAdelEnt;
+    }
+    if (savedSettlement.isClosed && savedSettlement.adelSal !== undefined && Number(savedSettlement.adelSal) > 0) {
+      adelSal = Number(savedSettlement.adelSal);
+    } else {
+      adelSal = realAdelSal;
+    }
 
     // Respetar debeEntregar guardado si existe, o preservar prevDebt + abonoSemanal
     if (savedSettlement.debeEntregar !== undefined && savedSettlement.isClosed) {
@@ -247,8 +213,14 @@ export function computePromotoraWeekMetrics({
       debeEntregar = prevDebt + abonoSemanal;
     }
 
-    if (savedSettlement.falla !== undefined) falla = Number(savedSettlement.falla);
-    if (savedSettlement.recuperado !== undefined) recuperado = Number(savedSettlement.recuperado);
+    if (savedSettlement.falla !== undefined && savedSettlement.isClosed) {
+      falla = Number(savedSettlement.falla);
+    }
+    if (savedSettlement.isClosed && savedSettlement.recuperado !== undefined && Number(savedSettlement.recuperado) > 0) {
+      recuperado = Number(savedSettlement.recuperado);
+    } else {
+      recuperado = realRecuperado > 0 ? realRecuperado : (savedSettlement.recuperado !== undefined ? Number(savedSettlement.recuperado) : 0);
+    }
 
     if (savedSettlement.efectivo !== undefined && savedSettlement.isClosed) {
       efectivo = Number(savedSettlement.efectivo);

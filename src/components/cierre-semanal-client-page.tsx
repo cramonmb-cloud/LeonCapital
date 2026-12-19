@@ -50,9 +50,23 @@ import {
   executeGlobalClosureAction, 
   reopenPlazaClosureAction, 
   reopenGlobalClosureAction,
-  recalculateWeekAction
+  recalculateWeekAction,
+  closeHistoricalWeeksBatchAction
 } from '@/app/inicio/cierre-semanal/actions';
 import { computePromotoraWeekMetrics, getPreviousSaturdayStr } from '@/lib/settlement-calculator';
+import {
+  addWeeksToWeekStr,
+  formatWeekLabelDMY,
+  getActiveOperationalWeekForPlaza,
+  getClosureStartWeek,
+  getLaterClosedWeeksForPlaza,
+  getLaterClosedWeeksGlobal,
+  getPreviousOpenWeeksForPlaza,
+  getPreviousOpenWeeksGlobal,
+  isPlazaClosedInClosure,
+  listPendingHistoricalWeeksBeforeStart,
+  toWeekStr,
+} from '@/lib/closure-utils';
 
 interface CierreSemanalClientPageProps {
   initialPlazas: Plaza[];
@@ -102,26 +116,34 @@ export function CierreSemanalClientPage({
     return (realtime?.config?.appName || initialConfig?.appName || 'León Capital').toUpperCase();
   }, [realtime?.config?.appName, initialConfig?.appName]);
 
-  // Weeks list (20 Saturdays descending)
+  const closureStartWeek = useMemo(() => {
+    return getClosureStartWeek(realtime?.config || initialConfig);
+  }, [realtime?.config, initialConfig]);
+
+  const allPlazaIds = useMemo(() => plazas.map(p => p.id), [plazas]);
+
+  // Weeks list (22 Saturdays descending starting next Saturday)
   const availableWeeks = useMemo(() => {
-    const today = getMexicoNow();
-    const currentSat = getSaturdayOfWeek(today);
+    const calendarSatStr = toWeekStr(getSaturdayOfWeek(getMexicoNow()));
     const list: string[] = [];
-
-    // Include next Saturday + current + previous 18 Saturdays
-    const temp = new Date(currentSat);
-    temp.setDate(temp.getDate() + 7);
-
-    for (let i = 0; i < 22; i++) {
-      list.push(temp.toISOString().split('T')[0]);
-      temp.setDate(temp.getDate() - 7);
+    for (let i = 1; i >= -20; i--) {
+      list.push(addWeeksToWeekStr(calendarSatStr, i));
     }
     return list;
   }, []);
 
   const [selectedWeek, setSelectedWeek] = useState<string>(() => {
-    const today = getMexicoNow();
-    return getSaturdayOfWeek(today).toISOString().split('T')[0];
+    const calendarSatStr = toWeekStr(getSaturdayOfWeek(getMexicoNow()));
+    const anchor = getClosureStartWeek(initialConfig);
+    const pIds = initialPlazas.map(p => p.id);
+    const pendingFromAnchor = getPreviousOpenWeeksGlobal(
+      addWeeksToWeekStr(calendarSatStr, 1),
+      initialClosures,
+      pIds,
+      anchor
+    );
+    const earliestPending = pendingFromAnchor.find(p => p.weekDate <= calendarSatStr);
+    return earliestPending ? earliestPending.weekDate : calendarSatStr;
   });
 
   // Action states
@@ -132,7 +154,7 @@ export function CierreSemanalClientPage({
   // Dialog states
   const [confirmDialog, setConfirmDialog] = useState<{
     isOpen: boolean;
-    type: 'close_plaza' | 'reopen_plaza' | 'close_global' | 'reopen_global';
+    type: 'close_plaza' | 'reopen_plaza' | 'close_global' | 'reopen_global' | 'close_historical';
     plazaId?: string;
     plazaName?: string;
   }>({
@@ -159,6 +181,19 @@ export function CierreSemanalClientPage({
     return Boolean(currentClosure?.isGlobalClosed);
   }, [currentClosure]);
 
+  // Sequential closure validations
+  const pendingHistoricalWeeks = useMemo(() => {
+    return listPendingHistoricalWeeksBeforeStart(weeklyClosures, allPlazaIds, closureStartWeek);
+  }, [weeklyClosures, allPlazaIds, closureStartWeek]);
+
+  const openPrevGlobal = useMemo(() => {
+    return getPreviousOpenWeeksGlobal(selectedWeek, weeklyClosures, allPlazaIds, closureStartWeek);
+  }, [selectedWeek, weeklyClosures, allPlazaIds, closureStartWeek]);
+
+  const laterClosedGlobal = useMemo(() => {
+    return getLaterClosedWeeksGlobal(selectedWeek, weeklyClosures);
+  }, [selectedWeek, weeklyClosures]);
+
   // Previous week string
   const prevWeekStr = useMemo(() => getPreviousSaturdayStr(selectedWeek), [selectedWeek]);
 
@@ -177,8 +212,12 @@ export function CierreSemanalClientPage({
 
   // Compute stats per plaza for the selected week
   const plazaStats = useMemo(() => {
+    const nowRef = getMexicoNow();
     return plazas.map(plaza => {
-      const isPlazaClosed = closedPlazaIds.includes(plaza.id) || isGlobalClosed;
+      const isPlazaClosed = isPlazaClosedInClosure(currentClosure, plaza.id);
+      const blockingPrevWeeks = getPreviousOpenWeeksForPlaza(plaza.id, selectedWeek, weeklyClosures, closureStartWeek);
+      const laterClosedWeeks = getLaterClosedWeeksForPlaza(plaza.id, selectedWeek, weeklyClosures);
+      const activeOperationalWeek = getActiveOperationalWeekForPlaza(plaza.id, weeklyClosures, nowRef, closureStartWeek);
       const plazaLocIds = localidades.filter(l => l.plazaId === plaza.id).map(l => l.id);
       const plazaPromotoras = promotoras.filter(p => plazaLocIds.includes(p.localidadId));
 
@@ -190,6 +229,9 @@ export function CierreSemanalClientPage({
           plazaId: plaza.id,
           plazaName: plaza.name,
           isClosed: true,
+          blockingPrevWeeks,
+          laterClosedWeeks,
+          activeOperationalWeek,
           closedAt: closureSummary.closedAt,
           closedBy: closureSummary.closedBy,
           totalPromotoras: closureSummary.totalPromotoras || plazaPromotoras.length,
@@ -211,26 +253,14 @@ export function CierreSemanalClientPage({
 
       plazaPromotoras.forEach(p => {
         const saved = currentWeekSettlementsByProm.get(p.id);
-        if (saved) {
+        if (saved && saved.isClosed) {
           sumDebe += Number(saved.debeEntregar) || 0;
           sumCobrado += Number(saved.total) || 0;
           sumFalla += Number(saved.falla) || 0;
           sumRecuperado += Number(saved.recuperado) || 0;
-
-          let effectiveVenta = Number(saved.venta) || 0;
-          if (!saved.isClosed && effectiveVenta === 0) {
-            const wTime = parseLocalDate(selectedWeek).getTime();
-            const pLoans = loans.filter(l => l.promotoraId === p.id);
-            const realV = pLoans
-              .filter(l => getSaturdayOfWeek(parseLocalDate(l.startDate)).getTime() === wTime)
-              .reduce((sum, l) => sum + (Number(l.amount) || 0), 0);
-            if (realV > 0) {
-              effectiveVenta = realV;
-            }
-          }
-          sumVenta += effectiveVenta;
+          sumVenta += Number(saved.venta) || 0;
         } else {
-          // Dynamic calculation
+          // Live calculation for open weeks (merging saved percentages/overrides when present)
           const prevS = prevWeekSettlementsByProm.get(p.id);
           const computed = computePromotoraWeekMetrics({
             promotoraId: p.id,
@@ -240,6 +270,7 @@ export function CierreSemanalClientPage({
             loanPlans,
             config: realtime?.config,
             prevSettlement: prevS,
+            savedSettlement: saved,
           });
           sumDebe += computed.debeEntregar;
           sumCobrado += computed.total;
@@ -253,6 +284,9 @@ export function CierreSemanalClientPage({
         plazaId: plaza.id,
         plazaName: plaza.name,
         isClosed: isPlazaClosed,
+        blockingPrevWeeks,
+        laterClosedWeeks,
+        activeOperationalWeek,
         closedAt: closureSummary?.closedAt,
         closedBy: closureSummary?.closedBy,
         totalPromotoras: plazaPromotoras.length,
@@ -268,9 +302,9 @@ export function CierreSemanalClientPage({
     plazas, 
     localidades, 
     promotoras, 
-    closedPlazaIds, 
-    isGlobalClosed, 
     currentClosure, 
+    weeklyClosures,
+    closureStartWeek,
     currentWeekSettlementsByProm, 
     prevWeekSettlementsByProm, 
     selectedWeek, 
@@ -321,7 +355,7 @@ export function CierreSemanalClientPage({
 
     return pPromotoras.map(p => {
       const saved = currentWeekSettlementsByProm.get(p.id);
-      if (saved) {
+      if (saved && saved.isClosed) {
         return {
           id: p.id,
           name: p.name,
@@ -333,7 +367,7 @@ export function CierreSemanalClientPage({
           comicion: saved.comicion,
           supervision: saved.supervision || 0,
           deuda: saved.deuda,
-          isFrozen: Boolean(saved.isClosed),
+          isFrozen: true,
         };
       }
 
@@ -346,6 +380,7 @@ export function CierreSemanalClientPage({
         loanPlans,
         config: realtime?.config,
         prevSettlement: prevS,
+        savedSettlement: saved,
       });
 
       return {
@@ -448,6 +483,17 @@ export function CierreSemanalClientPage({
         });
         if (res.success) {
           toast({ title: 'Semana Reabierta', description: res.message });
+        } else {
+          toast({ title: 'Error', description: res.message, variant: 'destructive' });
+        }
+      } else if (type === 'close_historical') {
+        setIsProcessingGlobal(true);
+        const res = await closeHistoricalWeeksBatchAction({
+          weekDates: pendingHistoricalWeeks.map(h => h.weekDate),
+          username,
+        });
+        if (res.success) {
+          toast({ title: 'Semanas Históricas Cerradas', description: res.message });
         } else {
           toast({ title: 'Error', description: res.message, variant: 'destructive' });
         }
@@ -586,7 +632,8 @@ export function CierreSemanalClientPage({
                     <Button
                       variant="outline"
                       className="border-neutral-300 text-neutral-700 hover:bg-neutral-100 font-medium h-10 px-4 gap-2"
-                      disabled={isProcessingGlobal || isRecalculating}
+                      disabled={isProcessingGlobal || isRecalculating || laterClosedGlobal.length > 0}
+                      title={laterClosedGlobal.length > 0 ? `Reabre primero la semana ${formatDateLabel(laterClosedGlobal[laterClosedGlobal.length - 1])}` : 'Reabrir toda la semana'}
                       onClick={() => setConfirmDialog({
                         isOpen: true,
                         type: 'reopen_global',
@@ -598,7 +645,8 @@ export function CierreSemanalClientPage({
                   ) : (
                     <Button
                       className="bg-[#1e3a8a] hover:bg-[#172554] text-white font-medium h-10 px-5 gap-2 shadow-sm"
-                      disabled={isProcessingGlobal || isRecalculating}
+                      disabled={isProcessingGlobal || isRecalculating || openPrevGlobal.length > 0}
+                      title={openPrevGlobal.length > 0 ? `Debes cerrar primero la semana ${formatDateLabel(openPrevGlobal[0].weekDate)}` : 'Cerrar toda la semana'}
                       onClick={() => setConfirmDialog({
                         isOpen: true,
                         type: 'close_global',
@@ -612,6 +660,46 @@ export function CierreSemanalClientPage({
               )}
             </div>
           </div>
+
+          {!isGlobalClosed && !companyStats.allPlazasClosed && openPrevGlobal.length > 0 && (
+            <div className="mt-4 p-3 rounded-lg border border-amber-300 bg-amber-50/90 text-amber-950 flex flex-col sm:flex-row sm:items-center sm:justify-between gap-2 text-xs">
+              <div className="flex items-start sm:items-center gap-2">
+                <AlertCircle className="h-4 w-4 text-amber-600 shrink-0 mt-0.5 sm:mt-0" />
+                <span>
+                  Esta semana aún no se puede cerrar: la semana anterior <strong>{formatDateLabel(openPrevGlobal[0].weekDate)}</strong> sigue abierta en{' '}
+                  {openPrevGlobal[0].openPlazaIds.length} plaza(s). Cierra en orden para habilitar las semanas siguientes.
+                </span>
+              </div>
+              <Button
+                type="button"
+                variant="outline"
+                size="sm"
+                className="h-7 text-xs border-amber-400 bg-white text-amber-900 hover:bg-amber-100 shrink-0"
+                onClick={() => setSelectedWeek(openPrevGlobal[0].weekDate)}
+              >
+                Ir a {formatDateLabel(openPrevGlobal[0].weekDate)}
+              </Button>
+            </div>
+          )}
+
+          {isAdmin && pendingHistoricalWeeks.length > 0 && (
+            <div className="mt-4 p-3 rounded-lg border border-slate-200 bg-slate-50 text-slate-700 flex flex-col sm:flex-row sm:items-center sm:justify-between gap-2 text-xs">
+              <div>
+                Control secuencial activo desde <strong>{formatDateLabel(closureStartWeek)}</strong>. Existen{' '}
+                <strong>{pendingHistoricalWeeks.length}</strong> semana(s) histórica(s) anteriores sin cerrar ({pendingHistoricalWeeks.map(h => formatDateLabel(h.weekDate)).join(', ')}).
+              </div>
+              <Button
+                type="button"
+                variant="outline"
+                size="sm"
+                disabled={isProcessingGlobal}
+                className="h-7 text-xs border-slate-300 bg-white hover:bg-slate-100 shrink-0"
+                onClick={() => setConfirmDialog({ isOpen: true, type: 'close_historical' })}
+              >
+                Cerrar {pendingHistoricalWeeks.length} semanas anteriores
+              </Button>
+            </div>
+          )}
 
           {/* KPI Summary Cards */}
           <div className="grid grid-cols-2 md:grid-cols-3 lg:grid-cols-6 gap-3 mt-6 pt-6 border-t">
@@ -698,9 +786,14 @@ export function CierreSemanalClientPage({
                 return (
                   <TableRow key={plaza.plazaId} className="hover:bg-neutral-50/50">
                     <TableCell className="font-semibold text-neutral-900">
-                      <div className="flex items-center gap-2">
-                        <Building2 className="h-4 w-4 text-neutral-500" />
-                        <span>{plaza.plazaName}</span>
+                      <div className="flex flex-col gap-0.5">
+                        <div className="flex items-center gap-2">
+                          <Building2 className="h-4 w-4 text-neutral-500" />
+                          <span>{plaza.plazaName}</span>
+                        </div>
+                        <span className="text-[11px] font-medium text-neutral-500 pl-6">
+                          Opera en semana: <strong className="text-neutral-700">{formatDateLabel(plaza.activeOperationalWeek)}</strong>
+                        </span>
                       </div>
                     </TableCell>
 
@@ -718,10 +811,21 @@ export function CierreSemanalClientPage({
                           )}
                         </div>
                       ) : (
-                        <Badge variant="outline" className="text-neutral-600 border-neutral-300 gap-1 text-[11px] font-semibold px-2 py-0.5">
-                          <Unlock className="h-3 w-3 text-neutral-400" />
-                          ABIERTA
-                        </Badge>
+                        <div className="space-y-1">
+                          <Badge variant="outline" className="text-neutral-600 border-neutral-300 gap-1 text-[11px] font-semibold px-2 py-0.5">
+                            <Unlock className="h-3 w-3 text-neutral-400" />
+                            ABIERTA
+                          </Badge>
+                          {plaza.blockingPrevWeeks.length > 0 && (
+                            <button
+                              type="button"
+                              onClick={() => setSelectedWeek(plaza.blockingPrevWeeks[0])}
+                              className="block text-[10px] text-amber-700 hover:underline font-medium text-left"
+                            >
+                              Pendiente: {formatDateLabel(plaza.blockingPrevWeeks[0])}
+                            </button>
+                          )}
+                        </div>
                       )}
                     </TableCell>
 
@@ -768,7 +872,8 @@ export function CierreSemanalClientPage({
                                 variant="outline"
                                 size="sm"
                                 className="h-8 px-3 border-neutral-300 text-neutral-700 hover:bg-neutral-100 font-medium"
-                                disabled={isBusy}
+                                disabled={isBusy || plaza.laterClosedWeeks.length > 0}
+                                title={plaza.laterClosedWeeks.length > 0 ? `Reabre primero la semana ${formatDateLabel(plaza.laterClosedWeeks[plaza.laterClosedWeeks.length - 1])}` : 'Reabrir plaza'}
                                 onClick={() => setConfirmDialog({
                                   isOpen: true,
                                   type: 'reopen_plaza',
@@ -787,7 +892,8 @@ export function CierreSemanalClientPage({
                               <Button
                                 size="sm"
                                 className="h-8 px-3 bg-[#1e3a8a] hover:bg-[#172554] text-white font-medium shadow-none"
-                                disabled={isBusy}
+                                disabled={isBusy || plaza.blockingPrevWeeks.length > 0}
+                                title={plaza.blockingPrevWeeks.length > 0 ? `Debes cerrar primero la semana ${formatDateLabel(plaza.blockingPrevWeeks[0])}` : 'Cerrar plaza'}
                                 onClick={() => setConfirmDialog({
                                   isOpen: true,
                                   type: 'close_plaza',
@@ -826,9 +932,11 @@ export function CierreSemanalClientPage({
               {confirmDialog.type.includes('close') ? (
                 <>
                   <Lock className="h-5 w-5 text-[#1e3a8a]" />
-                  {confirmDialog.type === 'close_global' 
-                    ? '¿Cerrar toda la semana global?' 
-                    : `¿Cerrar plaza ${confirmDialog.plazaName}?`}
+                  {confirmDialog.type === 'close_global'
+                    ? '¿Cerrar toda la semana global?'
+                    : confirmDialog.type === 'close_historical'
+                      ? '¿Cerrar semanas históricas anteriores?'
+                      : `¿Cerrar plaza ${confirmDialog.plazaName}?`}
                 </>
               ) : (
                 <>
@@ -840,6 +948,12 @@ export function CierreSemanalClientPage({
               )}
             </DialogTitle>
             <DialogDescription className="text-sm text-neutral-600 pt-2">
+              {confirmDialog.type === 'close_historical' && (
+                <>
+                  Se cerrarán y congelarán las <strong>{pendingHistoricalWeeks.length} semanas históricas</strong> anteriores al inicio del control ({formatDateLabel(closureStartWeek)}):{' '}
+                  <strong>{pendingHistoricalWeeks.map(h => formatDateLabel(h.weekDate)).join(', ')}</strong>.
+                </>
+              )}
               {confirmDialog.type === 'close_global' && (
                 <>
                   Al cerrar toda la semana, se calcularán y guardarán permanentemente en la base de datos 

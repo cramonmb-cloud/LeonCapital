@@ -5,8 +5,25 @@ import { collection, doc, addDoc, serverTimestamp, updateDoc, runTransaction, in
 import { db } from '@/lib/firebase';
 import { revalidatePath } from 'next/cache';
 import { getLoanPlan, getClient, getLoan, getAppConfig } from '@/lib/firestore-data';
-import { getSaturdayOfWeek, getMexicoNow, getCurrentLoanWeekNumber, parseLocalDate, getExtraWeekThreshold, doesLoanHavePenalty } from '@/lib/utils';
+import { getSaturdayOfWeek, getMexicoNow, getCurrentLoanWeekNumber, parseLocalDate, getExtraWeekThreshold, doesLoanHavePenalty, getPaymentCollectionDate } from '@/lib/utils';
 import { computePromotoraWeekMetrics, getPreviousSaturdayStr } from '@/lib/settlement-calculator';
+import {
+    buildPromotoraToPlazaMap,
+    fetchClosureContext,
+    resolveActiveWeekForPromotoraServer,
+} from '@/lib/closure-server';
+import {
+    formatWeekLabelDMY,
+    getActiveOperationalWeekForPlaza,
+    getWeekSaturdayDate,
+    toWeekStr,
+} from '@/lib/closure-utils';
+
+async function resolveActiveWeekForLoanId(loanId: string) {
+    const loanSnap = await getDoc(doc(db, 'loans', loanId));
+    const promotoraId = loanSnap.exists() ? (loanSnap.data() as Loan).promotoraId : undefined;
+    return resolveActiveWeekForPromotoraServer(promotoraId);
+}
 
 // Helper to handle Firestore dates consistently in server actions
 const parseFirestoreDate = (date: any): Date => parseLocalDate(date);
@@ -48,7 +65,8 @@ export type CreateLoanInput = {
 export async function createLoanAction(input: CreateLoanInput) {
     try {
         const mexicoNow = getMexicoNow();
-        const saturday = getSaturdayOfWeek(mexicoNow);
+        const activeWeekInfo = await resolveActiveWeekForPromotoraServer(input.promotoraId);
+        const saturday = activeWeekInfo.activeWeekDate;
 
         let clientId = input.client.id;
 
@@ -309,7 +327,9 @@ export async function changeLoansPromotoraAction(loanIds: string[], targetPromot
 export async function registerPaymentAction(loanId: string, paymentStartDate: Date, amountPaid: number, startingWeekNumber: number, userId?: string) {
     try {
         let targetPromotoraId: string | undefined;
-        const paymentWeekDateStr: string = getSaturdayOfWeek(getMexicoNow()).toISOString().split('T')[0];
+        const activeWeekInfo = await resolveActiveWeekForLoanId(loanId);
+        const paymentWeekDateStr: string = activeWeekInfo.activeWeekStr;
+        const activeWeekDate: Date = activeWeekInfo.activeWeekDate;
 
         await runTransaction(db, async (transaction) => {
             const loanRef = doc(db, 'loans', loanId);
@@ -341,7 +361,7 @@ export async function registerPaymentAction(loanId: string, paymentStartDate: Da
 
             const loanStartDate = parseFirestoreDate(loan.startDate);
             const loanStartSat = getSaturdayOfWeek(loanStartDate);
-            const currentLoanWeek = Math.max(1, getCurrentLoanWeekNumber(loanStartDate));
+            const currentLoanWeek = Math.max(1, getCurrentLoanWeekNumber(loanStartDate, activeWeekDate));
             const baseTerm = loanPlan.termInWeeks;
 
             // Reemplazar o añadir el pago con distribución o procesar eliminación
@@ -552,7 +572,7 @@ export async function registerPaymentAction(loanId: string, paymentStartDate: Da
             }
 
             // REGLA DINÁMICA DE CARTERA VENCIDA Y PENALIZACIÓN
-            const hasPenalty = doesLoanHavePenalty({ ...loan, payments: allPayments }, baseTerm, weeklyPayment, penaltyThreshold);
+            const hasPenalty = doesLoanHavePenalty({ ...loan, payments: allPayments }, baseTerm, weeklyPayment, penaltyThreshold, activeWeekDate);
             const isExpired = currentLoanWeek > baseTerm;
             const totalTerm = baseTerm + (hasPenalty ? 1 : 0);
             const totalExpected = totalTerm * weeklyPayment;
@@ -625,6 +645,9 @@ export async function manualAdjustPaymentAction(
     try {
         let adjustedPromotoraId: string | undefined;
         let targetWeekDateStr: string | undefined;
+        const activeWeekInfo = await resolveActiveWeekForLoanId(loanId);
+        const activeWeekStr = activeWeekInfo.activeWeekStr;
+        const activeWeekDate = activeWeekInfo.activeWeekDate;
 
         await runTransaction(db, async (transaction) => {
             const loanRef = doc(db, 'loans', loanId);
@@ -669,7 +692,7 @@ export async function manualAdjustPaymentAction(
                 allPayments = currentPayments.filter(p => Number(p.weekNumber) !== Number(weekNumber));
             } else {
                 const otherPayments = currentPayments.filter(p => Number(p.weekNumber) !== Number(weekNumber));
-                const paymentWeekDateStr = getSaturdayOfWeek(getMexicoNow()).toISOString().split('T')[0];
+                const paymentWeekDateStr = activeWeekStr;
 
                 let newPayment: Payment;
                 if (tag === 'falla') {
@@ -734,7 +757,7 @@ export async function manualAdjustPaymentAction(
                 allPayments = [...otherPayments, newPayment].sort((a, b) => Number(a.weekNumber) - Number(b.weekNumber));
             }
 
-            const currentLoanWeek = Math.max(1, getCurrentLoanWeekNumber(loanStartDate));
+            const currentLoanWeek = Math.max(1, getCurrentLoanWeekNumber(loanStartDate, activeWeekDate));
 
             const originalTotalPaid = (loan.payments || []).reduce((acc, p) => acc + p.amount, 0);
             const newTotalPaid = allPayments.reduce((acc, p) => acc + p.amount, 0);
@@ -758,7 +781,7 @@ export async function manualAdjustPaymentAction(
             }
 
             const baseTerm = loanPlan.termInWeeks;
-            const hasPenalty = doesLoanHavePenalty({ ...loan, payments: allPayments }, baseTerm, weeklyPayment, penaltyThreshold);
+            const hasPenalty = doesLoanHavePenalty({ ...loan, payments: allPayments }, baseTerm, weeklyPayment, penaltyThreshold, activeWeekDate);
             
             const isExpired = currentLoanWeek > baseTerm;
             const totalTerm = baseTerm + (hasPenalty ? 1 : 0);
@@ -831,6 +854,7 @@ export async function removeExtraWeekPenaltyAction(
 
     try {
         let clientName: string = 'Cliente';
+        const activeWeekInfo = await resolveActiveWeekForLoanId(loanId);
 
         await runTransaction(db, async (transaction) => {
             const loanRef = doc(db, 'loans', loanId);
@@ -859,7 +883,7 @@ export async function removeExtraWeekPenaltyAction(
                 return true;
             });
 
-            const currentLoanWeek = Math.max(1, getCurrentLoanWeekNumber(parseFirestoreDate(loan.startDate)));
+            const currentLoanWeek = Math.max(1, getCurrentLoanWeekNumber(parseFirestoreDate(loan.startDate), activeWeekInfo.activeWeekDate));
             const newTotalPaid = cleanedPayments.reduce((acc, p) => acc + p.amount, 0);
 
             // Plazo sin penalización = baseTerm
@@ -920,6 +944,7 @@ export async function restoreExtraWeekPenaltyAction(
 
     try {
         let clientName: string = 'Cliente';
+        const activeWeekInfo = await resolveActiveWeekForLoanId(loanId);
 
         await runTransaction(db, async (transaction) => {
             const loanRef = doc(db, 'loans', loanId);
@@ -943,9 +968,9 @@ export async function restoreExtraWeekPenaltyAction(
             const weeklyPayment = loanPlan ? (loan.amount / 1000) * loanPlan.weeklyPaymentRate : 0;
 
             const currentPayments = loan.payments || [];
-            const hasPenalty = doesLoanHavePenalty({ ...loan, extraWeekWaived: false }, baseTerm, weeklyPayment, penaltyThreshold);
+            const hasPenalty = doesLoanHavePenalty({ ...loan, extraWeekWaived: false }, baseTerm, weeklyPayment, penaltyThreshold, activeWeekInfo.activeWeekDate);
 
-            const currentLoanWeek = Math.max(1, getCurrentLoanWeekNumber(parseFirestoreDate(loan.startDate)));
+            const currentLoanWeek = Math.max(1, getCurrentLoanWeekNumber(parseFirestoreDate(loan.startDate), activeWeekInfo.activeWeekDate));
             const newTotalPaid = currentPayments.reduce((acc, p) => acc + p.amount, 0);
 
             const totalTerm = baseTerm + (hasPenalty ? 1 : 0);
@@ -1216,6 +1241,7 @@ export async function syncPromotoraSettlementsFromWeek(promotoraId: string, from
 
 export async function payOffLoanAction(loanId: string, userId?: string) {
     try {
+        const activeWeekInfo = await resolveActiveWeekForLoanId(loanId);
         const result = await runTransaction(db, async (transaction) => {
             const loanRef = doc(db, "loans", loanId);
             const loanDoc = await transaction.get(loanRef);
@@ -1238,7 +1264,7 @@ export async function payOffLoanAction(loanId: string, userId?: string) {
 
             const weeklyPayment = (loan.amount / 1000) * loanPlan.weeklyPaymentRate;
             const loanStartDate = parseFirestoreDate(loan.startDate);
-            const currentLoanWeek = Math.max(1, getCurrentLoanWeekNumber(loanStartDate));
+            const currentLoanWeek = Math.max(1, getCurrentLoanWeekNumber(loanStartDate, activeWeekInfo.activeWeekDate));
             
             const baseTerm = loanPlan.termInWeeks;
             const isExpired = currentLoanWeek > baseTerm;
@@ -1248,7 +1274,7 @@ export async function payOffLoanAction(loanId: string, userId?: string) {
                 date: parseFirestoreDate(p.date).toISOString()
             }));
 
-            const hasPenalty = doesLoanHavePenalty({ ...loan, payments: currentPayments }, baseTerm, weeklyPayment, penaltyThreshold);
+            const hasPenalty = doesLoanHavePenalty({ ...loan, payments: currentPayments }, baseTerm, weeklyPayment, penaltyThreshold, activeWeekInfo.activeWeekDate);
             const totalTerm = baseTerm + (hasPenalty ? 1 : 0);
             
             const totalExpected = totalTerm * weeklyPayment;
@@ -1269,7 +1295,7 @@ export async function payOffLoanAction(loanId: string, userId?: string) {
             const newPayments = [...currentPayments];
             let remainingToDistribute = settlementAmount;
 
-            const liquidationWeekStr = getSaturdayOfWeek(getMexicoNow()).toISOString().split('T')[0];
+            const liquidationWeekStr = activeWeekInfo.activeWeekStr;
             for (let w = 1; w <= totalTerm; w++) {
                 const existingIndex = newPayments.findIndex(p => p.weekNumber === w);
                 const currentPaid = existingIndex >= 0 ? newPayments[existingIndex].amount : 0;
@@ -1367,10 +1393,12 @@ export async function accumulateAssumedPaymentsAction(
     overdueAbonos?: { loanId: string; amount: number; gestor?: string }[]
 ) {
     try {
-        const [plansSnap, clientsSnap, configSnap] = await Promise.all([
+        const [plansSnap, clientsSnap, configSnap, closureCtx, promToPlazaMap] = await Promise.all([
             getDocs(collection(db, 'loanPlans')),
             getDocs(collection(db, 'clients')),
-            getDoc(doc(db, 'config', 'main'))
+            getDoc(doc(db, 'config', 'main')),
+            fetchClosureContext(),
+            buildPromotoraToPlazaMap(),
         ]);
         const loanPlans = plansSnap.docs.map(d => ({ id: d.id, ...d.data() } as LoanPlan));
         const clients = clientsSnap.docs.map(d => ({ id: d.id, ...d.data() } as Client));
@@ -1381,7 +1409,8 @@ export async function accumulateAssumedPaymentsAction(
         let overdueCount = 0;
 
         const mexicoNow = getMexicoNow();
-        const referenceDate = cutoffDateStr ? getSaturdayOfWeek(parseLocalDate(cutoffDateStr)) : mexicoNow;
+        const requestedCutoffStr = cutoffDateStr ? toWeekStr(cutoffDateStr) : undefined;
+        const explicitReferenceDate = requestedCutoffStr ? getWeekSaturdayDate(requestedCutoffStr) : undefined;
 
         // Particionar loanIds en bloques seguros (CHUNK_SIZE = 40) para garantizar
         // que no se exceda el límite de 500 operaciones por transacción de Firestore
@@ -1426,23 +1455,36 @@ export async function accumulateAssumedPaymentsAction(
                     const weeklyPayment = (loan.amount / 1000) * plan.weeklyPaymentRate;
                     const loanStartDate = parseFirestoreDate(loan.startDate);
                     const loanStartSat = getSaturdayOfWeek(loanStartDate);
+
+                    const loanPlazaId = promToPlazaMap.get(loan.promotoraId || '') || '';
+                    const plazaActiveWeekStr = getActiveOperationalWeekForPlaza(
+                        loanPlazaId,
+                        closureCtx.closures,
+                        mexicoNow,
+                        closureCtx.closureStartWeek
+                    );
+                    const plazaActiveWeekDate = getWeekSaturdayDate(plazaActiveWeekStr);
+                    if (requestedCutoffStr && requestedCutoffStr > plazaActiveWeekStr) {
+                        throw new Error(`La semana ${formatWeekLabelDMY(requestedCutoffStr)} aún no está habilitada para la plaza de ${client?.name || 'este préstamo'}. Primero debes cerrar la semana ${formatWeekLabelDMY(plazaActiveWeekStr)} en Cierre Semanal.`);
+                    }
+                    const effectiveRefDate = explicitReferenceDate || plazaActiveWeekDate;
                     
                     // Si se especificó fecha de corte, ignorar préstamos con fecha de inicio posterior a esa fecha
-                    if (cutoffDateStr && loanStartSat.getTime() > referenceDate.getTime()) {
+                    if (cutoffDateStr && loanStartSat.getTime() > effectiveRefDate.getTime()) {
                         continue;
                     }
 
-                    // La semana hasta la cual se debe llenar se calcula en base a la fecha de referencia elegida,
-                    // garantizando que NUNCA se adelanten pagos de semanas futuras a la semana en curso real
-                    const realCurrentLoanWeek = getCurrentLoanWeekNumber(loanStartDate, mexicoNow);
-                    const targetLoanWeek = getCurrentLoanWeekNumber(loanStartDate, referenceDate);
+                    // La semana hasta la cual se debe llenar se calcula en base a la semana activa de la plaza,
+                    // garantizando que NUNCA se adelanten pagos más allá de la semana operativa habilitada
+                    const realCurrentLoanWeek = getCurrentLoanWeekNumber(loanStartDate, plazaActiveWeekDate);
+                    const targetLoanWeek = getCurrentLoanWeekNumber(loanStartDate, effectiveRefDate);
                     const currentWeekToFill = Math.max(0, Math.min(targetLoanWeek, realCurrentLoanWeek, plan.termInWeeks));
                     
                     const currentPayments = loan.payments || [];
                     let hasChanges = false;
                     const newPayments = currentPayments.map(p => {
                         const weekSatMs = loanStartSat.getTime() + (p.weekNumber * 7 * 24 * 3600 * 1000);
-                        const pCollectionDate = p.date ? parseLocalDate(p.date) : (p.registeredWeekDate ? parseLocalDate(p.registeredWeekDate) : null);
+                        const pCollectionDate = getPaymentCollectionDate(p);
                         const regTime = pCollectionDate ? getSaturdayOfWeek(pCollectionDate).getTime() : weekSatMs;
                         const isAdv = Boolean(p.isAdvance || p.paymentType === 'adelanto_entrante' || regTime < weekSatMs);
 
@@ -1517,7 +1559,7 @@ export async function accumulateAssumedPaymentsAction(
 
                     // REGLA DINÁMICA DE CARTERA VENCIDA Y LIQUIDACIÓN AUTOMÁTICA
                     const baseTerm = plan.termInWeeks;
-                    const hasPenalty = doesLoanHavePenalty({ ...loan, payments: newPayments }, baseTerm, weeklyPayment, penaltyThreshold, mexicoNow);
+                    const hasPenalty = doesLoanHavePenalty({ ...loan, payments: newPayments }, baseTerm, weeklyPayment, penaltyThreshold, plazaActiveWeekDate);
                     
                     const totalTerm = baseTerm + (hasPenalty ? 1 : 0);
                     const totalExpected = totalTerm * weeklyPayment;
@@ -1566,6 +1608,18 @@ export async function accumulateAssumedPaymentsAction(
                         if (!oPlan) continue;
                         const oClient = clients.find(c => c.id === oLoan.clientId);
 
+                        const oPlazaId = promToPlazaMap.get(oLoan.promotoraId || '') || '';
+                        const cvPaymentWeekDateStr = getActiveOperationalWeekForPlaza(
+                            oPlazaId,
+                            closureCtx.closures,
+                            mexicoNow,
+                            closureCtx.closureStartWeek
+                        );
+                        const oActiveWeekDate = getWeekSaturdayDate(cvPaymentWeekDateStr);
+                        if (requestedCutoffStr && requestedCutoffStr > cvPaymentWeekDateStr) {
+                            throw new Error(`La semana ${formatWeekLabelDMY(requestedCutoffStr)} aún no está habilitada para la plaza de ${oClient?.name || 'este préstamo'}. Primero debes cerrar la semana ${formatWeekLabelDMY(cvPaymentWeekDateStr)}.`);
+                        }
+
                         const wp = (oLoan.amount / 1000) * oPlan.weeklyPaymentRate;
                         const baseTerm = oPlan.termInWeeks;
                         let remaining = abonoItem.amount;
@@ -1585,7 +1639,8 @@ export async function accumulateAssumedPaymentsAction(
                                         amount: p.amount + toAdd,
                                         isRecovered: true,
                                         isAccumulated: true,
-                                        paymentType: 'recovered'
+                                        paymentType: 'recovered',
+                                        registeredWeekDate: cvPaymentWeekDateStr
                                     };
                                     remaining -= toAdd;
                                 }
@@ -1597,7 +1652,8 @@ export async function accumulateAssumedPaymentsAction(
                                     weekNumber: w,
                                     isRecovered: true,
                                     isAccumulated: true,
-                                    paymentType: 'recovered'
+                                    paymentType: 'recovered',
+                                    registeredWeekDate: cvPaymentWeekDateStr
                                 });
                                 remaining -= toPay;
                             }
@@ -1614,14 +1670,15 @@ export async function accumulateAssumedPaymentsAction(
                                 weekNumber: nextW,
                                 isRecovered: true,
                                 isAccumulated: true,
-                                paymentType: 'recovered'
+                                paymentType: 'recovered',
+                                registeredWeekDate: cvPaymentWeekDateStr
                             });
                             remaining -= toPay;
                         }
 
                         // 3. Recalcular saldo y status
                         const newTotalPaid = updatedPayments.filter(p => !p.isReverted).reduce((sum, p) => sum + p.amount, 0);
-                        const hasPenalty = doesLoanHavePenalty({ ...oLoan, payments: updatedPayments }, baseTerm, wp, penaltyThreshold, mexicoNow);
+                        const hasPenalty = doesLoanHavePenalty({ ...oLoan, payments: updatedPayments }, baseTerm, wp, penaltyThreshold, oActiveWeekDate);
                         const totalExpected = (baseTerm + (hasPenalty ? 1 : 0)) * wp;
                         const newBalance = Math.max(0, totalExpected - newTotalPaid);
                         const newStatus: Loan['status'] = newBalance <= 0 ? 'Pagado desde CV' : 'Overdue';

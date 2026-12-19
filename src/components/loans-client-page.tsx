@@ -66,11 +66,18 @@ import Link from 'next/link';
 import { CreateLoanDialog } from '@/components/create-loan-dialog';
 import { ScrollArea } from '@/components/ui/scroll-area';
 import { Tooltip, TooltipProvider, TooltipContent, TooltipTrigger } from '@/components/ui/tooltip';
-import type { Client, Loan, LoanPlan, Payment, Plaza, Localidad, Promotora, AppUser, AppConfig } from '@/lib/types';
+import type { Client, Loan, LoanPlan, Payment, Plaza, Localidad, Promotora, AppUser, AppConfig, WeeklyClosure } from '@/lib/types';
 import { RegisterPaymentDialog } from './register-payment-dialog';
 import { RemoveExtraWeekDialog } from './remove-extra-week-dialog';
 import { useRouter } from 'next/navigation';
-import { cn, getSaturdayOfWeek, getMexicoNow, getCurrentLoanWeekNumber, parseLocalDate, getExtraWeekThreshold, doesLoanHavePenalty } from '@/lib/utils';
+import { cn, getSaturdayOfWeek, getMexicoNow, getCurrentLoanWeekNumber, parseLocalDate, getExtraWeekThreshold, doesLoanHavePenalty, getPaymentCollectionDate } from '@/lib/utils';
+import {
+  formatWeekLabelDMY,
+  getActiveOperationalWeekForPlaza,
+  getClosureStartWeek,
+  getMaxActiveOperationalWeekAcrossPlazas,
+  getWeekSaturdayDate,
+} from '@/lib/closure-utils';
 import jsPDF from 'jspdf';
 import 'jspdf-autotable';
 import type { UserOptions } from 'jspdf-autotable';
@@ -98,9 +105,10 @@ interface LoansClientPageProps {
     initialLocalidades: Localidad[];
     initialPromotoras: Promotora[];
     initialConfig?: AppConfig | null;
+    initialClosures?: WeeklyClosure[];
 }
 
-export function LoansClientPage({ initialClients, initialLoanPlans, initialPlazas, initialLocalidades, initialPromotoras, initialConfig }: LoansClientPageProps) {
+export function LoansClientPage({ initialClients, initialLoanPlans, initialPlazas, initialLocalidades, initialPromotoras, initialConfig, initialClosures = [] }: LoansClientPageProps) {
   const activeLoansQuery = useMemo(() => query(
     collection(db, 'loans'),
     where('status', 'in', ['Active', 'Overdue', 'Paid Off', 'Pagado desde CV'])
@@ -111,9 +119,10 @@ export function LoansClientPage({ initialClients, initialLoanPlans, initialPlaza
     loanPlans: initialLoanPlans,
     plazas: initialPlazas,
     localidades: initialLocalidades,
-    promotoras: initialPromotoras
+    promotoras: initialPromotoras,
+    weeklyClosures: initialClosures,
   }, {
-    enabledCollections: ['loans', 'clients', 'loanPlans', 'plazas', 'localidades', 'promotoras', 'config', 'personal'],
+    enabledCollections: ['loans', 'clients', 'loanPlans', 'plazas', 'localidades', 'promotoras', 'config', 'personal', 'weeklyClosures'],
     queries: {
       loans: activeLoansQuery
     }
@@ -132,6 +141,23 @@ export function LoansClientPage({ initialClients, initialLoanPlans, initialPlaza
   const [selectedPlaza, setSelectedPlaza] = useState<string>('');
   const [selectedLocalidad, setSelectedLocalidad] = useState<string>('');
   const [selectedPromotora, setSelectedPromotora] = useState<string>('');
+
+  const weeklyClosures = useMemo(
+    () => (data?.weeklyClosures?.length ? data.weeklyClosures : initialClosures),
+    [data?.weeklyClosures, initialClosures]
+  );
+  const closureStartWeek = useMemo(
+    () => getClosureStartWeek(data?.config || initialConfig),
+    [data?.config, initialConfig]
+  );
+  const activePlazaWeekStr = useMemo(() => {
+    const nowRef = getMexicoNow();
+    if (selectedPlaza) {
+      return getActiveOperationalWeekForPlaza(selectedPlaza, weeklyClosures, nowRef, closureStartWeek);
+    }
+    return getMaxActiveOperationalWeekAcrossPlazas(plazas.map(p => p.id), weeklyClosures, nowRef, closureStartWeek);
+  }, [selectedPlaza, weeklyClosures, plazas, closureStartWeek]);
+  const activePlazaWeekDate = useMemo(() => getWeekSaturdayDate(activePlazaWeekStr), [activePlazaWeekStr]);
   const [paymentDialogOpen, setPaymentDialogOpen] = useState(false);
   const [selectedLoanForPayment, setSelectedLoanForPayment] = useState<Loan | null>(null);
   const [selectedLoanIds, setSelectedLoanIds] = useState<Set<string>>(new Set());
@@ -183,23 +209,28 @@ export function LoansClientPage({ initialClients, initialLoanPlans, initialPlaza
   }, [appUser, isCristobal]);
 
   const handleToggleUnlockLoan = (loanId: string) => {
+    const isCurrentlyUnlocked = unlockedLoanIds.has(loanId);
     setUnlockedLoanIds(prev => {
       const next = new Set(prev);
       if (next.has(loanId)) {
         next.delete(loanId);
-        toast({
-          title: 'Préstamo Bloqueado',
-          description: 'Las semanas del préstamo han vuelto a protegerse contra edición.',
-        });
       } else {
         next.add(loanId);
-        toast({
-          title: 'Préstamo Desbloqueado',
-          description: 'Ahora puedes hacer clic en cualquier semana registrada para corregir o registrar su abono.',
-        });
       }
       return next;
     });
+
+    if (isCurrentlyUnlocked) {
+      toast({
+        title: 'Préstamo Bloqueado',
+        description: 'Las semanas del préstamo han vuelto a protegerse contra edición.',
+      });
+    } else {
+      toast({
+        title: 'Préstamo Desbloqueado',
+        description: 'Ahora puedes hacer clic en cualquier semana registrada para corregir o registrar su abono.',
+      });
+    }
   };
 
   const unlockedClientNames = useMemo(() => {
@@ -314,10 +345,10 @@ export function LoansClientPage({ initialClients, initialLoanPlans, initialPlaza
     const plan = loanPlans.find(p => p.id === loan.loanPlanId);
     if (!plan) return false;
 
-    const currentLoanWeek = getCurrentLoanWeekNumber(loan.startDate);
+    const currentLoanWeek = getCurrentLoanWeekNumber(loan.startDate, activePlazaWeekDate);
 
     const weeklyPayment = (loan.amount / 1000) * plan.weeklyPaymentRate;
-    const hasPenalty = doesLoanHavePenalty(loan, plan.termInWeeks, weeklyPayment, penaltyThreshold);
+    const hasPenalty = doesLoanHavePenalty(loan, plan.termInWeeks, weeklyPayment, penaltyThreshold, activePlazaWeekDate);
     const term = plan.termInWeeks + (hasPenalty ? 1 : 0);
     return currentLoanWeek <= term;
   };
@@ -373,12 +404,12 @@ export function LoansClientPage({ initialClients, initialLoanPlans, initialPlaza
   const allPlazaActiveLoans = useMemo(() => {
     if (!selectedPlaza || plazaPromotoraIds.size === 0) return [];
     return loans.filter(l => l.promotoraId && plazaPromotoraIds.has(l.promotoraId) && isLoanActive(l));
-  }, [loans, plazaPromotoraIds, selectedPlaza, loanPlans, penaltyThreshold]);
+  }, [loans, plazaPromotoraIds, selectedPlaza, loanPlans, penaltyThreshold, activePlazaWeekDate]);
 
   const allPromotoraActiveLoans = useMemo(() => {
     if (!selectedPromotora) return [];
     return loans.filter(l => l.promotoraId === selectedPromotora && isLoanActive(l));
-  }, [loans, selectedPromotora, loanPlans, penaltyThreshold]);
+  }, [loans, selectedPromotora, loanPlans, penaltyThreshold, activePlazaWeekDate]);
 
   const targetLoansForAccumulation = useMemo(() => {
     if (accumulateScope === 'promotora' && selectedPromotora) {
@@ -388,10 +419,9 @@ export function LoansClientPage({ initialClients, initialLoanPlans, initialPlaza
   }, [accumulateScope, selectedPromotora, allPromotoraActiveLoans, allPlazaActiveLoans]);
 
   const availableCutoffWeeks = useMemo(() => {
-    const mexicoNow = getMexicoNow();
-    const currentSat = getSaturdayOfWeek(mexicoNow);
+    const currentSat = activePlazaWeekDate;
     
-    // Generar sábados desde el sábado actual hacia atrás (16 semanas para abarcar ciclos completos)
+    // Generar sábados desde la semana activa de la plaza hacia atrás (16 semanas)
     const weeks: string[] = [];
     let cur = new Date(currentSat.getTime());
     for (let i = 0; i < 16; i++) {
@@ -399,7 +429,7 @@ export function LoansClientPage({ initialClients, initialLoanPlans, initialPlaza
       cur = new Date(cur.getTime() - (7 * 24 * 3600 * 1000));
     }
 
-    // Agregar semanas de inicio de préstamos si alguna es más antigua
+    // Agregar semanas de inicio de préstamos si alguna es más antigua (respetando tope de semana activa)
     loanWeeks.forEach(w => {
       if (!weeks.includes(w) && new Date(w).getTime() <= currentSat.getTime()) {
         weeks.push(w);
@@ -407,7 +437,7 @@ export function LoansClientPage({ initialClients, initialLoanPlans, initialPlaza
     });
 
     return weeks.sort((a, b) => new Date(b).getTime() - new Date(a).getTime());
-  }, [loanWeeks]);
+  }, [loanWeeks, activePlazaWeekDate]);
 
 
   const filteredLoans = useMemo(() => {
@@ -432,15 +462,14 @@ export function LoansClientPage({ initialClients, initialLoanPlans, initialPlaza
 
   const hasAssumedPaymentsInPromotora = useMemo(() => {
     if (allPromotoraActiveLoans.length === 0) return false;
-    const mexicoNow = getMexicoNow();
     return allPromotoraActiveLoans.some(loan => {
       if (loan.status === 'Paid Off' || loan.status === 'Pagado desde CV') return false;
       const loanPlan = loanPlans.find(p => p.id === loan.loanPlanId);
       if (!loanPlan) return false;
 
-      const currentLoanWeek = getCurrentLoanWeekNumber(loan.startDate, mexicoNow);
+      const currentLoanWeek = getCurrentLoanWeekNumber(loan.startDate, activePlazaWeekDate);
       const wp = getWeeklyPaymentAmount(loan);
-      const hasPenalty = doesLoanHavePenalty(loan, loanPlan.termInWeeks, wp, penaltyThreshold, mexicoNow);
+      const hasPenalty = doesLoanHavePenalty(loan, loanPlan.termInWeeks, wp, penaltyThreshold, activePlazaWeekDate);
       const term = loanPlan.termInWeeks + (hasPenalty ? 1 : 0);
       const currentWeek = Math.min(currentLoanWeek, term);
 
@@ -450,19 +479,18 @@ export function LoansClientPage({ initialClients, initialLoanPlans, initialPlaza
       }
       return false;
     });
-  }, [allPromotoraActiveLoans, loanPlans, penaltyThreshold]);
+  }, [allPromotoraActiveLoans, loanPlans, penaltyThreshold, activePlazaWeekDate]);
 
   const hasAssumedPaymentsInPlaza = useMemo(() => {
     if (allPlazaActiveLoans.length === 0) return false;
-    const mexicoNow = getMexicoNow();
     return allPlazaActiveLoans.some(loan => {
       if (loan.status === 'Paid Off' || loan.status === 'Pagado desde CV') return false;
       const loanPlan = loanPlans.find(p => p.id === loan.loanPlanId);
       if (!loanPlan) return false;
 
-      const currentLoanWeek = getCurrentLoanWeekNumber(loan.startDate, mexicoNow);
+      const currentLoanWeek = getCurrentLoanWeekNumber(loan.startDate, activePlazaWeekDate);
       const wp = getWeeklyPaymentAmount(loan);
-      const hasPenalty = doesLoanHavePenalty(loan, loanPlan.termInWeeks, wp, penaltyThreshold, mexicoNow);
+      const hasPenalty = doesLoanHavePenalty(loan, loanPlan.termInWeeks, wp, penaltyThreshold, activePlazaWeekDate);
       const term = loanPlan.termInWeeks + (hasPenalty ? 1 : 0);
       const currentWeek = Math.min(currentLoanWeek, term);
 
@@ -472,7 +500,7 @@ export function LoansClientPage({ initialClients, initialLoanPlans, initialPlaza
       }
       return false;
     });
-  }, [allPlazaActiveLoans, loanPlans, penaltyThreshold]);
+  }, [allPlazaActiveLoans, loanPlans, penaltyThreshold, activePlazaWeekDate]);
 
   const totalEnteredOverdueAbonos = useMemo(() => {
     return Object.values(overdueAbonos).reduce((sum, val) => sum + (Number(val) || 0), 0);
@@ -562,7 +590,7 @@ export function LoansClientPage({ initialClients, initialLoanPlans, initialPlaza
       const plan = loanPlans.find(p => p.id === loan.loanPlanId);
       if (!plan) return false;
       const baseTerm = plan.termInWeeks;
-      const currentLoanWeek = Math.max(1, getCurrentLoanWeekNumber(loan.startDate));
+      const currentLoanWeek = Math.max(1, getCurrentLoanWeekNumber(loan.startDate, activePlazaWeekDate));
       const isExpired = currentLoanWeek > baseTerm;
       if (!isExpired && loan.status !== 'Overdue') return false;
 
@@ -570,7 +598,7 @@ export function LoansClientPage({ initialClients, initialLoanPlans, initialPlaza
       const currentPayments = loan.payments || [];
       const actualTotalPaid = currentPayments.filter(p => !p.isReverted).reduce((acc, p) => acc + p.amount, 0);
 
-      const hasPenalty = doesLoanHavePenalty(loan, baseTerm, weeklyPayment, penaltyThreshold);
+      const hasPenalty = doesLoanHavePenalty(loan, baseTerm, weeklyPayment, penaltyThreshold, activePlazaWeekDate);
       const totalExpected = (baseTerm + (hasPenalty ? 1 : 0)) * weeklyPayment;
       const balance = Math.max(0, totalExpected - actualTotalPaid);
 
@@ -580,12 +608,12 @@ export function LoansClientPage({ initialClients, initialLoanPlans, initialPlaza
       const plan = loanPlans.find(p => p.id === loan.loanPlanId);
       const weeklyPayment = plan ? (loan.amount / 1000) * plan.weeklyPaymentRate : 0;
       const baseTerm = plan?.termInWeeks || 14;
-      const currentLoanWeek = Math.max(1, getCurrentLoanWeekNumber(loan.startDate));
+      const currentLoanWeek = Math.max(1, getCurrentLoanWeekNumber(loan.startDate, activePlazaWeekDate));
       const isExpired = currentLoanWeek > baseTerm;
       const currentPayments = loan.payments || [];
       const actualTotalPaid = currentPayments.filter(p => !p.isReverted).reduce((acc, p) => acc + p.amount, 0);
 
-      const hasPenalty = doesLoanHavePenalty(loan, baseTerm, weeklyPayment, penaltyThreshold);
+      const hasPenalty = doesLoanHavePenalty(loan, baseTerm, weeklyPayment, penaltyThreshold, activePlazaWeekDate);
       const totalExpected = (baseTerm + (hasPenalty ? 1 : 0)) * weeklyPayment;
       const saldo = Math.max(0, totalExpected - actualTotalPaid);
 
@@ -599,7 +627,13 @@ export function LoansClientPage({ initialClients, initialLoanPlans, initialPlaza
         defaultGestor: loan.gestor || selectedPromotoraObj?.name || ''
       };
     }).sort((a, b) => a.clientName.localeCompare(b.clientName));
-  }, [loans, selectedPromotora, loanPlans, clients, selectedPromotoraObj]);
+  }, [loans, selectedPromotora, loanPlans, clients, selectedPromotoraObj, activePlazaWeekDate, penaltyThreshold]);
+
+  useEffect(() => {
+    if (selectedCutoffWeek && availableCutoffWeeks.length > 0 && !availableCutoffWeeks.includes(selectedCutoffWeek)) {
+      setSelectedCutoffWeek(availableCutoffWeeks[0]);
+    }
+  }, [availableCutoffWeeks, selectedCutoffWeek]);
 
   useEffect(() => {
     setSelectedLoanIds(new Set());
@@ -703,7 +737,7 @@ export function LoansClientPage({ initialClients, initialLoanPlans, initialPlaza
             };
         }
         
-        const mexicoNow = getMexicoNow();
+        const mexicoNow = activePlazaWeekDate;
         const currentGroupWeek = getCurrentLoanWeekNumber(filteredLoans[0].startDate, mexicoNow);
         
         const newLoansWithPenalty: Record<string, boolean> = {};
@@ -818,7 +852,7 @@ export function LoansClientPage({ initialClients, initialLoanPlans, initialPlaza
 
         return { currentGroupWeek, weeklyFailures: failures, weeklyCollected: collected, hasAssumedPayments: hasAssumed, hasPaymentsToRevert: hasRevertible, loansWithPenalty: newLoansWithPenalty };
 
-    }, [dataLoading, filteredLoans, loanPlans, clients]);
+    }, [dataLoading, filteredLoans, loanPlans, clients, activePlazaWeekDate, penaltyThreshold]);
 
 
     const getWeekPaymentStatus = (loan: Loan, weekNumber: number, currentLoanWeek: number): { 
@@ -850,7 +884,7 @@ export function LoansClientPage({ initialClients, initialLoanPlans, initialPlaza
         
         if (paymentForWeek) {
             const totalPaidForWeek = paymentForWeek.amount;
-            const pCollectionDate = paymentForWeek.date ? parseLocalDate(paymentForWeek.date) : (paymentForWeek.registeredWeekDate ? parseLocalDate(paymentForWeek.registeredWeekDate) : null);
+            const pCollectionDate = getPaymentCollectionDate(paymentForWeek);
             const regTime = pCollectionDate ? getSaturdayOfWeek(pCollectionDate).getTime() : targetWeekSat;
             const isAdvance = Boolean(
                 paymentForWeek.isAdvance || 
@@ -908,7 +942,7 @@ export function LoansClientPage({ initialClients, initialLoanPlans, initialPlaza
 
         if ((loan.status === 'Paid Off' || loan.status === 'Pagado desde CV') && weekNumber <= termInWeeks) {
             const existingPayment = loan.payments?.find(p => p.weekNumber === weekNumber);
-            const pCollectionDate = existingPayment?.date ? parseLocalDate(existingPayment.date) : (existingPayment?.registeredWeekDate ? parseLocalDate(existingPayment.registeredWeekDate) : null);
+            const pCollectionDate = getPaymentCollectionDate(existingPayment);
             const regTime = pCollectionDate ? getSaturdayOfWeek(pCollectionDate).getTime() : targetWeekSat;
             const isAdvance = existingPayment 
                 ? Boolean(
@@ -929,7 +963,7 @@ export function LoansClientPage({ initialClients, initialLoanPlans, initialPlaza
             };
         }
 
-        const isFuture = getMexicoNow() < weekDate;
+        const isFuture = activePlazaWeekDate < weekDate;
         if (isFuture) {
           return { status: 'pending' as const, date: weekDate, amountPaid: 0, isAssumedPaid: false };
         }
@@ -1358,7 +1392,7 @@ export function LoansClientPage({ initialClients, initialLoanPlans, initialPlaza
         const weeklyCollectedPDF = Array.from({ length: maxWeeksToShow }).map((_, i) => {
             const weekNumber = i + 1;
             return filteredLoans.reduce((total, loan) => {
-                const currentLoanWeek = getCurrentLoanWeekNumber(loan.startDate, getMexicoNow());
+                const currentLoanWeek = getCurrentLoanWeekNumber(loan.startDate, activePlazaWeekDate);
                 const weekStatus = getWeekPaymentStatus(loan, weekNumber, currentLoanWeek);
                 const weeklyPayment = getWeeklyPaymentAmount(loan);
         
@@ -1482,7 +1516,7 @@ export function LoansClientPage({ initialClients, initialLoanPlans, initialPlaza
                 const loan = filteredLoans[data.row.index];
                 if (!loan || data.row.section !== 'body') return;
 
-                const currentWeekForLoan = getCurrentLoanWeekNumber(loan.startDate, getMexicoNow());
+                const currentWeekForLoan = getCurrentLoanWeekNumber(loan.startDate, activePlazaWeekDate);
                 
                 if (data.column.index >= 3 && data.column.index < (3 + maxWeeksToShow)) {
                     const loanPlan = loanPlans.find(p => p.id === loan.loanPlanId);
@@ -1694,6 +1728,11 @@ export function LoansClientPage({ initialClients, initialLoanPlans, initialPlaza
                         {sortedPlazas.map(p => <SelectItem key={p.id} value={p.id}>{p.name}</SelectItem>)}
                     </SelectContent>
                 </Select>
+                {selectedPlaza && (
+                  <Badge variant="outline" className="h-10 px-2.5 text-[11px] font-bold border-blue-200 bg-blue-50 text-blue-800 dark:bg-blue-950/40 dark:border-blue-800 dark:text-blue-200 shrink-0">
+                    Semana activa: {formatWeekLabelDMY(activePlazaWeekStr)}
+                  </Badge>
+                )}
                 <div className="w-full md:w-auto">
                     <Button 
                         variant="outline"
@@ -1818,6 +1857,7 @@ export function LoansClientPage({ initialClients, initialLoanPlans, initialPlaza
               plazas={plazas}
               localidades={localidades}
               promotoras={promotoras}
+              initialClosures={weeklyClosures}
               initialSelection={initialSelectionForCreateLoan}
              />
         </div>
@@ -1971,7 +2011,7 @@ export function LoansClientPage({ initialClients, initialLoanPlans, initialPlaza
                         
                         if (!originalLoanPlan) return null;
 
-                        const currentLoanWeek = getCurrentLoanWeekNumber(loan.startDate);
+                        const currentLoanWeek = getCurrentLoanWeekNumber(loan.startDate, activePlazaWeekDate);
 
                         const hasPenalty = loansWithPenalty[loan.id] || false;
                         const termInWeeks = originalLoanPlan.termInWeeks + (hasPenalty ? 1 : 0);

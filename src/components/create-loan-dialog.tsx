@@ -43,7 +43,7 @@ import {
 } from '@/components/ui/select';
 import { Badge } from '@/components/ui/badge';
 import { Alert, AlertDescription, AlertTitle } from '@/components/ui/alert';
-import type { Client, Loan, LoanPlan, Promotora, Plaza, Localidad } from '@/lib/types';
+import type { Client, Loan, LoanPlan, Promotora, Plaza, Localidad, WeeklyClosure } from '@/lib/types';
 import { PlusCircle, Loader2, AlertTriangle, BadgeDollarSign, Calendar, CheckCircle2, X, Check, User, ShieldCheck } from 'lucide-react';
 import { useToast } from '@/hooks/use-toast';
 import { createLoanAction, payOffLoanAction } from '@/app/inicio/actions';
@@ -55,6 +55,13 @@ import type { IdDataOutput } from '@/ai/flows/extract-id-data-flow';
 import { useAuth } from '@/hooks/use-auth';
 import { useRealtimeData } from '@/hooks/use-realtime-data';
 import { getCurrentLoanWeekNumber, parseEndorsement, getMexicoNow, getSaturdayOfWeek, getExtraWeekThreshold, doesLoanHavePenalty, formatPhoneNumber } from '@/lib/utils';
+import {
+  formatWeekLabelDMY,
+  getActiveOperationalWeekForPlaza,
+  getClosureStartWeek,
+  getMaxActiveOperationalWeekAcrossPlazas,
+  getWeekSaturdayDate,
+} from '@/lib/closure-utils';
 
 const stepOneSchema = z.object({
   promotoraId: z.string().min(1, 'Debes seleccionar una promotora.'),
@@ -118,6 +125,7 @@ interface CreateLoanDialogProps {
     plazas: Plaza[];
     localidades: Localidad[];
     promotoras: Promotora[];
+    initialClosures?: WeeklyClosure[];
     initialSelection?: {
         plazaId: string;
         localidadId: string;
@@ -161,7 +169,7 @@ const cleanGuaranteeValue = (val: string | undefined) => {
     .join('\n');
 };
 
-export function CreateLoanDialog({ clients, loanPlans, loans, plazas, localidades, promotoras, initialSelection }: CreateLoanDialogProps) {
+export function CreateLoanDialog({ clients, loanPlans, loans, plazas, localidades, promotoras, initialClosures = [], initialSelection }: CreateLoanDialogProps) {
   const [open, setOpen] = useState(false);
   const prevOpenRef = useRef(false);
   const [showExitConfirm, setShowExitConfirm] = useState(false);
@@ -183,10 +191,18 @@ export function CreateLoanDialog({ clients, loanPlans, loans, plazas, localidade
   const router = useRouter();
   const { appUser, user } = useAuth();
   const registeringUsername = (appUser?.username || user?.displayName || user?.email?.split('@')[0] || 'Usuario').trim();
-  const { data: realtimeData } = useRealtimeData(undefined, {
-    enabledCollections: ['config', 'personal']
-  });
+  const { data: realtimeData } = useRealtimeData(
+    { weeklyClosures: initialClosures },
+    {
+      enabledCollections: ['config', 'personal', 'weeklyClosures']
+    }
+  );
   const maxGuarantorClients = realtimeData?.config?.maxGuarantorClients || 0;
+  const closureStartWeek = useMemo(() => getClosureStartWeek(realtimeData?.config), [realtimeData?.config]);
+  const weeklyClosures = useMemo(
+    () => (realtimeData?.weeklyClosures?.length ? realtimeData.weeklyClosures : initialClosures),
+    [realtimeData?.weeklyClosures, initialClosures]
+  );
 
   const [showGuarantorLimitAlert, setShowGuarantorLimitAlert] = useState(false);
   const [matchingGuarantors, setMatchingGuarantors] = useState<GuarantorSuggestion[]>([]);
@@ -241,6 +257,26 @@ export function CreateLoanDialog({ clients, loanPlans, loans, plazas, localidade
   const watchPromotoraId = form.watch('promotoraId');
   const watchClientName = form.watch('clientName') || '';
 
+  const effectivePlazaIdForWeek = useMemo(() => {
+    const promId = watchPromotoraId || initialSelection?.promotoraId;
+    if (promId) {
+      const prom = promotoras.find(p => p.id === promId);
+      const loc = prom ? localidades.find(l => l.id === prom.localidadId) : undefined;
+      if (loc?.plazaId) return loc.plazaId;
+    }
+    return selectedPlaza || initialSelection?.plazaId || '';
+  }, [watchPromotoraId, initialSelection, promotoras, localidades, selectedPlaza]);
+
+  const activePlazaWeekStr = useMemo(() => {
+    const nowRef = getMexicoNow();
+    if (effectivePlazaIdForWeek) {
+      return getActiveOperationalWeekForPlaza(effectivePlazaIdForWeek, weeklyClosures, nowRef, closureStartWeek);
+    }
+    return getMaxActiveOperationalWeekAcrossPlazas(plazas.map(p => p.id), weeklyClosures, nowRef, closureStartWeek);
+  }, [effectivePlazaIdForWeek, weeklyClosures, plazas, closureStartWeek]);
+
+  const activePlazaWeekDate = useMemo(() => getWeekSaturdayDate(activePlazaWeekStr), [activePlazaWeekStr]);
+
   const watchNeighborhood = form.watch('neighborhood') || '';
   const filteredClientColonies = useMemo(() => {
     if (!clientColonies.length) return [];
@@ -275,7 +311,7 @@ export function CreateLoanDialog({ clients, loanPlans, loans, plazas, localidade
       month: '2-digit',
       day: '2-digit',
     }).format(mexicoNow);
-    const currentSaturdayIso = getSaturdayOfWeek(mexicoNow).toISOString();
+    const currentSaturdayIso = activePlazaWeekDate.toISOString();
 
     const clientMap = new Map(clients.map(c => [c.id, c.name]));
     const planMap = new Map(loanPlans.map(p => [p.id, p]));
@@ -361,7 +397,7 @@ export function CreateLoanDialog({ clients, loanPlans, loans, plazas, localidade
     });
 
     return result;
-  }, [loans, clients, loanPlans, watchPromotoraId, initialSelection, localCapturedLoans]);
+  }, [loans, clients, loanPlans, watchPromotoraId, initialSelection, localCapturedLoans, activePlazaWeekDate]);
 
   const calculatedAbono = useMemo(() => {
     if (!watchLoanPlanId || !watchAmount) return 0;
@@ -548,11 +584,11 @@ export function CreateLoanDialog({ clients, loanPlans, loans, plazas, localidade
         const loanPlan = loanPlans.find(p => p.id === activeLoan.loanPlanId);
         if (loanPlan) {
             const weeklyPayment = (activeLoan.amount / 1000) * loanPlan.weeklyPaymentRate;
-            const currentLoanWeek = getCurrentLoanWeekNumber(activeLoan.startDate);
+            const currentLoanWeek = getCurrentLoanWeekNumber(activeLoan.startDate, activePlazaWeekDate);
 
             const baseTerm = loanPlan.termInWeeks;
             const penaltyThreshold = getExtraWeekThreshold(realtimeData?.config);
-            const hasPenalty = doesLoanHavePenalty(activeLoan, baseTerm, weeklyPayment, penaltyThreshold);
+            const hasPenalty = doesLoanHavePenalty(activeLoan, baseTerm, weeklyPayment, penaltyThreshold, activePlazaWeekDate);
             const termInWeeks = baseTerm + (hasPenalty ? 1 : 0);
             
             let effectivePaidBase = 0;
@@ -1388,6 +1424,9 @@ export function CreateLoanDialog({ clients, loanPlans, loans, plazas, localidade
                         ({currentHierarchy.personalName})
                       </span>
                     )}
+                  </Badge>
+                  <Badge variant="outline" className="text-[9px] font-extrabold uppercase border-blue-300 bg-blue-50 text-blue-800 dark:bg-blue-950/60 dark:border-blue-800 dark:text-blue-200 shadow-sm">
+                    Semana de Registro: {formatWeekLabelDMY(activePlazaWeekStr)}
                   </Badge>
                 </div>
 

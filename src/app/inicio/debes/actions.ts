@@ -4,9 +4,20 @@ import { db } from '@/lib/firebase';
 import { doc, setDoc, deleteDoc, query, collection, where, getDocs, writeBatch } from 'firebase/firestore';
 import { revalidatePath } from 'next/cache';
 import type { PromotoraSettlement } from '@/lib/types';
+import { resolvePlazaIdForPromotora, validateOperationalWeekForPlazaServer } from '@/lib/closure-server';
+import { toWeekStr } from '@/lib/closure-utils';
 
 export async function saveSettlementAction(settlement: PromotoraSettlement) {
     try {
+        if (settlement.promotoraId && settlement.weekDate) {
+            const plazaId = await resolvePlazaIdForPromotora(settlement.promotoraId);
+            if (plazaId) {
+                const check = await validateOperationalWeekForPlazaServer(plazaId, toWeekStr(settlement.weekDate));
+                if (!check.allowed) {
+                    return { success: false, message: check.message || 'Semana bloqueada hasta cerrar la semana anterior.' };
+                }
+            }
+        }
         const docRef = doc(db, 'promotoraSettlements', settlement.id);
         
         await setDoc(docRef, {

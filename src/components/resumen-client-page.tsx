@@ -1,6 +1,6 @@
 'use client';
 
-import { useState, useMemo } from 'react';
+import { useState, useMemo, useEffect } from 'react';
 import { Card, CardContent, CardHeader, CardTitle } from '@/components/ui/card';
 import { Button } from '@/components/ui/button';
 import { Input } from '@/components/ui/input';
@@ -18,6 +18,13 @@ import {
   Coins, FileSpreadsheet, Loader2
 } from 'lucide-react';
 import { cn, getSaturdayOfWeek, getMexicoNow, parseLocalDate } from '@/lib/utils';
+import {
+  getActiveOperationalWeekForPlaza,
+  getClosureStartWeek,
+  getMaxActiveOperationalWeekAcrossPlazas,
+  getWeekSaturdayDate,
+  toWeekStr,
+} from '@/lib/closure-utils';
 import type { Client, LoanPlan, Loan, Plaza, Localidad, Promotora, AppConfig, PromotoraSettlement, WeeklyClosure } from '@/lib/types';
 import { computePromotoraWeekMetrics } from '@/lib/settlement-calculator';
 import { syncResumenWeekAction, syncResumenWeeksRangeAction, syncSinglePromotoraInResumenAction } from '@/app/inicio/resumen/actions';
@@ -107,17 +114,27 @@ export function ResumenClientPage({
   const localidades = realtime?.localidades?.length ? realtime.localidades : initialLocalidades;
   const promotoras = realtime?.promotoras?.length ? realtime.promotoras : initialPromotoras;
   const savedSettlements = realtime?.promotoraSettlements?.length ? realtime.promotoraSettlements : initialSettlements;
+  const weeklyClosures = realtime?.weeklyClosures?.length ? realtime.weeklyClosures : initialClosures;
   const config = realtime?.config || initialConfig;
+  const closureStartWeek = useMemo(() => getClosureStartWeek(config), [config]);
 
-  // Available operational weeks (Saturdays descending)
+  const [selectedPlaza, setSelectedPlaza] = useState<string>('ALL');
+
+  const maxSelectableWeekStr = useMemo(() => {
+    const nowRef = getMexicoNow();
+    if (selectedPlaza && selectedPlaza !== 'ALL') {
+      return getActiveOperationalWeekForPlaza(selectedPlaza, weeklyClosures, nowRef, closureStartWeek);
+    }
+    return getMaxActiveOperationalWeekAcrossPlazas(plazas.map(p => p.id), weeklyClosures, nowRef, closureStartWeek);
+  }, [selectedPlaza, weeklyClosures, plazas, closureStartWeek]);
+
+  // Available operational weeks (Saturdays descending) gated by plaza weekly closures
   const allAvailableWeeks = useMemo(() => {
     const saturdays: Date[] = [];
-    const today = getMexicoNow();
-    const currentSaturday = getSaturdayOfWeek(today);
     const startLimitDate = new Date('2026-07-04T00:00:00');
     const startSaturday = getSaturdayOfWeek(startLimitDate);
 
-    const maxDate = new Date(currentSaturday);
+    const maxDate = getWeekSaturdayDate(maxSelectableWeekStr);
     const currentTemp = new Date(startSaturday);
 
     while (currentTemp <= maxDate) {
@@ -125,9 +142,9 @@ export function ResumenClientPage({
       currentTemp.setDate(currentTemp.getDate() + 7);
     }
     return saturdays.sort((a, b) => b.getTime() - a.getTime());
-  }, []);
+  }, [maxSelectableWeekStr]);
 
-  const latestWeekStr = allAvailableWeeks[0]?.toISOString().split('T')[0] || '';
+  const latestWeekStr = allAvailableWeeks[0] ? toWeekStr(allAvailableWeeks[0]) : '';
 
   // Mode and date selection
   const [timeMode, setTimeMode] = useState<'single' | 'range'>('single');
@@ -136,15 +153,28 @@ export function ResumenClientPage({
   const [syncingPromotoraId, setSyncingPromotoraId] = useState<string | null>(null);
   const [selectedWeek, setSelectedWeek] = useState<string>(latestWeekStr);
   const [startWeek, setStartWeek] = useState<string>(
-    allAvailableWeeks[Math.min(3, allAvailableWeeks.length - 1)]?.toISOString().split('T')[0] || latestWeekStr
+    allAvailableWeeks[Math.min(3, allAvailableWeeks.length - 1)] ? toWeekStr(allAvailableWeeks[Math.min(3, allAvailableWeeks.length - 1)]) : latestWeekStr
   );
   const [endWeek, setEndWeek] = useState<string>(latestWeekStr);
 
   // Filters
-  const [selectedPlaza, setSelectedPlaza] = useState<string>('ALL');
   const [searchTerm, setSearchTerm] = useState<string>('');
   const [sortBy, setSortBy] = useState<'promotora' | 'plaza' | 'venta' | 'debe' | 'falla' | 'total'>('plaza');
   const [sortOrder, setSortOrder] = useState<'asc' | 'desc'>('asc');
+
+  useEffect(() => {
+    if (allAvailableWeeks.length === 0) return;
+    const validStrs = allAvailableWeeks.map(w => toWeekStr(w));
+    if (selectedWeek && !validStrs.includes(selectedWeek)) {
+      setSelectedWeek(validStrs[0]);
+    }
+    if (endWeek && !validStrs.includes(endWeek)) {
+      setEndWeek(validStrs[0]);
+    }
+    if (startWeek && !validStrs.includes(startWeek)) {
+      setStartWeek(validStrs[Math.min(3, validStrs.length - 1)]);
+    }
+  }, [allAvailableWeeks, selectedWeek, startWeek, endWeek]);
 
   // Detail Modal State
   const [detailPromotora, setDetailPromotora] = useState<ResumenRow | null>(null);
@@ -275,6 +305,12 @@ export function ResumenClientPage({
               effectiveTotal = computed.total;
               effectiveDiferencia = computed.diferencia;
             }
+            if (computed.falla !== effectiveFalla && (effectiveFalla === 0 || computed.falla > 0)) {
+              effectiveFalla = computed.falla;
+              effectiveEfectivo = Math.max(0, effectiveDebe - effectiveFalla);
+              effectiveTotal = effectiveEfectivo + effectiveRecuperado;
+              effectiveDiferencia = effectiveTotal - effectiveDebe;
+            }
             if (computed.recuperado > 0 && computed.recuperado !== effectiveRecuperado) {
               effectiveRecuperado = computed.recuperado;
               effectiveTotal = effectiveEfectivo + effectiveRecuperado;
@@ -287,8 +323,8 @@ export function ResumenClientPage({
               const sPerc = saved.supervisionPercent !== undefined && saved.supervisionPercent > 0 ? saved.supervisionPercent : (computed.supervisionPercent ?? 0);
               effectiveSupervision = Math.round(effectiveVenta * (sPerc / 100));
             }
-            if (effectiveAdelEnt === 0 && (computed.adelEnt ?? 0) > 0) effectiveAdelEnt = computed.adelEnt ?? 0;
-            if (effectiveAdelSal === 0 && (computed.adelSal ?? 0) > 0) effectiveAdelSal = computed.adelSal ?? 0;
+            effectiveAdelEnt = computed.adelEnt ?? 0;
+            effectiveAdelSal = computed.adelSal ?? 0;
             if (effectiveSemExt === 0 && (computed.semExt ?? 0) > 0) effectiveSemExt = computed.semExt ?? 0;
           }
 
@@ -758,6 +794,7 @@ export function ResumenClientPage({
       // ─────────────────────────────────────────────────────────────
       const tableHead = [[
         'PLAZA',
+        'LOCALIDAD',
         'GRUPO',
         'VENTA',
         'DEBE ENT.',
@@ -774,6 +811,7 @@ export function ResumenClientPage({
 
       const tableBody = filteredRows.map(r => [
         r.plazaName,
+        r.localidadName,
         r.promotoraName,
         formatCurrency(r.venta),
         formatCurrency(r.debeEntregar),
@@ -790,6 +828,7 @@ export function ResumenClientPage({
 
       const tableFoot = [[
         'TOTALES',
+        '',
         `${filteredRows.length} GRUPOS`,
         formatCurrency(totals.venta),
         formatCurrency(totals.debeEntregar),
@@ -810,17 +849,18 @@ export function ResumenClientPage({
         foot: tableFoot,
         startY: 114,
         margin: { top: 28, left: marginX, right: marginX, bottom: 32 },
+        tableWidth: pageWidth - (marginX * 2),
         showHead: 'everyPage',
         showFoot: 'lastPage',
         theme: 'grid',
         headStyles: {
           fillColor: [15, 15, 15], // Negro puro/azabache profesional
           textColor: [255, 255, 255],
-          fontSize: 6.8,
+          fontSize: 6.5,
           fontStyle: 'bold',
           halign: 'center',
           valign: 'middle',
-          cellPadding: { top: 4, bottom: 4, left: 2.5, right: 2.5 },
+          cellPadding: { top: 4, bottom: 4, left: 2, right: 2 },
           lineColor: [15, 15, 15],
           lineWidth: 0.5,
         },
@@ -829,8 +869,8 @@ export function ResumenClientPage({
         },
         bodyStyles: {
           fillColor: [255, 255, 255],
-          fontSize: 6.8,
-          cellPadding: { top: 3.2, bottom: 3.2, left: 2.5, right: 2.5 },
+          fontSize: 6.5,
+          cellPadding: { top: 3.2, bottom: 3.2, left: 2, right: 2 },
           lineColor: [220, 220, 220],
           lineWidth: 0.4,
           textColor: [10, 10, 10], // Negro nítido
@@ -838,26 +878,27 @@ export function ResumenClientPage({
         footStyles: {
           fillColor: [230, 230, 230], // Gris neutro distintivo para los totales
           textColor: [0, 0, 0],
-          fontSize: 7.2,
+          fontSize: 6.8,
           fontStyle: 'bold',
-          cellPadding: { top: 4, bottom: 4, left: 2.5, right: 2.5 },
+          cellPadding: { top: 4, bottom: 4, left: 2, right: 2 },
           lineColor: [0, 0, 0],
           lineWidth: 0.75,
         },
         columnStyles: {
-          0: { cellWidth: 70, halign: 'left', fontStyle: 'bold' },
-          1: { cellWidth: 98, halign: 'left' },
-          2: { cellWidth: 48, halign: 'right' },
-          3: { cellWidth: 54, halign: 'right', fontStyle: 'bold' },
-          4: { cellWidth: 48, halign: 'right' },
-          5: { cellWidth: 38, halign: 'center' },
-          6: { cellWidth: 50, halign: 'right' },
+          0: { cellWidth: 56, halign: 'left', fontStyle: 'bold' },
+          1: { cellWidth: 72, halign: 'left' },
+          2: { cellWidth: 82, halign: 'left' },
+          3: { cellWidth: 48, halign: 'right' },
+          4: { cellWidth: 54, halign: 'right', fontStyle: 'bold' },
+          5: { cellWidth: 48, halign: 'right' },
+          6: { cellWidth: 36, halign: 'center' },
           7: { cellWidth: 50, halign: 'right' },
-          8: { cellWidth: 56, halign: 'right', fontStyle: 'bold' },
-          9: { cellWidth: 48, halign: 'right' },
-          10: { cellWidth: 44, halign: 'right' },
-          11: { cellWidth: 44, halign: 'right' },
-          12: { cellWidth: 48, halign: 'center', fontStyle: 'bold' },
+          8: { cellWidth: 46, halign: 'right' },
+          9: { cellWidth: 54, halign: 'right', fontStyle: 'bold' },
+          10: { cellWidth: 50, halign: 'right' },
+          11: { cellWidth: 46, halign: 'right' },
+          12: { cellWidth: 46, halign: 'right' },
+          13: { cellWidth: 48, halign: 'center', fontStyle: 'bold' },
         }
       });
 
@@ -1280,49 +1321,52 @@ export function ResumenClientPage({
         </div>
 
         <div className="overflow-x-auto">
-          <Table className="w-full table-fixed text-[11px] border-collapse">
+          <Table className="w-full min-w-[1080px] table-fixed text-[11px] border-collapse">
             <TableHeader className="bg-slate-100 dark:bg-zinc-900 border-b border-slate-300 dark:border-zinc-700">
               <TableRow className="hover:bg-transparent">
-                <TableHead className="font-bold text-slate-900 dark:text-zinc-100 py-2 px-2 text-left w-[10%] truncate">
+                <TableHead className="font-bold text-slate-900 dark:text-zinc-100 py-2 px-2 text-left w-[7%] truncate">
                   Plaza
                 </TableHead>
-                <TableHead className="font-bold text-slate-900 dark:text-zinc-100 py-2 px-2 text-left w-[15%] truncate">
+                <TableHead className="font-bold text-slate-900 dark:text-zinc-100 py-2 px-2 text-left w-[9.5%] truncate">
+                  Localidad
+                </TableHead>
+                <TableHead className="font-bold text-slate-900 dark:text-zinc-100 py-2 px-2 text-left w-[11.5%] truncate">
                   Grupo (Promotora)
                 </TableHead>
-                <TableHead className="font-bold text-slate-900 dark:text-zinc-100 py-2 px-1 text-right w-[8%]">
+                <TableHead className="font-bold text-slate-900 dark:text-zinc-100 py-2 px-1 text-right w-[6.5%]">
                   Venta
                 </TableHead>
-                <TableHead className="font-bold text-slate-900 dark:text-zinc-100 py-2 px-1 text-right w-[8.5%]">
+                <TableHead className="font-bold text-slate-900 dark:text-zinc-100 py-2 px-1 text-right w-[7.5%]">
                   Debe Ent.
                 </TableHead>
-                <TableHead className="font-bold text-slate-900 dark:text-zinc-100 py-2 px-1 text-right w-[7.5%]">
+                <TableHead className="font-bold text-slate-900 dark:text-zinc-100 py-2 px-1 text-right w-[6.5%]">
                   Falla
                 </TableHead>
-                <TableHead className="font-bold text-slate-900 dark:text-zinc-100 py-2 px-0.5 text-center w-[5%]">
+                <TableHead className="font-bold text-slate-900 dark:text-zinc-100 py-2 px-0.5 text-center w-[4.5%]">
                   % Falla
                 </TableHead>
-                <TableHead className="font-bold text-slate-900 dark:text-zinc-100 py-2 px-1 text-right w-[8%]">
+                <TableHead className="font-bold text-slate-900 dark:text-zinc-100 py-2 px-1 text-right w-[7.5%]">
                   Efectivo
                 </TableHead>
-                <TableHead className="font-bold text-purple-700 dark:text-purple-400 py-2 px-1 text-right w-[8%]">
+                <TableHead className="font-bold text-purple-700 dark:text-purple-400 py-2 px-1 text-right w-[6.5%]">
                   Recuperado
                 </TableHead>
-                <TableHead className="font-bold text-slate-900 dark:text-zinc-100 py-2 px-1 text-right w-[8.5%]">
+                <TableHead className="font-bold text-slate-900 dark:text-zinc-100 py-2 px-1 text-right w-[7.5%]">
                   Total Cob.
                 </TableHead>
-                <TableHead className="font-bold text-slate-900 dark:text-zinc-100 py-2 px-1 text-right w-[7%]">
+                <TableHead className="font-bold text-slate-900 dark:text-zinc-100 py-2 px-1 text-right w-[6%]">
                   Diferencia
                 </TableHead>
-                <TableHead className="font-bold text-slate-900 dark:text-zinc-100 py-2 px-0.5 text-center w-[5%]">
+                <TableHead className="font-bold text-slate-900 dark:text-zinc-100 py-2 px-0.5 text-center w-[4.5%]">
                   Adel. Ent.
                 </TableHead>
-                <TableHead className="font-bold text-slate-900 dark:text-zinc-100 py-2 px-0.5 text-center w-[5%]">
+                <TableHead className="font-bold text-slate-900 dark:text-zinc-100 py-2 px-0.5 text-center w-[4.5%]">
                   Adel. Sal.
                 </TableHead>
-                <TableHead className="font-bold text-slate-900 dark:text-zinc-100 py-2 px-1 text-center w-[6%]">
+                <TableHead className="font-bold text-slate-900 dark:text-zinc-100 py-2 px-1 text-center w-[5.5%]">
                   Estado
                 </TableHead>
-                <TableHead className="font-bold text-slate-900 dark:text-zinc-100 py-2 px-1 text-center w-[4.5%]">
+                <TableHead className="font-bold text-slate-900 dark:text-zinc-100 py-2 px-1 text-center w-[5%]">
                   Detalle
                 </TableHead>
               </TableRow>
@@ -1331,7 +1375,7 @@ export function ResumenClientPage({
             <TableBody>
               {filteredRows.length === 0 ? (
                 <TableRow>
-                  <TableCell colSpan={14} className="h-28 text-center text-muted-foreground font-semibold">
+                  <TableCell colSpan={15} className="h-28 text-center text-muted-foreground font-semibold">
                     No se encontraron registros para los filtros seleccionados.
                   </TableCell>
                 </TableRow>
@@ -1347,6 +1391,11 @@ export function ResumenClientPage({
                     {/* Plaza */}
                     <TableCell className="py-1.5 px-2 font-semibold text-slate-700 dark:text-zinc-300 truncate" title={row.plazaName}>
                       {row.plazaName}
+                    </TableCell>
+
+                    {/* Localidad */}
+                    <TableCell className="py-1.5 px-2 font-medium text-slate-700 dark:text-zinc-300 truncate" title={row.localidadName}>
+                      {row.localidadName}
                     </TableCell>
 
                     {/* Grupo */}
@@ -1468,6 +1517,7 @@ export function ResumenClientPage({
                   <TableCell className="py-2 px-2 uppercase tracking-wider">
                     TOTALES
                   </TableCell>
+                  <TableCell className="py-2 px-2" />
                   <TableCell className="py-2 px-2">
                     {filteredRows.length} Grupos
                   </TableCell>
@@ -1522,7 +1572,7 @@ export function ResumenClientPage({
                   Auditoría de Captura: {detailPromotora?.promotoraName}
                 </DialogTitle>
                 <DialogDescription className="text-xs text-slate-500 mt-0.5">
-                  Plaza: {detailPromotora?.plazaName} | Período: {periodLabel}
+                  Plaza: {detailPromotora?.plazaName} | Localidad: {detailPromotora?.localidadName} | Período: {periodLabel}
                 </DialogDescription>
               </div>
               <div className="flex items-center gap-2">
