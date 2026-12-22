@@ -1,7 +1,7 @@
 'use client';
 
 import { useState, useEffect, useMemo } from 'react';
-import { MoreHorizontal, CheckCircle2, XCircle, Circle, AlertCircle, FileDown, Loader2, Calendar, CalendarCog, BadgeDollarSign, Filter, ChevronDown, ChevronUp, RotateCcw, Search, Coins, ArrowUpRight, Check, History, ShieldAlert, UserCog, CalendarX2, Unlock, Building2, User } from 'lucide-react';
+import { MoreHorizontal, CheckCircle2, XCircle, Circle, AlertCircle, FileDown, Loader2, BarChart3, Calendar, CalendarCog, BadgeDollarSign, Filter, ChevronDown, ChevronUp, RotateCcw, Search, Coins, ArrowUpRight, Check, History, ShieldAlert, UserCog, CalendarX2, Unlock, Building2, User } from 'lucide-react';
 import { Button } from '@/components/ui/button';
 import {
   Card,
@@ -82,6 +82,7 @@ import type jsPDF from 'jspdf';
 import type { UserOptions } from 'jspdf-autotable';
 import { loadJsPDF } from '@/lib/export-utils';
 import { generateWeeklySheetDesign2PDF } from '@/lib/weekly-sheet-pdf';
+import { computePromotoraWeekMetrics, indexLoanPlans } from '@/lib/settlement-calculator';
 import { useAuth } from '@/hooks/use-auth';
 import { useToast } from '@/hooks/use-toast';
 import { accumulateAssumedPaymentsAction, changeLoansDateAction, changeLoansPromotoraAction, payOffLoanAction, revertPaymentsForWeekAction, applyCarteraVencidaAbonoAction } from '@/app/inicio/actions';
@@ -170,6 +171,7 @@ export function LoansClientPage({ initialClients, initialLoanPlans, initialPlaza
   const [accumulateScope, setAccumulateScope] = useState<'plaza' | 'promotora'>('plaza');
   const [selectedCutoffWeek, setSelectedCutoffWeek] = useState<string>('');
   const [isReverting, setIsReverting] = useState(false);
+  const [summaryDialogOpen, setSummaryDialogOpen] = useState(false);
   const [isChangingDate, setIsChangingDate] = useState(false);
   const [isPayingOff, setIsPayingOff] = useState(false);
   const [loanToPayOff, setLoanToPayOff] = useState<Loan | null>(null);
@@ -502,6 +504,46 @@ export function LoansClientPage({ initialClients, initialLoanPlans, initialPlaza
       return false;
     });
   }, [allPlazaActiveLoans, loanPlans, penaltyThreshold, activePlazaWeekDate]);
+
+  const loanPlansMap = useMemo(() => indexLoanPlans(loanPlans), [loanPlans]);
+
+  const promotoraActiveWeekSummary = useMemo(() => {
+    if (!summaryDialogOpen || !selectedPromotora || !activePlazaWeekStr) {
+      return { venta: 0, falla: 0, adelEnt: 0, recuperado: 0 };
+    }
+    const minStartMs = new Date(2026, 2, 1, 0, 0, 0, 0).getTime();
+    const promLoans = loans.filter(
+      (l) => l.promotoraId === selectedPromotora && parseLocalDate(l.startDate).getTime() >= minStartMs
+    );
+    const metrics = computePromotoraWeekMetrics({
+      promotoraId: selectedPromotora,
+      promotoraName: selectedPromotoraObj?.name || '',
+      targetWeekStr: activePlazaWeekStr,
+      loans: promLoans,
+      promotoraLoans: promLoans,
+      loanPlans,
+      loanPlansMap,
+      nowRef: activePlazaWeekDate,
+      config: data?.config || initialConfig,
+    });
+    return {
+      venta: metrics.venta || 0,
+      falla: metrics.falla || 0,
+      adelEnt: metrics.adelEnt || 0,
+      recuperado: metrics.recuperado || 0,
+    };
+  }, [
+    summaryDialogOpen,
+    selectedPromotora,
+    selectedPromotoraObj,
+    activePlazaWeekStr,
+    activePlazaWeekDate,
+    loans,
+    loanPlans,
+    loanPlansMap,
+    data?.config,
+    initialConfig,
+  ]);
 
   const totalEnteredOverdueAbonos = useMemo(() => {
     return Object.values(overdueAbonos).reduce((sum, val) => sum + (Number(val) || 0), 0);
@@ -2332,6 +2374,16 @@ export function LoansClientPage({ initialClients, initialLoanPlans, initialPlaza
                         </Button>
                     )}
                     <Button 
+                        type="button"
+                        variant="outline"
+                        onClick={() => setSummaryDialogOpen(true)}
+                        disabled={!selectedPromotora}
+                        title={activePlazaWeekStr ? `Ver resumen de Venta, Falla, Adelantos y Recuperados de ${formatDate(activePlazaWeekStr)}` : 'Ver resumen del grupo'}
+                    >
+                        <BarChart3 className="mr-2 h-4 w-4 text-muted-foreground" />
+                        Resumen
+                    </Button>
+                    <Button 
                         onClick={handleAccumulatePayments} 
                         disabled={(!hasAssumedPayments && totalEnteredOverdueAbonos === 0) || isAccumulating}
                         title={activePlazaWeekStr ? `Acumular pagos pendientes hasta la semana del ${formatDate(activePlazaWeekStr)}` : undefined}
@@ -2919,6 +2971,74 @@ export function LoansClientPage({ initialClients, initialLoanPlans, initialPlaza
             }}
         />
     )}
+
+    <Dialog open={summaryDialogOpen} onOpenChange={setSummaryDialogOpen}>
+        <DialogContent className="sm:max-w-[380px] p-4 gap-3 rounded-xl">
+            <DialogHeader className="space-y-1 text-left pr-6">
+                <DialogTitle className="text-sm font-bold uppercase tracking-wide text-foreground">
+                    Resumen — {selectedPromotoraObj?.name || 'Grupo'}
+                </DialogTitle>
+                <DialogDescription className="text-[11px] text-muted-foreground">
+                    {activePlazaWeekStr ? `Semana activa: ${formatWeekLabelDMY(activePlazaWeekStr)}` : 'Semana activa en curso'}
+                </DialogDescription>
+            </DialogHeader>
+
+            <div className="border rounded-lg overflow-hidden">
+                <Table>
+                    <TableHeader>
+                        <TableRow className="bg-muted/40 hover:bg-muted/40 h-8">
+                            <TableHead className="h-8 px-3 py-1 text-[10px] font-bold uppercase tracking-wider text-muted-foreground">
+                                Concepto
+                            </TableHead>
+                            <TableHead className="h-8 px-3 py-1 text-right text-[10px] font-bold uppercase tracking-wider text-muted-foreground">
+                                Importe
+                            </TableHead>
+                        </TableRow>
+                    </TableHeader>
+                    <TableBody>
+                        <TableRow className="h-9">
+                            <TableCell className="px-3 py-1.5 text-xs font-medium text-foreground">
+                                Venta
+                            </TableCell>
+                            <TableCell className="px-3 py-1.5 text-right text-xs font-semibold tabular-nums text-foreground">
+                                {formatCurrency(promotoraActiveWeekSummary.venta)}
+                            </TableCell>
+                        </TableRow>
+                        <TableRow className="h-9">
+                            <TableCell className="px-3 py-1.5 text-xs font-medium text-foreground">
+                                Falla
+                            </TableCell>
+                            <TableCell className="px-3 py-1.5 text-right text-xs font-semibold tabular-nums text-foreground">
+                                {formatCurrency(promotoraActiveWeekSummary.falla)}
+                            </TableCell>
+                        </TableRow>
+                        <TableRow className="h-9">
+                            <TableCell className="px-3 py-1.5 text-xs font-medium text-foreground">
+                                Adelantos Entrantes
+                            </TableCell>
+                            <TableCell className="px-3 py-1.5 text-right text-xs font-semibold tabular-nums text-foreground">
+                                {formatCurrency(promotoraActiveWeekSummary.adelEnt)}
+                            </TableCell>
+                        </TableRow>
+                        <TableRow className="h-9">
+                            <TableCell className="px-3 py-1.5 text-xs font-medium text-foreground">
+                                Recuperados
+                            </TableCell>
+                            <TableCell className="px-3 py-1.5 text-right text-xs font-semibold tabular-nums text-foreground">
+                                {formatCurrency(promotoraActiveWeekSummary.recuperado)}
+                            </TableCell>
+                        </TableRow>
+                    </TableBody>
+                </Table>
+            </div>
+
+            <DialogFooter className="pt-1">
+                <Button type="button" variant="outline" size="sm" onClick={() => setSummaryDialogOpen(false)} className="h-8 text-xs font-semibold">
+                    Cerrar
+                </Button>
+            </DialogFooter>
+        </DialogContent>
+    </Dialog>
     </>
   );
 }
