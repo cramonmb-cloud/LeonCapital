@@ -1,7 +1,5 @@
-import { getActiveLoans } from '@/lib/firestore-data';
 import {
   getCachedAppConfig,
-  getCachedClients,
   getCachedLoanPlans,
   getCachedLocalidades,
   getCachedPlazas,
@@ -10,9 +8,9 @@ import {
 import { ConsultarClientePage } from '@/components/consultar-cliente-page';
 
 export default async function ConsultarClienteContainer() {
-  const [clients, loans, loanPlans, plazas, localidades, promotoras, config] = await Promise.all([
-    getCachedClients(),
-    getActiveLoans(),
+  // Carga ultrarrápida: solo catálogos pequeños en caché (<40 KB).
+  // Los clientes y préstamos se consultan bajo demanda al buscar o filtrar.
+  const [loanPlans, plazas, localidades, promotoras, config] = await Promise.all([
     getCachedLoanPlans(),
     getCachedPlazas(),
     getCachedLocalidades(),
@@ -20,13 +18,13 @@ export default async function ConsultarClienteContainer() {
     getCachedAppConfig(),
   ]);
 
-  return <ConsultarClientePage 
-            clients={clients} 
-            loans={loans} 
-            loanPlans={loanPlans} 
-            plazas={plazas}
-            localidades={localidades}
-            promotoras={promotoras}
-            appConfig={config}
-        />;
+  return (
+    <ConsultarClientePage
+      loanPlans={loanPlans}
+      plazas={plazas}
+      localidades={localidades}
+      promotoras={promotoras}
+      appConfig={config}
+    />
+  );
 }

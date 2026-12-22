@@ -81,6 +81,7 @@ import {
 import type jsPDF from 'jspdf';
 import type { UserOptions } from 'jspdf-autotable';
 import { loadJsPDF } from '@/lib/export-utils';
+import { generateWeeklySheetDesign2PDF } from '@/lib/weekly-sheet-pdf';
 import { useAuth } from '@/hooks/use-auth';
 import { useToast } from '@/hooks/use-toast';
 import { accumulateAssumedPaymentsAction, changeLoansDateAction, changeLoansPromotoraAction, payOffLoanAction, revertPaymentsForWeekAction, applyCarteraVencidaAbonoAction } from '@/app/inicio/actions';
@@ -1260,6 +1261,63 @@ export function LoansClientPage({ initialClients, initialLoanPlans, initialPlaza
     const handleExportPDF = async () => {
         if (filteredLoans.length === 0 || !selectedWeek) return;
 
+        const { promotoraName, localidadName, plazaName } = getHierarchy(selectedPromotora);
+        const totalAmount = filteredLoans.reduce((sum, loan) => sum + loan.amount, 0);
+        const groupStartDate = parseLocalDate(selectedWeek);
+
+        let latestVencimientoDate = new Date(0);
+        filteredLoans.forEach(loan => {
+            const loanPlan = loanPlans.find(p => p.id === loan.loanPlanId);
+            if (loanPlan) {
+                const loanSat = getSaturdayOfWeek(parseLocalDate(loan.startDate));
+                const termInWeeks = loanPlan.termInWeeks + (loansWithPenalty[loan.id] ? 1 : 0);
+                const lastPaymentDay = new Date(
+                    loanSat.getFullYear(),
+                    loanSat.getMonth(),
+                    loanSat.getDate() + termInWeeks * 7
+                );
+                if (lastPaymentDay > latestVencimientoDate) {
+                    latestVencimientoDate = lastPaymentDay;
+                }
+            }
+        });
+
+        const formattedDate = formatDateFns(groupStartDate, 'dd-MM-yyyy');
+        const fileName = `${plazaName} - ${localidadName} - ${promotoraName} - ${formattedDate}.pdf`;
+
+        const activeDesign = data?.config?.weeklySheetDesign || initialConfig?.weeklySheetDesign || 'design1';
+        if (activeDesign === 'design2') {
+            const assigned = selectedPromotoraObj?.personalId
+                ? data?.personal?.find(per => per.id === selectedPromotoraObj.personalId)
+                : undefined;
+            const ejecutivoName = assigned
+                ? `${assigned.nombre} ${assigned.apellidoPaterno} ${assigned.apellidoMaterno || ''}`.trim().toUpperCase()
+                : '';
+            const businessName = (data?.config?.appName || initialConfig?.appName || 'LEÓN CAPITAL').trim().toUpperCase();
+
+            await generateWeeklySheetDesign2PDF({
+                loans: filteredLoans,
+                loanPlans,
+                selectedWeek,
+                plazaName,
+                localidadName,
+                promotoraName,
+                ejecutivoName,
+                supervisorName: '',
+                businessName,
+                totalAmount,
+                latestVencimientoDate,
+                loansWithPenalty,
+                getClient,
+                getWeeklyPaymentAmount,
+                getWeekPaymentStatus,
+                getCurrentLoanWeekNumberForLoan: (loan) => getCurrentLoanWeekNumber(loan.startDate, activePlazaWeekDate),
+                isLoanHighlighted: checkIfLoanHighlighted,
+                fileName,
+            });
+            return;
+        }
+
         const JsPDFCtor = await loadJsPDF();
         const doc = new JsPDFCtor({ orientation: 'landscape', unit: 'pt', format: 'letter' }) as jsPDFWithAutoTable;
         const pageWidth = doc.internal.pageSize.getWidth();
@@ -1267,27 +1325,6 @@ export function LoansClientPage({ initialClients, initialLoanPlans, initialPlaza
         const margin = 30;
 
         const maxWeeksToShow = 15;
-
-        const { promotoraName, localidadName, plazaName } = getHierarchy(selectedPromotora);
-        
-        const totalAmount = filteredLoans.reduce((sum, loan) => sum + loan.amount, 0);
-
-        const groupStartDate = new Date(selectedWeek);
-
-        let latestVencimientoDate = new Date(0);
-        filteredLoans.forEach(loan => {
-            const loanPlan = loanPlans.find(p => p.id === loan.loanPlanId);
-            if (loanPlan) {
-                const loanGroupStartDate = getSaturdayOfWeek(new Date(loan.startDate));
-                loanGroupStartDate.setUTCDate(loanGroupStartDate.getUTCDate() + 7);
-                const termInWeeks = loanPlan.termInWeeks + (loansWithPenalty[loan.id] ? 1 : 0);
-                const lastPaymentDay = new Date(loanGroupStartDate);
-                lastPaymentDay.setUTCDate(lastPaymentDay.getUTCDate() + (termInWeeks - 1) * 7);
-                if (lastPaymentDay > latestVencimientoDate) {
-                    latestVencimientoDate = lastPaymentDay;
-                }
-            }
-        });
 
 
         doc.setFontSize(8);
@@ -1576,9 +1613,6 @@ export function LoansClientPage({ initialClients, initialLoanPlans, initialPlaza
             }
         });
 
-        const weekDate = new Date(selectedWeek);
-        const formattedDate = formatDateFns(weekDate, 'dd-MM-yyyy');
-        const fileName = `${plazaName} - ${localidadName} - ${promotoraName} - ${formattedDate}.pdf`;
         doc.save(fileName);
     };
 

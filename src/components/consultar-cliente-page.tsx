@@ -1,15 +1,14 @@
 'use client';
 
-import { useState, useMemo, useEffect } from 'react';
+import { useState, useMemo, useEffect, useRef, useCallback } from 'react';
 import type { Client, Loan, LoanPlan, Plaza, Localidad, Promotora, AppConfig } from '@/lib/types';
 import { Input } from '@/components/ui/input';
 import { Avatar, AvatarFallback, AvatarImage } from '@/components/ui/avatar';
-import { Card, CardContent, CardHeader, CardTitle, CardDescription } from '@/components/ui/card';
-import { Search, Wallet, Calendar, Shield, Phone, Home, X, CircleDollarSign, Building, MapPin, List, ChevronRight, UserCheck, Smartphone, Info, Route, ArrowRight, AlertTriangle, User, Monitor, Filter, ListTodo, History, PencilLine, ArrowUpRight, CalendarX2, CheckCircle2 } from 'lucide-react';
-import { Separator } from './ui/separator';
-import { Button } from './ui/button';
-import { Badge } from './ui/badge';
-import { cn, getCurrentLoanWeekNumber, getExtraWeekThreshold, doesLoanHavePenalty, isWeekMissedOrRecovered } from '@/lib/utils';
+import { Card, CardContent, CardHeader, CardTitle } from '@/components/ui/card';
+import { Search, Wallet, Calendar, Shield, Phone, Home, X, CircleDollarSign, Building, MapPin, List, ChevronRight, UserCheck, Smartphone, Info, ArrowRight, User, Monitor, Filter, ListTodo, History, PencilLine, ArrowUpRight, CalendarX2, CheckCircle2, Loader2 } from 'lucide-react';
+import { Button } from '@/components/ui/button';
+import { Badge } from '@/components/ui/badge';
+import { cn, getCurrentLoanWeekNumber, getExtraWeekThreshold, doesLoanHavePenalty, isWeekMissedOrRecovered, getMexicoNow, getSaturdayOfWeek, parseLocalDate } from '@/lib/utils';
 import { useAuth } from '@/hooks/use-auth';
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from '@/components/ui/select';
 import { ScrollArea } from './ui/scroll-area';
@@ -17,10 +16,13 @@ import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow, TableFoo
 import { Dialog, DialogContent, DialogHeader, DialogTitle, DialogClose, DialogDescription } from '@/components/ui/dialog';
 import { ManualPaymentAdjustmentDialog, type PaymentAdjustmentTag } from '@/components/manual-payment-adjustment-dialog';
 import { RemoveExtraWeekDialog } from '@/components/remove-extra-week-dialog';
+import {
+  getConsultarLoanByIdAction,
+  searchConsultarClientesAction,
+  type ConsultarSearchItem,
+} from '@/app/inicio/consultar-cliente/actions';
 
 interface ConsultarClientePageProps {
-  clients: Client[];
-  loans: Loan[];
   loanPlans: LoanPlan[];
   plazas: Plaza[];
   localidades: Localidad[];
@@ -28,15 +30,30 @@ interface ConsultarClientePageProps {
   appConfig?: AppConfig | null;
 }
 
-export function ConsultarClientePage({ clients: allClients, loans: allLoans, loanPlans, plazas: allPlazas, localidades: allLocalidades, promotoras: allPromotoras, appConfig }: ConsultarClientePageProps) {
+export function ConsultarClientePage({
+  loanPlans,
+  plazas: allPlazas,
+  localidades: allLocalidades,
+  promotoras: allPromotoras,
+  appConfig,
+}: ConsultarClientePageProps) {
   const penaltyThreshold = getExtraWeekThreshold(appConfig);
   const [searchTerm, setSearchTerm] = useState('');
   const [selectedClient, setSelectedClient] = useState<Client | null>(null);
+  const [selectedLoanId, setSelectedLoanId] = useState<string | null>(null);
   const [isModalOpen, setIsModalOpen] = useState(false);
   const [showAdvancedFilters, setShowAdvancedFilters] = useState(false);
   const [isHistoryOpen, setIsHistoryOpen] = useState(false);
   const [isRemoveExtraWeekOpen, setIsRemoveExtraWeekOpen] = useState(false);
-  
+
+  // Resultados bajo demanda (cero carga masiva inicial)
+  const [searchResults, setSearchResults] = useState<ConsultarSearchItem[]>([]);
+  const [isSearching, setIsSearching] = useState(false);
+  const [tooManyNameMatches, setTooManyNameMatches] = useState<number | null>(null);
+  const [searchError, setSearchError] = useState<string | null>(null);
+  const [lastUpdatedStr, setLastUpdatedStr] = useState<string>('');
+  const requestSeqRef = useRef(0);
+
   // State for manual adjustment
   const [isAdjustDialogOpen, setIsAdjustDialogOpen] = useState(false);
   const [adjustData, setAdjustData] = useState<{ weekNumber: number, amount: number, tag?: PaymentAdjustmentTag } | null>(null);
@@ -51,14 +68,17 @@ export function ConsultarClientePage({ clients: allClients, loans: allLoans, loa
   const isAdmin = appUser?.role === 'admin' || appUser?.username?.toUpperCase() === 'CRISTOBAL';
   const isCristobal = appUser?.username?.toUpperCase() === 'CRISTOBAL';
 
-  const formatCurrency = (amount: number) => new Intl.NumberFormat('es-MX', { style: 'currency', currency: 'MXN' }).format(amount);
+  useEffect(() => {
+    setLastUpdatedStr(new Date().toLocaleTimeString());
+  }, []);
 
-  const formatDate = (dateString: string) => {
-    const date = new Date(dateString);
-    const userTimezoneOffset = date.getTimezoneOffset() * 60000;
-    const correctedDate = new Date(date.getTime() + userTimezoneOffset);
-    return correctedDate.toLocaleDateString('es-MX', { day: '2-digit', month: '2-digit', year: 'numeric' });
-  };
+  const formatCurrency = (amount: number) =>
+    new Intl.NumberFormat('es-MX', { style: 'currency', currency: 'MXN' }).format(amount);
+
+  const formatDate = useCallback((dateString: string) => {
+    const date = parseLocalDate(dateString);
+    return date.toLocaleDateString('es-MX', { day: '2-digit', month: '2-digit', year: '2-digit' });
+  }, []);
 
   // Ocultar barra de navegación móvil cuando el modal está abierto
   useEffect(() => {
@@ -68,6 +88,16 @@ export function ConsultarClientePage({ clients: allClients, loans: allLoans, loa
       window.dispatchEvent(new CustomEvent('show-mobile-nav'));
     }
   }, [isModalOpen, isHistoryOpen]);
+
+  // Catálogos indexados en O(1)
+  const { loanPlanMap, plazaMap, localidadMap, promotoraMap } = useMemo(() => {
+    return {
+      loanPlanMap: new Map(loanPlans.map((p) => [p.id, p])),
+      plazaMap: new Map(allPlazas.map((p) => [p.id, p])),
+      localidadMap: new Map(allLocalidades.map((l) => [l.id, l])),
+      promotoraMap: new Map(allPromotoras.map((p) => [p.id, p])),
+    };
+  }, [loanPlans, allPlazas, allLocalidades, allPromotoras]);
 
   // Lógica de restricción de datos por usuario
   const allowedPlazas = useMemo(() => {
@@ -82,25 +112,10 @@ export function ConsultarClientePage({ clients: allClients, loans: allLoans, loa
     return allLocalidades.filter(l => assignedIds.includes(l.id));
   }, [allLocalidades, isAdmin, appUser]);
 
-  // Solo consideramos préstamos activos o vencidos para la consulta
-  const loans = useMemo(() => {
-    const activeLoans = allLoans.filter(l => l.status === 'Active' || l.status === 'Overdue');
-    
-    if (isAdmin) return activeLoans;
-    
-    const allowedLocIds = allowedLocalidades.map(l => l.id);
-    const allowedPromotoras = allPromotoras.filter(p => allowedLocIds.includes(p.localidadId));
-    const allowedPromotoraIds = allowedPromotoras.map(p => p.id);
-    return activeLoans.filter(l => l.promotoraId && allowedPromotoraIds.includes(l.promotoraId));
-  }, [allLoans, allPromotoras, allowedLocalidades, isAdmin]);
-
-  const clients = useMemo(() => {
-    if (isAdmin) return allClients;
-    
-    // Clientes que tienen préstamos activos en las zonas permitidas
-    const clientIdsInActiveLoans = new Set(loans.map(l => l.clientId));
-    return allClients.filter(c => clientIdsInActiveLoans.has(c.id));
-  }, [allClients, loans, isAdmin]);
+  const allowedLocalidadIds = useMemo(
+    () => allowedLocalidades.map((l) => l.id),
+    [allowedLocalidades]
+  );
 
   // Opciones de filtros
   const plazaOptions = useMemo(() => [...allowedPlazas].sort((a,b) => (a?.name || '').localeCompare(b?.name || '')), [allowedPlazas]);
@@ -119,129 +134,168 @@ export function ConsultarClientePage({ clients: allClients, loans: allLoans, loa
           result = result.filter(p => locIdsInPlaza.includes(p.localidadId));
       }
       if (!isAdmin) {
-          const allowedLocIds = allowedLocalidades.map(l => l.id);
-          result = result.filter(p => allowedLocIds.includes(p.localidadId));
+          const allowedSet = new Set(allowedLocalidadIds);
+          result = result.filter(p => allowedSet.has(p.localidadId));
       }
       return [...result].sort((a,b) => (a?.name || '').localeCompare(b?.name || ''));
-  }, [allPromotoras, allLocalidades, filterLocalidad, filterPlaza, allowedLocalidades, isAdmin]);
+  }, [allPromotoras, allLocalidades, filterLocalidad, filterPlaza, allowedLocalidadIds, isAdmin]);
 
+  // Últimos 28 sábados en memoria (0 ms, sin leer miles de préstamos) + fechas de resultados obtenidos
   const weekOptions = useMemo(() => {
-    // Solo semanas de préstamos activos
-    const activeWeeks = Array.from(new Set(loans
-        .map(l => {
-            const d = new Date(l.startDate);
-            return new Date(Date.UTC(d.getUTCFullYear(), d.getUTCMonth(), d.getUTCDate())).toISOString();
-        })
-    )).sort((a,b) => new Date(b).getTime() - new Date(a).getTime());
-    return activeWeeks;
-  }, [loans]);
+    const satSet = new Set<string>();
+    const currentSat = getSaturdayOfWeek(getMexicoNow());
+    for (let i = 0; i < 28; i++) {
+      const d = new Date(currentSat);
+      d.setDate(currentSat.getDate() - i * 7);
+      satSet.add(new Date(Date.UTC(d.getFullYear(), d.getMonth(), d.getDate())).toISOString());
+    }
+    searchResults.forEach((item) => {
+      const d = parseLocalDate(item.loan.startDate);
+      satSet.add(new Date(Date.UTC(d.getFullYear(), d.getMonth(), d.getDate())).toISOString());
+    });
+    return Array.from(satSet).sort((a, b) => new Date(b).getTime() - new Date(a).getTime());
+  }, [searchResults]);
 
-  // Pre-mapear préstamos con sus clientes y jerarquías correspondientes en un bucle simple
-  const mappedLoans = useMemo(() => {
-    const clientMap = new Map(clients.map(c => [c.id, c]));
-    const promotorasMap = new Map(allPromotoras.map(p => [p.id, p]));
-    const localidadesMap = new Map(allLocalidades.map(l => [l.id, l]));
+  const canShowList =
+    searchTerm.trim().length > 0 ||
+    filterPromotora !== 'all' ||
+    (filterPlaza !== 'all' && filterLocalidad !== 'all');
 
-    return loans.map(loan => {
-      const client = clientMap.get(loan.clientId);
-      const promotora = loan.promotoraId ? promotorasMap.get(loan.promotoraId) : undefined;
-      const localidad = promotora?.localidadId ? localidadesMap.get(promotora.localidadId) : undefined;
-      return {
-        loan,
-        client,
-        promotoraId: loan.promotoraId,
-        localidadId: promotora?.localidadId,
-        plazaId: localidad?.plazaId,
-      };
-    }).filter((item): item is { loan: Loan; client: Client; promotoraId: string | undefined; localidadId: string | undefined; plazaId: string | undefined } => item.client !== undefined);
-  }, [loans, clients, allPromotoras, allLocalidades]);
+  const runSearch = useCallback(async () => {
+    const trimmed = searchTerm.trim();
+    const hasZone = filterPromotora !== 'all' || (filterPlaza !== 'all' && filterLocalidad !== 'all');
 
-  // Listado filtrado
-  const canShowList = searchTerm.trim().length > 0 || (filterPlaza !== 'all' && filterLocalidad !== 'all');
-
-  const filteredList = useMemo(() => {
-    if (!canShowList) return [];
-
-    let result = mappedLoans;
-
-    // Apply Search
-    if (searchTerm) {
-        const searchLower = searchTerm.toLowerCase();
-        result = result.filter(item => 
-            (item.client.name || '').toLowerCase().includes(searchLower)
-        );
+    if (!trimmed && !hasZone) {
+      requestSeqRef.current++;
+      setSearchResults([]);
+      setTooManyNameMatches(null);
+      setSearchError(null);
+      setIsSearching(false);
+      return;
     }
 
-    // Apply Filters
-    if (filterPlaza !== 'all') {
-        result = result.filter(item => item.plazaId === filterPlaza);
-    }
-    if (filterLocalidad !== 'all') {
-        result = result.filter(item => item.localidadId === filterLocalidad);
-    }
-    if (filterPromotora !== 'all') {
-        result = result.filter(item => item.promotoraId === filterPromotora);
-    }
-    if (filterWeek !== 'all') {
-        result = result.filter(item => {
-            const d = new Date(item.loan.startDate);
-            return new Date(Date.UTC(d.getUTCFullYear(), d.getUTCMonth(), d.getUTCDate())).toISOString() === filterWeek;
-        });
+    // Evitar disparar consultas pesadas con 1 sola letra sin filtro de zona
+    if (!hasZone && trimmed.length < 2) {
+      requestSeqRef.current++;
+      setSearchResults([]);
+      setTooManyNameMatches(null);
+      setSearchError(null);
+      setIsSearching(false);
+      return;
     }
 
-    return result;
-  }, [mappedLoans, searchTerm, filterPlaza, filterLocalidad, filterPromotora, filterWeek, canShowList]);
+    const seq = ++requestSeqRef.current;
+    setIsSearching(true);
+    setSearchError(null);
+
+    try {
+      const res = await searchConsultarClientesAction({
+        searchTerm: trimmed,
+        plazaId: filterPlaza,
+        localidadId: filterLocalidad,
+        promotoraId: filterPromotora,
+        weekIso: filterWeek,
+        isAdmin,
+        allowedLocalidadIds,
+      });
+
+      if (seq !== requestSeqRef.current) return;
+
+      if (!res.success) {
+        setSearchError(res.message || 'No se pudo realizar la consulta.');
+        setSearchResults([]);
+        setTooManyNameMatches(null);
+      } else {
+        setSearchResults(res.items);
+        setTooManyNameMatches(res.tooManyNameMatches ?? null);
+        setLastUpdatedStr(new Date().toLocaleTimeString());
+      }
+    } catch (err: any) {
+      if (seq !== requestSeqRef.current) return;
+      setSearchError(err?.message || 'Error al consultar clientes.');
+    } finally {
+      if (seq === requestSeqRef.current) {
+        setIsSearching(false);
+      }
+    }
+  }, [searchTerm, filterPlaza, filterLocalidad, filterPromotora, filterWeek, isAdmin, allowedLocalidadIds]);
+
+  // Debounce al escribir o cambiar filtros
+  useEffect(() => {
+    if (!canShowList) {
+      requestSeqRef.current++;
+      setSearchResults([]);
+      setTooManyNameMatches(null);
+      setSearchError(null);
+      setIsSearching(false);
+      return;
+    }
+
+    const hasZone = filterPromotora !== 'all' || (filterPlaza !== 'all' && filterLocalidad !== 'all');
+    const delayMs = hasZone && !searchTerm.trim() ? 0 : 250;
+    const timer = setTimeout(() => {
+      runSearch();
+    }, delayMs);
+
+    return () => clearTimeout(timer);
+  }, [canShowList, filterPlaza, filterLocalidad, filterPromotora, searchTerm, runSearch]);
+
+  const filteredList = searchResults;
 
   const activeLoanDetails = useMemo(() => {
     if (!selectedClient) return null;
 
-    const activeLoan = allLoans.find(
-      loan => loan.clientId === selectedClient.id && (loan.status === 'Active' || loan.status === 'Overdue')
-    );
+    const matchedItem =
+      (selectedLoanId ? searchResults.find((item) => item.loan.id === selectedLoanId) : undefined) ||
+      searchResults.find(
+        (item) =>
+          item.client.id === selectedClient.id &&
+          (item.loan.status === 'Active' || item.loan.status === 'Overdue')
+      );
 
+    const activeLoan = matchedItem?.loan;
     if (!activeLoan) return null;
 
-    const loanPlan = loanPlans.find(p => p.id === activeLoan.loanPlanId);
+    const loanPlan = loanPlanMap.get(activeLoan.loanPlanId);
     if (!loanPlan) return null;
 
     const weeklyPayment = (activeLoan.amount / 1000) * loanPlan.weeklyPaymentRate;
-    
     const currentLoanWeek = Math.max(1, getCurrentLoanWeekNumber(activeLoan.startDate));
     const baseTerm = loanPlan.termInWeeks;
     const isExpired = currentLoanWeek > baseTerm;
 
     let missedCount = 0;
-    let totalPaidInBaseTerm = 0;
     let baseArrears = 0;
-    
+
     for (let i = 1; i <= baseTerm; i++) {
-        const p = (activeLoan.payments || []).find(pay => pay.weekNumber === i);
-        if (p && !p.isReverted) {
-            totalPaidInBaseTerm += p.amount;
-            if (isWeekMissedOrRecovered(p, weeklyPayment)) {
-                missedCount++;
-            }
-            if (p.amount < weeklyPayment) {
-                baseArrears += (weeklyPayment - p.amount);
-            }
-        } else if (i < currentLoanWeek) {
-            baseArrears += weeklyPayment;
+      const p = (activeLoan.payments || []).find(pay => pay.weekNumber === i);
+      if (p && !p.isReverted) {
+        if (isWeekMissedOrRecovered(p, weeklyPayment)) {
+          missedCount++;
         }
+        if (p.amount < weeklyPayment) {
+          baseArrears += (weeklyPayment - p.amount);
+        }
+      } else if (i < currentLoanWeek) {
+        baseArrears += weeklyPayment;
+      }
     }
 
     const hasPenalty = doesLoanHavePenalty(activeLoan, baseTerm, weeklyPayment, penaltyThreshold);
     const totalTerm = baseTerm + (hasPenalty ? 1 : 0);
 
-    const actualTotalPaid = (activeLoan.payments || []).reduce((acc, p) => acc + p.amount, 0);
-    
-    // El saldo a liquidar incluye la penalización si corresponde
+    const actualTotalPaid = (activeLoan.payments || []).reduce(
+      (acc, p) => acc + (p.isReverted ? 0 : (Number(p.amount) || 0)),
+      0
+    );
+
     const totalExpected = totalTerm * weeklyPayment;
     const totalBalanceDue = Math.max(0, totalExpected - actualTotalPaid);
 
     const currentLoanWeekDisplay = Math.min(currentLoanWeek, totalTerm);
-    const promotora = allPromotoras.find(p => p.id === activeLoan.promotoraId);
-    const localidad = allLocalidades.find(l => l.id === promotora?.localidadId);
-    const plaza = allPlazas.find(p => p.id === localidad?.plazaId);
+    const promotora = activeLoan.promotoraId ? promotoraMap.get(activeLoan.promotoraId) : undefined;
+    const localidad = promotora?.localidadId ? localidadMap.get(promotora.localidadId) : undefined;
+    const plaza = localidad?.plazaId ? plazaMap.get(localidad.plazaId) : undefined;
 
     return {
       loan: activeLoan,
@@ -259,96 +313,109 @@ export function ConsultarClientePage({ clients: allClients, loans: allLoans, loa
       promotoraName: promotora?.name || 'N/A',
       loanStartDate: activeLoan.startDate,
     };
-  }, [selectedClient, allLoans, loanPlans, allPlazas, allLocalidades, allPromotoras]);
+  }, [selectedClient, selectedLoanId, searchResults, loanPlanMap, plazaMap, localidadMap, promotoraMap, penaltyThreshold]);
 
   const loanHistoryData = useMemo(() => {
     if (!activeLoanDetails) return [];
-    
+
     const { loan, loanPlan, weeklyPayment, termInWeeks, currentLoanWeek } = activeLoanDetails;
     const startDate = new Date(loan.startDate);
-    const today = new Date();
-    
+
     const validPayments = (loan.payments || []).filter(p => !p.isReverted && p.amount > 0);
     const maxPaidWeek = validPayments.length > 0
-        ? Math.max(...validPayments.map(p => p.weekNumber))
-        : 0;
+      ? Math.max(...validPayments.map(p => p.weekNumber))
+      : 0;
     const maxDisplayWeek = Math.max(termInWeeks, maxPaidWeek);
 
     const rows = [];
-    for(let i = 1; i <= maxDisplayWeek; i++) {
-        const payment = (loan.payments || []).find(p => p.weekNumber === i);
-        const isRegistered = !!payment && !payment.isReverted;
-        
-        // Si supera el plazo calculado (termInWeeks) y NO tiene pago registrado con monto > 0, no mostrar
-        if (i > termInWeeks && (!isRegistered || payment.amount <= 0)) {
-            continue;
+    for (let i = 1; i <= maxDisplayWeek; i++) {
+      const payment = (loan.payments || []).find(p => p.weekNumber === i);
+      const isRegistered = !!payment && !payment.isReverted;
+
+      if (i > termInWeeks && (!isRegistered || payment.amount <= 0)) {
+        continue;
+      }
+
+      const dueDate = new Date(startDate);
+      dueDate.setUTCDate(dueDate.getUTCDate() + (i * 7));
+      const isPast = i < currentLoanWeek;
+
+      let statusType: 'PAID' | 'MISSED' | 'PENDING' = 'PENDING';
+      let statusText = '';
+
+      const isAdvance = Boolean(payment?.isAdvance || payment?.paymentType === 'adelanto_entrante');
+      const isAssumed = payment?.paymentType === 'assumed';
+      const isRecovered = Boolean(payment?.isRecovered || payment?.paymentType === 'recovered');
+      let tag: PaymentAdjustmentTag | 'pendiente' = 'pendiente';
+
+      if (isRegistered) {
+        if (isAdvance) {
+          tag = 'adelanto';
+          statusText = 'ADELANTO';
+          statusType = 'PAID';
+        } else if (isAssumed) {
+          tag = 'asumido';
+          statusText = 'ASUMIDO';
+          statusType = 'PAID';
+        } else if (payment.amount === 0) {
+          tag = 'falla';
+          statusText = 'FALLO';
+          statusType = 'MISSED';
+        } else if (isRecovered) {
+          tag = 'recuperado';
+          statusText = payment.amount >= weeklyPayment ? 'RECUPERADO' : 'RECUPERADO PARCIAL';
+          statusType = payment.amount >= weeklyPayment ? 'PAID' : 'MISSED';
+        } else if (payment.amount >= weeklyPayment) {
+          tag = 'pagado';
+          statusText = formatDate(payment.date);
+          statusType = 'PAID';
+        } else if (payment.amount > 0) {
+          tag = 'pagado';
+          statusText = 'PARCIAL';
+          statusType = 'MISSED';
         }
+      } else if (isPast) {
+        tag = 'falla';
+        statusText = 'FALLO';
+        statusType = 'MISSED';
+      } else {
+        statusText = 'PENDIENTE';
+        statusType = 'PENDING';
+      }
 
-        const dueDate = new Date(startDate);
-        dueDate.setUTCDate(dueDate.getUTCDate() + (i * 7));
-        const isPast = i < currentLoanWeek;
-        
-        let statusType: 'PAID' | 'MISSED' | 'PENDING' = 'PENDING';
-        let statusText = '';
-
-        const isAdvance = Boolean(payment?.isAdvance || payment?.paymentType === 'adelanto_entrante');
-        const isAssumed = payment?.paymentType === 'assumed';
-        const isRecovered = Boolean(payment?.isRecovered || payment?.paymentType === 'recovered');
-        let tag: PaymentAdjustmentTag | 'pendiente' = 'pendiente';
-
-        if (isRegistered) {
-            if (isAdvance) {
-                tag = 'adelanto';
-                statusText = 'ADELANTO';
-                statusType = 'PAID';
-            } else if (isAssumed) {
-                tag = 'asumido';
-                statusText = 'ASUMIDO';
-                statusType = 'PAID';
-            } else if (payment.amount === 0) {
-                tag = 'falla';
-                statusText = 'FALLO';
-                statusType = 'MISSED';
-            } else if (isRecovered) {
-                tag = 'recuperado';
-                statusText = payment.amount >= weeklyPayment ? 'RECUPERADO' : 'RECUPERADO PARCIAL';
-                statusType = payment.amount >= weeklyPayment ? 'PAID' : 'MISSED';
-            } else if (payment.amount >= weeklyPayment) {
-                tag = 'pagado';
-                statusText = formatDate(payment.date);
-                statusType = 'PAID';
-            } else if (payment.amount > 0) {
-                tag = 'pagado';
-                statusText = 'PARCIAL';
-                statusType = 'MISSED';
-            }
-        } else if (isPast) {
-            tag = 'falla';
-            statusText = 'FALLO';
-            statusType = 'MISSED';
-        } else {
-            statusText = 'PENDIENTE';
-            statusType = 'PENDING';
-        }
-        
-        rows.push({
-            num: i,
-            vencimiento: dueDate.toLocaleDateString('es-MX', { day: '2-digit', month: '2-digit', year: '2-digit' }),
-            importeAbono: weeklyPayment,
-            importeRecibido: isRegistered ? payment.amount : 0,
-            statusText: statusText,
-            isPenalty: i > loanPlan.termInWeeks,
-            status: statusType,
-            isRecovered: isRecovered,
-            tag: tag
-        });
+      rows.push({
+        num: i,
+        vencimiento: dueDate.toLocaleDateString('es-MX', { day: '2-digit', month: '2-digit', year: '2-digit' }),
+        importeAbono: weeklyPayment,
+        importeRecibido: isRegistered ? payment.amount : 0,
+        statusText,
+        isPenalty: i > loanPlan.termInWeeks,
+        status: statusType,
+        isRecovered,
+        tag,
+      });
     }
     return rows;
   }, [activeLoanDetails, formatDate]);
-  
-  const handleClientSelect = (client: Client) => {
-      setSelectedClient(client);
-      setIsModalOpen(true);
+
+  const handleClientSelect = (item: ConsultarSearchItem) => {
+    setSelectedClient(item.client);
+    setSelectedLoanId(item.loan.id);
+    setIsModalOpen(true);
+  };
+
+  const refreshSingleLoan = async (loanId: string) => {
+    const res = await getConsultarLoanByIdAction(loanId);
+    if (res.success && res.loan) {
+      setSearchResults((prev) =>
+        prev.map((item) =>
+          item.loan.id === loanId ? { ...item, loan: res.loan! } : item
+        )
+      );
+      setLastUpdatedStr(new Date().toLocaleTimeString());
+    } else {
+      runSearch();
+    }
   };
 
   const handleAdjustClick = (weekNumber: number, currentAmount: number, tag?: PaymentAdjustmentTag) => {
@@ -370,7 +437,7 @@ export function ConsultarClientePage({ clients: allClients, loans: allLoans, loa
             </div>
             <div className="flex items-center gap-2">
                 <Badge variant="outline" className="h-6 font-black uppercase text-[10px] tracking-widest border-primary/30 text-primary bg-primary/5">
-                    Actualizado: {new Date().toLocaleTimeString()}
+                    Actualizado: {lastUpdatedStr || '--:--:--'}
                 </Badge>
             </div>
         </div>
@@ -388,6 +455,9 @@ export function ConsultarClientePage({ clients: allClients, loans: allLoans, loa
                                 onChange={(e) => setSearchTerm(e.target.value)}
                                 className="pl-10 h-11 text-base rounded-xl shadow-sm uppercase font-bold border-2"
                             />
+                            {isSearching && (
+                                <Loader2 className="absolute right-9 top-1/2 -translate-y-1/2 h-4 w-4 animate-spin text-primary" />
+                            )}
                             {searchTerm && (
                                 <Button variant="ghost" size="icon" className="absolute right-1 top-1/2 -translate-y-1/2 h-8 w-8" onClick={() => setSearchTerm('')}>
                                     <X className="h-4 w-4" />
@@ -462,12 +532,39 @@ export function ConsultarClientePage({ clients: allClients, loans: allLoans, loa
                 <CardHeader className="p-4 border-b bg-primary/5 flex flex-row items-center justify-between">
                     <div>
                         <CardTitle className="text-xs font-black uppercase tracking-widest flex items-center gap-2">
-                            <List className="h-4 w-4 text-blue-600" /> Resultados de Consulta ({filteredList.length})
+                            {isSearching ? (
+                              <Loader2 className="h-4 w-4 text-blue-600 animate-spin" />
+                            ) : (
+                              <List className="h-4 w-4 text-blue-600" />
+                            )}
+                            Resultados de Consulta ({filteredList.length})
                         </CardTitle>
                     </div>
                 </CardHeader>
                 <CardContent className="p-0">
-                    {filteredList.length > 0 ? (
+                    {isSearching && filteredList.length === 0 ? (
+                        <div className="h-40 flex items-center justify-center gap-2 text-muted-foreground">
+                            <Loader2 className="h-5 w-5 animate-spin text-primary" />
+                            <span className="text-[11px] font-black uppercase tracking-widest">Consultando expedientes...</span>
+                        </div>
+                    ) : searchError ? (
+                        <div className="h-40 flex items-center justify-center text-center px-6">
+                            <p className="text-xs font-bold text-destructive uppercase">{searchError}</p>
+                        </div>
+                    ) : searchTerm.trim().length === 1 && filterLocalidad === 'all' && filterPromotora === 'all' ? (
+                        <div className="h-40 flex items-center justify-center text-center px-6">
+                            <p className="text-[10px] font-black uppercase text-muted-foreground tracking-widest">Escribe al menos 2 letras del nombre para consultar.</p>
+                        </div>
+                    ) : tooManyNameMatches ? (
+                        <div className="h-40 flex items-center justify-center text-center px-6">
+                            <div className="max-w-sm space-y-1.5">
+                                <Info className="h-7 w-7 text-amber-500/70 mx-auto" />
+                                <p className="text-[10px] font-black uppercase text-muted-foreground tracking-wider">
+                                    Hay {tooManyNameMatches} clientes con esas letras. Escribe una letra más o selecciona una localidad para una consulta instantánea.
+                                </p>
+                            </div>
+                        </div>
+                    ) : filteredList.length > 0 ? (
                         <>
                             {/* VISTA DESKTOP: TABLA */}
                             <div className="hidden md:block">
@@ -483,35 +580,35 @@ export function ConsultarClientePage({ clients: allClients, loans: allLoans, loa
                                         </TableRow>
                                     </TableHeader>
                                     <TableBody>
-                                        {filteredList.map(({ loan, client }) => (
+                                        {filteredList.map((item) => (
                                             <TableRow 
-                                                key={loan.id} 
+                                                key={item.loan.id} 
                                                 className="hover:bg-muted/30 cursor-pointer group transition-colors"
-                                                onClick={() => handleClientSelect(client!)}
+                                                onClick={() => handleClientSelect(item)}
                                             >
                                                 <TableCell className="pl-6">
                                                     <Avatar className="h-9 w-9 border shadow-sm group-hover:scale-110 transition-transform">
-                                                        <AvatarImage src={client?.avatarUrl} alt={client?.name} />
-                                                        <AvatarFallback className="text-[10px] font-bold">{client?.name.charAt(0)}</AvatarFallback>
+                                                        <AvatarImage src={item.client.avatarUrl} alt={item.client.name} />
+                                                        <AvatarFallback className="text-[10px] font-bold">{item.client.name.charAt(0)}</AvatarFallback>
                                                     </Avatar>
                                                 </TableCell>
                                                 <TableCell>
                                                     <div className="flex flex-col">
-                                                        <span className="text-[11px] font-black uppercase group-hover:text-blue-700">{client?.name}</span>
+                                                        <span className="text-[11px] font-black uppercase group-hover:text-blue-700">{item.client.name}</span>
                                                     </div>
                                                 </TableCell>
                                                 <TableCell>
                                                     <div className="flex items-center gap-1.5">
                                                         <MapPin className="h-3 w-3 text-muted-foreground" />
-                                                        <span className="text-[10px] font-bold uppercase text-zinc-600 truncate max-w-[250px]">{client?.street}, {client?.neighborhood}</span>
+                                                        <span className="text-[10px] font-bold uppercase text-zinc-600 truncate max-w-[250px]">{item.client.street}, {item.client.neighborhood}</span>
                                                     </div>
                                                 </TableCell>
                                                 <TableCell>
-                                                    <span className="text-[11px] font-black text-zinc-900">{formatCurrency(loan.amount)}</span>
+                                                    <span className="text-[11px] font-black text-zinc-900">{formatCurrency(item.loan.amount)}</span>
                                                 </TableCell>
                                                 <TableCell>
-                                                    <Badge variant={loan.status === 'Overdue' ? 'destructive' : 'outline'} className="text-[8px] font-black uppercase h-4 px-2">
-                                                        {loan.status === 'Overdue' ? 'VENCIDO' : 'ACTIVO'}
+                                                    <Badge variant={item.loan.status === 'Overdue' ? 'destructive' : 'outline'} className="text-[8px] font-black uppercase h-4 px-2">
+                                                        {item.loan.status === 'Overdue' ? 'VENCIDO' : 'ACTIVO'}
                                                     </Badge>
                                                 </TableCell>
                                                 <TableCell className="text-right pr-6">
@@ -528,32 +625,32 @@ export function ConsultarClientePage({ clients: allClients, loans: allLoans, loa
 
                             {/* VISTA MÓVIL: LISTADO DE TARJETAS */}
                             <div className="md:hidden divide-y">
-                                {filteredList.map(({ loan, client }) => (
+                                {filteredList.map((item) => (
                                     <div 
-                                        key={loan.id} 
+                                        key={item.loan.id} 
                                         className="p-4 active:bg-muted/50 flex items-start gap-3 transition-colors"
-                                        onClick={() => handleClientSelect(client!)}
+                                        onClick={() => handleClientSelect(item)}
                                     >
                                         <Avatar className="h-10 w-10 border shrink-0">
-                                            <AvatarImage src={client?.avatarUrl} alt={client?.name} />
-                                            <AvatarFallback className="text-xs font-black">{client?.name.charAt(0)}</AvatarFallback>
+                                            <AvatarImage src={item.client.avatarUrl} alt={item.client.name} />
+                                            <AvatarFallback className="text-xs font-black">{item.client.name.charAt(0)}</AvatarFallback>
                                         </Avatar>
                                         <div className="flex-1 min-w-0 space-y-1">
                                             <div className="flex justify-between items-start gap-2">
-                                                <h4 className="text-[11px] font-black uppercase text-zinc-900 leading-tight">{client?.name}</h4>
-                                                <Badge variant={loan.status === 'Overdue' ? 'destructive' : 'outline'} className="text-[7px] font-black uppercase h-3.5 px-1 shrink-0">
-                                                    {loan.status === 'Overdue' ? 'VENCIDO' : 'ACTIVO'}
+                                                <h4 className="text-[11px] font-black uppercase text-zinc-900 leading-tight">{item.client.name}</h4>
+                                                <Badge variant={item.loan.status === 'Overdue' ? 'destructive' : 'outline'} className="text-[7px] font-black uppercase h-3.5 px-1 shrink-0">
+                                                    {item.loan.status === 'Overdue' ? 'VENCIDO' : 'ACTIVO'}
                                                 </Badge>
                                             </div>
                                             <div className="flex items-start gap-1 text-muted-foreground">
                                                 <MapPin className="h-3 w-3 mt-0.5 shrink-0" />
                                                 <p className="text-[9px] font-bold uppercase leading-tight">
-                                                    {client?.street}, {client?.neighborhood}, {client?.city}
+                                                    {item.client.street}, {item.client.neighborhood}, {item.client.city}
                                                 </p>
                                             </div>
                                             <div className="flex items-center gap-1.5 pt-0.5">
                                                 <CircleDollarSign className="h-3 w-3 text-blue-600" />
-                                                <span className="text-[10px] font-black text-blue-700">{formatCurrency(loan.amount)}</span>
+                                                <span className="text-[10px] font-black text-blue-700">{formatCurrency(item.loan.amount)}</span>
                                             </div>
                                         </div>
                                         <div className="self-center pl-2">
@@ -748,9 +845,9 @@ export function ConsultarClientePage({ clients: allClients, loans: allLoans, loa
                                                 <UserCheck className="h-16 w-16 text-zinc-800" />
                                             </div>
                                             <p className="text-[8px] font-black uppercase text-zinc-400 tracking-widest">Responsable Solidario</p>
-                                            <h4 className="text-base font-black uppercase leading-tight text-zinc-800">{selectedClient.endorsement.split('(')[0].trim()}</h4>
+                                            <h4 className="text-base font-black uppercase leading-tight text-zinc-800">{(selectedClient.endorsement || '').split('(')[0].trim() || 'SIN AVAL'}</h4>
                                             <p className="text-[10px] font-medium leading-tight text-zinc-500 line-clamp-3">
-                                                {selectedClient.endorsement.match(/\((.*)\)/)?.[1] || 'SIN DIRECCIÓN REGISTRADA'}
+                                                {(selectedClient.endorsement || '').match(/\((.*)\)/)?.[1] || 'SIN DIRECCIÓN REGISTRADA'}
                                             </p>
                                         </div>
                                     </div>
@@ -858,7 +955,7 @@ export function ConsultarClientePage({ clients: allClients, loans: allLoans, loa
                                     <TableRow className="hover:bg-zinc-50/60">
                                         <TableCell colSpan={3} className="text-right font-black text-zinc-400 text-[9px] uppercase py-2">Suma Total Recuperada</TableCell>
                                         <TableCell className="text-right font-black text-green-700 bg-green-50/60 text-xs py-2 px-3 border-l border-zinc-200">
-                                            {formatCurrency(activeLoanDetails?.loan.payments.reduce((acc, p) => acc + p.amount, 0) || 0)}
+                                            {formatCurrency(activeLoanDetails?.loan.payments.reduce((acc, p) => acc + (p.isReverted ? 0 : p.amount), 0) || 0)}
                                         </TableCell>
                                         <TableCell></TableCell>
                                     </TableRow>
@@ -885,7 +982,7 @@ export function ConsultarClientePage({ clients: allClients, loans: allLoans, loa
                 clientName={selectedClient?.name}
                 appConfig={appConfig}
                 onSuccess={() => {
-                    if (typeof window !== 'undefined') window.location.reload();
+                    refreshSingleLoan(activeLoanDetails.loan.id);
                 }}
             />
         )}
@@ -898,7 +995,7 @@ export function ConsultarClientePage({ clients: allClients, loans: allLoans, loa
                 loan={activeLoanDetails.loan}
                 clientName={selectedClient?.name}
                 onSuccess={() => {
-                    if (typeof window !== 'undefined') window.location.reload();
+                    refreshSingleLoan(activeLoanDetails.loan.id);
                 }}
             />
         )}

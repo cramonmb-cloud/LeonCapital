@@ -388,6 +388,23 @@ export async function saveAppNameAction(appName: string) {
     }
 }
 
+export async function saveWeeklySheetDesignAction(design: 'design1' | 'design2') {
+    try {
+        const normalizedDesign = design === 'design2' ? 'design2' : 'design1';
+        const configRef = doc(db, 'config', 'main');
+        await setDoc(configRef, { weeklySheetDesign: normalizedDesign }, { merge: true });
+        revalidateTag(CACHE_TAG_METADATA);
+        revalidatePath('/inicio/ajustes');
+        revalidatePath('/inicio/prestamos');
+        return {
+            success: true,
+            message: `Diseño de hoja de semana actualizado a ${normalizedDesign === 'design2' ? 'Diseño 2 (Carta Vertical)' : 'Diseño 1 (Carta Horizontal)'}.`,
+        };
+    } catch (error: any) {
+        return { success: false, message: `Error al guardar el diseño de hoja de semana: ${error.message}` };
+    }
+}
+
 export async function saveGuarantorLimitAction(limit: number, authCode: string) {
     try {
         const configRef = doc(db, 'config', 'main');

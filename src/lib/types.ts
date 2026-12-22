@@ -268,6 +268,7 @@ export type AppConfig = {
   guarantorAuthCodeUpdatedAt?: string;
   extraWeekMissedThreshold?: number;
   closureStartWeek?: string;
+  weeklySheetDesign?: 'design1' | 'design2';
 };
 
 export type Aviso = {

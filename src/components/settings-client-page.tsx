@@ -45,7 +45,7 @@ import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
 import { Trash2, Loader2, Image as ImageIcon, Pencil, History, ShieldAlert, Building2, MessageSquare, Sparkles, RefreshCcw, AlertTriangle, AlertCircle, CalendarClock, Download, Upload, FileJson, User, UserCheck, MapPin, Route, Building, ChevronUp, ChevronDown, Key, Printer, Users } from "lucide-react";
 import { ImageUploadButton } from "./image-upload-button";
 import { useToast } from "@/hooks/use-toast";
-import { deleteAllDataAction, saveLogoAction, saveAppNameAction, saveGuarantorLimitAction, saveExtraWeekThresholdAction, rotateGuarantorAuthCodeNowAction, accumulateAllSystemPaymentsAction, saveWhatsAppTemplateAction, revertExtraWeekPaymentsAction, importBackupAction, savePlazaWhatsAppTemplatesAction, saveMenuConfigAction, saveMenuColorsAction, saveStaffTypesAction, saveImprentaUrlAction, mergeDuplicateClientsAction } from "@/app/inicio/ajustes/actions";
+import { deleteAllDataAction, saveLogoAction, saveAppNameAction, saveWeeklySheetDesignAction, saveGuarantorLimitAction, saveExtraWeekThresholdAction, rotateGuarantorAuthCodeNowAction, accumulateAllSystemPaymentsAction, saveWhatsAppTemplateAction, revertExtraWeekPaymentsAction, importBackupAction, savePlazaWhatsAppTemplatesAction, saveMenuConfigAction, saveMenuColorsAction, saveStaffTypesAction, saveImprentaUrlAction, mergeDuplicateClientsAction } from "@/app/inicio/ajustes/actions";
 import { useRouter } from "next/navigation";
 import type { AppConfig, WhatsAppTemplates } from "@/lib/types";
 import { Separator } from "./ui/separator";
@@ -287,6 +287,9 @@ export function SettingsClientPage({ initialConfig, mode = 'system' }: SettingsC
     const [maxGuarantorClientsState, setMaxGuarantorClientsState] = useState<number | string>('');
     const [guarantorAuthCodeState, setGuarantorAuthCodeState] = useState<string>('');
     const [extraWeekThresholdState, setExtraWeekThresholdState] = useState<number | string>(initialConfig?.extraWeekMissedThreshold ?? 2);
+    const [weeklySheetDesignState, setWeeklySheetDesignState] = useState<'design1' | 'design2'>(
+        initialConfig?.weeklySheetDesign === 'design2' ? 'design2' : 'design1'
+    );
 
     useEffect(() => {
         setImprentaUrlState(initialConfig?.imprentaIframeUrl || 'https://ais-dev-gigbsa3huhlib2awffzpiu-361305856613.us-west2.run.app/?portal=token-xivg8-5268');
@@ -295,13 +298,34 @@ export function SettingsClientPage({ initialConfig, mode = 'system' }: SettingsC
         if (initialConfig?.extraWeekMissedThreshold !== undefined) {
             setExtraWeekThresholdState(initialConfig.extraWeekMissedThreshold);
         }
+        if (initialConfig?.weeklySheetDesign) {
+            setWeeklySheetDesignState(initialConfig.weeklySheetDesign === 'design2' ? 'design2' : 'design1');
+        }
     }, [initialConfig]);
 
     useEffect(() => {
         if (systemData?.config?.extraWeekMissedThreshold !== undefined) {
             setExtraWeekThresholdState(systemData.config.extraWeekMissedThreshold);
         }
-    }, [systemData?.config?.extraWeekMissedThreshold]);
+        if (systemData?.config?.weeklySheetDesign) {
+            setWeeklySheetDesignState(systemData.config.weeklySheetDesign === 'design2' ? 'design2' : 'design1');
+        }
+    }, [systemData?.config?.extraWeekMissedThreshold, systemData?.config?.weeklySheetDesign]);
+
+    const onSaveWeeklySheetDesign = async () => {
+        setIsSaving(true);
+        try {
+            const result = await saveWeeklySheetDesignAction(weeklySheetDesignState);
+            if (result.success) {
+                toast({ title: 'Diseño Actualizado', description: result.message });
+                router.refresh();
+            } else throw new Error(result.message);
+        } catch (error: any) {
+            toast({ variant: 'destructive', title: 'Error', description: error.message });
+        } finally {
+            setIsSaving(false);
+        }
+    };
 
     const onSaveExtraWeekThreshold = async () => {
         setIsSaving(true);
@@ -995,6 +1019,94 @@ export function SettingsClientPage({ initialConfig, mode = 'system' }: SettingsC
                                         </div>
                                     </form>
                                 </Form>
+                            </CardContent>
+                        </Card>
+
+                        <Card className="shadow-lg border-primary/10">
+                            <CardHeader className="bg-primary/5 border-b mb-6">
+                                <CardTitle className="flex items-center gap-2 text-xl">
+                                    <Printer className="h-5 w-5 text-primary" /> Diseño de Hoja de Semana (PDF de Venta)
+                                </CardTitle>
+                                <CardDescription>
+                                    Elige el formato con el que se exportará la hoja semanal de cobranza y venta desde la sección Préstamos.
+                                </CardDescription>
+                            </CardHeader>
+                            <CardContent className="space-y-6">
+                                <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
+                                    <button
+                                        type="button"
+                                        onClick={() => setWeeklySheetDesignState('design1')}
+                                        className={cn(
+                                            "flex flex-col items-start text-left p-4 rounded-2xl border-2 transition-all gap-3 bg-card",
+                                            weeklySheetDesignState === 'design1'
+                                                ? "border-primary bg-primary/5 shadow-sm"
+                                                : "border-border hover:border-foreground/25 text-muted-foreground hover:text-foreground"
+                                        )}
+                                    >
+                                        <div className="flex items-center justify-between w-full">
+                                            <span className="text-sm font-black text-foreground">Diseño 1 · Horizontal (Actual)</span>
+                                            <span className="text-[10px] font-bold uppercase px-2 py-0.5 rounded-full bg-slate-100 dark:bg-zinc-800 text-slate-700 dark:text-zinc-300">
+                                                Carta Horizontal
+                                            </span>
+                                        </div>
+                                        <div className="w-full h-16 rounded-lg border border-dashed border-current/40 bg-background/80 p-2 flex flex-col justify-between">
+                                            <div className="flex justify-between text-[9px] font-bold opacity-70">
+                                                <span>CLIENTE · PRÉST. · ABONA</span>
+                                                <span>S1 — S15</span>
+                                                <span>AVAL</span>
+                                            </div>
+                                            <div className="grid grid-cols-6 gap-1 opacity-40">
+                                                <div className="h-2 bg-current rounded-sm col-span-2" />
+                                                <div className="h-2 bg-current rounded-sm col-span-3" />
+                                                <div className="h-2 bg-current rounded-sm col-span-1" />
+                                            </div>
+                                            <div className="text-[8px] font-semibold opacity-60">Totales · Falla · Cobrado</div>
+                                        </div>
+                                        <p className="text-xs text-muted-foreground leading-relaxed">
+                                            Formato apaisado tradicional con columnas de préstamo, abono, semanas S1–S15 y desglose de totales, fallas y cobrado.
+                                        </p>
+                                    </button>
+
+                                    <button
+                                        type="button"
+                                        onClick={() => setWeeklySheetDesignState('design2')}
+                                        className={cn(
+                                            "flex flex-col items-start text-left p-4 rounded-2xl border-2 transition-all gap-3 bg-card",
+                                            weeklySheetDesignState === 'design2'
+                                                ? "border-primary bg-primary/5 shadow-sm"
+                                                : "border-border hover:border-foreground/25 text-muted-foreground hover:text-foreground"
+                                        )}
+                                    >
+                                        <div className="flex items-center justify-between w-full">
+                                            <span className="text-sm font-black text-foreground">Diseño 2 · Vertical Clásico</span>
+                                            <span className="text-[10px] font-bold uppercase px-2 py-0.5 rounded-full bg-blue-100 dark:bg-blue-950 text-blue-700 dark:text-blue-300">
+                                                Carta Vertical
+                                            </span>
+                                        </div>
+                                        <div className="w-full h-16 rounded-lg border border-dashed border-current/40 bg-background/80 p-2 flex flex-col justify-between">
+                                            <div className="flex justify-between text-[8px] font-bold opacity-75">
+                                                <span>Fecha · Ejecutivo · Supervisor · Grupo</span>
+                                                <span>Vence · Plaza · Cantidad</span>
+                                            </div>
+                                            <div className="border-b-2 border-current/50 pb-0.5 flex justify-between text-[8px] font-black opacity-80">
+                                                <span>CLIENTE</span>
+                                                <span>Abona ↑ · 1..14 Ext</span>
+                                                <span>AVAL</span>
+                                            </div>
+                                            <div className="text-[8px] font-semibold opacity-60">TOT. CLIENTES · TOTALES</div>
+                                        </div>
+                                        <p className="text-xs text-muted-foreground leading-relaxed">
+                                            Formato tamaño carta vertical con datos centrados de cliente y aval, columna Abona y fechas semanales (1–14 + Ext) en vertical y resumen limpio de totales.
+                                        </p>
+                                    </button>
+                                </div>
+
+                                <div className="flex justify-end pt-4 border-t">
+                                    <Button onClick={onSaveWeeklySheetDesign} disabled={isSaving} className="bg-primary hover:bg-primary/95 font-bold h-10 px-6 rounded-lg">
+                                        {isSaving ? <Loader2 className="mr-2 h-4 w-4 animate-spin" /> : <Printer className="mr-2 h-4 w-4" />}
+                                        Guardar Diseño de Hoja
+                                    </Button>
+                                </div>
                             </CardContent>
                         </Card>
 
