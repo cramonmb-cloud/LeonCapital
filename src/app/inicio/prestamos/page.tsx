@@ -1,16 +1,24 @@
-import { getClients, getLoanPlans, getPlazas, getLocalidades, getPromotoras, getAppConfig, getWeeklyClosures } from '@/lib/firestore-data';
+import {
+  getCachedAppConfig,
+  getCachedClients,
+  getCachedLoanPlans,
+  getCachedLocalidades,
+  getCachedPlazas,
+  getCachedPromotoras,
+  getCachedWeeklyClosures,
+} from '@/lib/server-cache';
 import { LoansClientPage } from '@/components/loans-client-page';
 
 export default async function LoansPageContainer() {
-  // Fetch data that is less likely to change in real-time or needed for initial setup
+  // Fetch cached metadata and client directory cleanly
   const [clients, loanPlans, plazas, localidades, promotoras, config, closures] = await Promise.all([
-    getClients(),
-    getLoanPlans(),
-    getPlazas(),
-    getLocalidades(),
-    getPromotoras(),
-    getAppConfig(),
-    getWeeklyClosures(),
+    getCachedClients(),
+    getCachedLoanPlans(),
+    getCachedPlazas(),
+    getCachedLocalidades(),
+    getCachedPromotoras(),
+    getCachedAppConfig(),
+    getCachedWeeklyClosures(),
   ]);
 
   return <LoansClientPage 

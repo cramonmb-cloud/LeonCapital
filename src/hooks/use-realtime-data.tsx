@@ -1,7 +1,7 @@
 'use client';
 
 import { useState, useEffect } from 'react';
-import { collection, onSnapshot, QuerySnapshot, DocumentData, Timestamp, Query } from 'firebase/firestore';
+import { collection, onSnapshot, DocumentData, Query } from 'firebase/firestore';
 import { db } from '@/lib/firebase';
 import type { Loan, Client, LoanPlan, Plaza, Localidad, Promotora, AppUser, AppConfig, PromotoraSettlement, Personal, WeeklyClosure } from '@/lib/types';
 import { errorEmitter } from '@/firebase/error-emitter';
@@ -21,32 +21,31 @@ interface RealtimeData {
     config: AppConfig | null;
 }
 
-function processSnapshot<T>(snapshot: QuerySnapshot<DocumentData, DocumentData>): T[] {
-    return snapshot.docs.map(doc => {
-        const data = doc.data();
-        for (const key in data) {
-            if (data[key] && typeof data[key] === 'object') {
-                if (typeof data[key].toDate === 'function') {
-                    data[key] = data[key].toDate().toISOString();
-                } else if (typeof data[key].seconds === 'number') {
-                    data[key] = new Date(data[key].seconds * 1000).toISOString();
-                }
-            }
-            if (key === 'payments' && Array.isArray(data[key])) {
-                data[key] = data[key].map((p: any) => {
-                    if (p.date && typeof p.date === 'object') {
-                        if (typeof p.date.toDate === 'function') {
-                            return { ...p, date: p.date.toDate().toISOString() };
-                        } else if (typeof p.date.seconds === 'number') {
-                            return { ...p, date: new Date(p.date.seconds * 1000).toISOString() };
-                        }
-                    }
-                    return p;
-                });
+function normalizeRealtimeDoc<T>(docId: string, rawData: DocumentData): T {
+    const data: Record<string, any> = { ...rawData };
+    for (const key in data) {
+        const val = data[key];
+        if (val && typeof val === 'object') {
+            if (typeof val.toDate === 'function') {
+                data[key] = val.toDate().toISOString();
+            } else if (typeof val.seconds === 'number') {
+                data[key] = new Date(val.seconds * 1000).toISOString();
             }
         }
-        return { id: doc.id, ...data } as T;
-    });
+        if (key === 'payments' && Array.isArray(data[key])) {
+            data[key] = data[key].map((p: any) => {
+                if (p?.date && typeof p.date === 'object') {
+                    if (typeof p.date.toDate === 'function') {
+                        return { ...p, date: p.date.toDate().toISOString() };
+                    } else if (typeof p.date.seconds === 'number') {
+                        return { ...p, date: new Date(p.date.seconds * 1000).toISOString() };
+                    }
+                }
+                return p;
+            });
+        }
+    }
+    return { id: docId, ...data } as T;
 }
 
 const initialData: RealtimeData = {
@@ -106,23 +105,44 @@ export function useRealtimeData(
       .filter(([key]) => enabled.includes(key as keyof RealtimeData))
       .map(([key, defaultCollRef]) => {
         const collRef = (options?.queries?.[key as keyof RealtimeData]) || defaultCollRef;
+        const docsMap = new Map<string, any>();
+        let initialized = false;
+
         return onSnapshot(collRef, 
           (snapshot) => {
+              const changes = snapshot.docChanges();
+              if (initialized && changes.length === 0) {
+                  setLoading(false);
+                  return;
+              }
+
+              for (let i = 0; i < changes.length; i++) {
+                  const change = changes[i];
+                  if (change.type === 'removed') {
+                      docsMap.delete(change.doc.id);
+                  } else {
+                      docsMap.set(change.doc.id, normalizeRealtimeDoc(change.doc.id, change.doc.data()));
+                  }
+              }
+              initialized = true;
+
               setData(prevData => {
                   const newData = { ...prevData };
-                  if (key === 'loans') newData.loans = processSnapshot<Loan>(snapshot);
-                  if (key === 'clients') newData.clients = processSnapshot<Client>(snapshot);
-                  if (key === 'loanPlans') newData.loanPlans = processSnapshot<LoanPlan>(snapshot);
-                  if (key === 'plazas') newData.plazas = processSnapshot<Plaza>(snapshot);
-                  if (key === 'localidades') newData.localidades = processSnapshot<Localidad>(snapshot);
-                  if (key === 'promotoras') newData.promotoras = processSnapshot<Promotora>(snapshot);
-                  if (key === 'promotoraSettlements') newData.promotoraSettlements = processSnapshot<PromotoraSettlement>(snapshot);
-                  if (key === 'weeklyClosures') newData.weeklyClosures = processSnapshot<WeeklyClosure>(snapshot);
-                  if (key === 'users') newData.users = processSnapshot<AppUser>(snapshot);
-                  if (key === 'personal') newData.personal = processSnapshot<Personal>(snapshot);
                   if (key === 'config') {
-                      const configDoc = snapshot.docs.find(doc => doc.id === 'main');
-                      newData.config = configDoc ? configDoc.data() as AppConfig : null;
+                      const mainDoc = docsMap.get('main');
+                      newData.config = mainDoc ? (mainDoc as AppConfig) : null;
+                  } else {
+                      const values = Array.from(docsMap.values());
+                      if (key === 'loans') newData.loans = values as Loan[];
+                      else if (key === 'clients') newData.clients = values as Client[];
+                      else if (key === 'loanPlans') newData.loanPlans = values as LoanPlan[];
+                      else if (key === 'plazas') newData.plazas = values as Plaza[];
+                      else if (key === 'localidades') newData.localidades = values as Localidad[];
+                      else if (key === 'promotoras') newData.promotoras = values as Promotora[];
+                      else if (key === 'promotoraSettlements') newData.promotoraSettlements = values as PromotoraSettlement[];
+                      else if (key === 'weeklyClosures') newData.weeklyClosures = values as WeeklyClosure[];
+                      else if (key === 'users') newData.users = values as AppUser[];
+                      else if (key === 'personal') newData.personal = values as Personal[];
                   }
                   return newData;
               });
@@ -153,4 +173,3 @@ export function useRealtimeData(
 
   return { data, loading, error };
 }
-

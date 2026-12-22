@@ -2,7 +2,8 @@
 
 import { doc, deleteDoc, setDoc, addDoc, collection, getDocs, writeBatch } from 'firebase/firestore';
 import { db } from '@/lib/firebase';
-import { revalidatePath } from 'next/cache';
+import { revalidatePath, revalidateTag } from 'next/cache';
+import { CACHE_TAG_METADATA } from '@/lib/server-cache';
 import type { LoanPlan } from '@/lib/types';
 
 export async function deleteLoanPlanAction(planId: string) {
@@ -14,6 +15,7 @@ export async function deleteLoanPlanAction(planId: string) {
     const planRef = doc(db, 'loanPlans', planId);
     await deleteDoc(planRef);
 
+    revalidateTag(CACHE_TAG_METADATA);
     revalidatePath('/inicio/planes');
     revalidatePath('/inicio/ajustes');
     revalidatePath('/inicio/control');
@@ -58,7 +60,8 @@ export async function saveLoanPlanAction(planData: Omit<LoanPlan, 'id'>, planId?
             }
         }
 
-        revalidatePath('/inicio/planes');
+        revalidateTag(CACHE_TAG_METADATA);
+    revalidatePath('/inicio/planes');
         revalidatePath('/inicio/ajustes');
         revalidatePath('/inicio/control');
         revalidatePath('/inicio/prestamos');
@@ -100,6 +103,7 @@ export async function setDefaultLoanPlanAction(targetPlanId: string) {
 
     await batch.commit();
 
+    revalidateTag(CACHE_TAG_METADATA);
     revalidatePath('/inicio/planes');
     revalidatePath('/inicio/ajustes');
     revalidatePath('/inicio/control');

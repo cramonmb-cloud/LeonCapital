@@ -1,4 +1,10 @@
-import { getLoanPlans, getPlazas, getLocalidades, getPromotoras, getAppConfig } from '@/lib/firestore-data';
+import {
+  getCachedAppConfig,
+  getCachedLoanPlans,
+  getCachedLocalidades,
+  getCachedPlazas,
+  getCachedPromotoras,
+} from '@/lib/server-cache';
 import { getWeeklyClosuresListAction } from './actions';
 import { CierreSemanalClientPage } from '@/components/cierre-semanal-client-page';
 
@@ -9,11 +15,11 @@ export const metadata = {
 
 export default async function CierreSemanalPage() {
   const [loanPlans, plazas, localidades, promotoras, appConfig, closures] = await Promise.all([
-    getLoanPlans(),
-    getPlazas(),
-    getLocalidades(),
-    getPromotoras(),
-    getAppConfig(),
+    getCachedLoanPlans(),
+    getCachedPlazas(),
+    getCachedLocalidades(),
+    getCachedPromotoras(),
+    getCachedAppConfig(),
     getWeeklyClosuresListAction(),
   ]);
 

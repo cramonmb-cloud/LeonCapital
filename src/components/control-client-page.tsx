@@ -54,8 +54,9 @@ export function ControlClientPage({ initialClients, initialLoanPlans, initialPla
         plazas: initialPlazas,
         localidades: initialLocalidades,
         promotoras: initialPromotoras,
+        config: initialConfig || null,
     }, {
-        enabledCollections: ['loans', 'clients', 'loanPlans', 'plazas', 'localidades', 'promotoras', 'config'],
+        enabledCollections: ['loans', 'config'],
         queries: {
             loans: activeLoansQuery
         }
@@ -212,7 +213,7 @@ export function ControlClientPage({ initialClients, initialLoanPlans, initialPla
         ? Math.round((stats.global.totalPrestado / stats.global.totalColocadoActive) * 100) 
         : 0;
 
-    if (dataLoading) {
+    if (dataLoading && plazas.length === 0) {
         return <Loading />;
     }
 

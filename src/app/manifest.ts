@@ -1,4 +1,4 @@
-import { getAppConfig } from '@/lib/firestore-data';
+import { getCachedAppConfig } from '@/lib/server-cache';
 import { type MetadataRoute } from 'next';
 
 export default async function manifest(): Promise<MetadataRoute.Manifest> {
@@ -6,7 +6,7 @@ export default async function manifest(): Promise<MetadataRoute.Manifest> {
   let pwaLogo = '/icon-192x192.png';
 
   try {
-    const config = await getAppConfig();
+    const config = await getCachedAppConfig();
     if (config?.appName) {
       appName = config.appName;
     }

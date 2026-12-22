@@ -1,6 +1,6 @@
 'use client';
 
-import { useState, useMemo, useEffect } from 'react';
+import { useState, useMemo, useEffect, useDeferredValue } from 'react';
 import {
   Card,
   CardContent,
@@ -33,14 +33,17 @@ import {
   Layers,
   KeyRound,
   ShieldAlert,
+  Loader2,
+  History,
 } from 'lucide-react';
 import { Badge } from '@/components/ui/badge';
 import { Button } from '@/components/ui/button';
 import { Input } from '@/components/ui/input';
+import { useToast } from '@/hooks/use-toast';
+import { getBitacoraFourMonthsAction } from '@/app/inicio/bitacora/actions';
 import Link from 'next/link';
 import type { AppUser, Wallet, WalletTransaction, Client } from '@/lib/types';
 import { cn, parseLocalDate, getSaturdayOfWeek, getMexicoNow } from '@/lib/utils';
-import { useRealtimeData } from '@/hooks/use-realtime-data';
 
 interface BitacoraClientPageProps {
   wallet: Wallet;
@@ -142,22 +145,48 @@ function classifyTransaction(tx: WalletTransaction) {
 
 export function BitacoraClientPage({
   wallet,
-  transactions,
+  transactions: initialTransactions,
   clients: initialClients,
   users: initialUsers,
 }: BitacoraClientPageProps) {
+  const { toast } = useToast();
+  const [transactions, setTransactions] = useState<WalletTransaction[]>(initialTransactions);
+  const [isFourMonthsLoaded, setIsFourMonthsLoaded] = useState(false);
+  const [loadingFourMonths, setLoadingFourMonths] = useState(false);
   const [searchTerm, setSearchTerm] = useState('');
+  const deferredSearchTerm = useDeferredValue(searchTerm);
   const [categoryFilter, setCategoryFilter] = useState<CategoryFilter>('all');
   const [dateFilter, setDateFilter] = useState<DateFilter>('all');
   const [currentPage, setCurrentPage] = useState(1);
   const [pageSize, setPageSize] = useState<number | 'all'>(40);
 
-  const { data } = useRealtimeData(undefined, {
-    enabledCollections: ['clients', 'users'],
-  });
+  const clients = initialClients;
+  const users = initialUsers;
 
-  const clients = data?.clients ?? initialClients;
-  const users = data?.users ?? initialUsers;
+  const handleLoadFourMonths = async () => {
+    if (loadingFourMonths || isFourMonthsLoaded) return;
+    setLoadingFourMonths(true);
+    try {
+      const res = await getBitacoraFourMonthsAction();
+      if (!res.success) {
+        toast({
+          variant: 'destructive',
+          title: 'Error al cargar historial',
+          description: res.message || 'No se pudo obtener el historial de 4 meses.',
+        });
+        return;
+      }
+      setTransactions(res.transactions);
+      setIsFourMonthsLoaded(true);
+      setCurrentPage(1);
+      toast({
+        title: 'Historial ampliado',
+        description: `Se cargaron ${res.transactions.length.toLocaleString('es-MX')} movimientos de los últimos 4 meses.`,
+      });
+    } finally {
+      setLoadingFourMonths(false);
+    }
+  };
 
   const clientMap = useMemo(() => {
     const map = new Map<string, string>();
@@ -217,8 +246,8 @@ export function BitacoraClientPage({
       }
 
       // Buscador
-      if (searchTerm.trim()) {
-        const q = searchTerm.toLowerCase().trim();
+      if (deferredSearchTerm.trim()) {
+        const q = deferredSearchTerm.toLowerCase().trim();
         const clientName = (clientMap.get(tx.clientId || '') || '').toLowerCase();
         const userName = (userMap.get(tx.userId || '') || '').toLowerCase();
         const desc = (tx.description || '').toLowerCase();
@@ -234,7 +263,7 @@ export function BitacoraClientPage({
 
       return true;
     });
-  }, [transactions, categoryFilter, dateFilter, searchTerm, clientMap, userMap]);
+  }, [transactions, categoryFilter, dateFilter, deferredSearchTerm, clientMap, userMap]);
 
   // Totales financieros del conjunto filtrado (no distorsionar con registros de auditoría de códigos)
   const { totalIncome, totalExpense } = useMemo(() => {
@@ -286,7 +315,7 @@ export function BitacoraClientPage({
   // Reset a pág 1 al cambiar filtros
   useEffect(() => {
     setCurrentPage(1);
-  }, [searchTerm, categoryFilter, dateFilter, pageSize]);
+  }, [deferredSearchTerm, categoryFilter, dateFilter, pageSize]);
 
   const renderPagination = (position: 'top' | 'bottom') => {
     if (totalItems === 0) return null;
@@ -470,8 +499,25 @@ export function BitacoraClientPage({
             Bitácora de Movimientos
           </h2>
           <span className="text-[10px] text-muted-foreground font-semibold hidden md:inline">
-            · Auditoría de los últimos 4 meses
+            {isFourMonthsLoaded ? '· Auditoría de los últimos 4 meses' : '· Últimos 31 días'}
           </span>
+          {!isFourMonthsLoaded && (
+            <Button
+              type="button"
+              variant="outline"
+              size="sm"
+              onClick={handleLoadFourMonths}
+              disabled={loadingFourMonths}
+              className="h-6 px-2 text-[10px] font-bold rounded-md gap-1"
+            >
+              {loadingFourMonths ? (
+                <Loader2 className="h-3 w-3 animate-spin" />
+              ) : (
+                <History className="h-3 w-3" />
+              )}
+              <span>{loadingFourMonths ? 'Cargando...' : 'Ver últimos 4 meses'}</span>
+            </Button>
+          )}
         </div>
 
         {/* Resumen Compacto de Saldo y Flujo */}
@@ -764,7 +810,26 @@ export function BitacoraClientPage({
                     colSpan={5}
                     className="h-28 text-center text-xs text-muted-foreground italic font-semibold"
                   >
-                    No se encontraron movimientos registrados con los filtros seleccionados.
+                    <div className="flex flex-col items-center justify-center gap-2">
+                      <span>No se encontraron movimientos registrados con los filtros seleccionados.</span>
+                      {!isFourMonthsLoaded && (
+                        <Button
+                          type="button"
+                          variant="outline"
+                          size="sm"
+                          onClick={handleLoadFourMonths}
+                          disabled={loadingFourMonths}
+                          className="h-7 px-3 text-[11px] font-bold not-italic rounded-lg gap-1.5"
+                        >
+                          {loadingFourMonths ? (
+                            <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                          ) : (
+                            <History className="h-3.5 w-3.5" />
+                          )}
+                          <span>Buscar también en los últimos 4 meses</span>
+                        </Button>
+                      )}
+                    </div>
                   </TableCell>
                 </TableRow>
               )}

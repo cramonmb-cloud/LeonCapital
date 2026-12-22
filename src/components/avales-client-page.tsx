@@ -1,11 +1,13 @@
 'use client';
 
-import { useState, useMemo, useEffect, Fragment } from 'react';
+import { useState, useMemo, useEffect, useDeferredValue, Fragment } from 'react';
+import { collection, query, where } from 'firebase/firestore';
+import { db } from '@/lib/firebase';
 import { useAuth } from '@/hooks/use-auth';
 import { useRealtimeData } from '@/hooks/use-realtime-data';
-import jsPDF from 'jspdf';
-import 'jspdf-autotable';
+import type jsPDF from 'jspdf';
 import type { UserOptions } from 'jspdf-autotable';
+import { loadJsPDF } from '@/lib/export-utils';
 import { useToast } from '@/hooks/use-toast';
 import {
   DropdownMenu,
@@ -180,6 +182,11 @@ export function AvalesClientPage({
   const { appUser } = useAuth();
   const { toast } = useToast();
   
+  const activeLoansQuery = useMemo(
+    () => query(collection(db, 'loans'), where('status', 'in', ['Active', 'Overdue'])),
+    []
+  );
+
   const { data: realtimeData } = useRealtimeData({
     clients: initialClients,
     loans: initialLoans,
@@ -188,10 +195,21 @@ export function AvalesClientPage({
     localidades: initialLocalidades,
     promotoras: initialPromotoras
   }, {
-    enabledCollections: ['clients', 'loans', 'loanPlans', 'plazas', 'localidades', 'promotoras', 'config']
+    enabledCollections: ['clients', 'loans', 'loanPlans', 'plazas', 'localidades', 'promotoras', 'config'],
+    queries: { loans: activeLoansQuery },
   });
   
   const { clients, loans, loanPlans: plans, plazas, localidades, promotoras } = realtimeData;
+
+  const { promotoraMap, localidadMap, plazaMap } = useMemo(() => {
+    const pMap = new Map<string, Promotora>();
+    for (const p of promotoras) pMap.set(p.id, p);
+    const lMap = new Map<string, Localidad>();
+    for (const l of localidades) lMap.set(l.id, l);
+    const pzMap = new Map<string, Plaza>();
+    for (const pz of plazas) pzMap.set(pz.id, pz);
+    return { promotoraMap: pMap, localidadMap: lMap, plazaMap: pzMap };
+  }, [promotoras, localidades, plazas]);
 
   const formatDate = (dateString: string) => {
     const date = new Date(dateString);
@@ -212,11 +230,11 @@ export function AvalesClientPage({
     const referenceLoan = clientLoans.find(l => l.status === 'Active' || l.status === 'Overdue') || clientLoans[0];
     if (!referenceLoan || !referenceLoan.promotoraId) return null;
 
-    const promotoraObj = promotoras.find(p => p.id === referenceLoan.promotoraId);
+    const promotoraObj = promotoraMap.get(referenceLoan.promotoraId);
     if (!promotoraObj) return null;
 
-    const localidadObj = localidades.find(l => l.id === promotoraObj.localidadId);
-    const plazaObj = localidadObj ? plazas.find(pz => pz.id === localidadObj.plazaId) : null;
+    const localidadObj = localidadMap.get(promotoraObj.localidadId);
+    const plazaObj = localidadObj ? plazaMap.get(localidadObj.plazaId) : null;
 
     return {
       promotora: promotoraObj.name,
@@ -225,7 +243,7 @@ export function AvalesClientPage({
     };
   };
 
-  const handleExportPDF = (type: 'current' | 'all' | 'overdue' | 'multiple') => {
+  const handleExportPDF = async (type: 'current' | 'all' | 'overdue' | 'multiple') => {
     let exportList = filteredEndorsers;
     let titleText = 'REPORTE DE AVALES - VISTA ACTUAL';
 
@@ -251,7 +269,8 @@ export function AvalesClientPage({
       return;
     }
 
-    const doc = new jsPDF({ orientation: 'landscape', unit: 'pt', format: 'letter' }) as jsPDFWithAutoTable;
+    const JsPDFCtor = await loadJsPDF();
+    const doc = new JsPDFCtor({ orientation: 'landscape', unit: 'pt', format: 'letter' }) as jsPDFWithAutoTable;
     const pageWidth = doc.internal.pageSize.getWidth();
     const margin = 30;
     const topMargin = 50;
@@ -373,23 +392,36 @@ export function AvalesClientPage({
   // Parse and group all endorsers
   const endorsers = useMemo(() => {
     const grouped: Record<string, ParsedEndorser> = {};
+    const activeLoansByClient = new Map<string, Loan[]>();
+    const clientByNormName = new Map<string, Client>();
 
-    clients.forEach(client => {
-      if (!client.endorsement || !client.endorsement.trim()) return;
+    for (const loan of loans) {
+      if (loan.status === 'Active' || loan.status === 'Overdue') {
+        let list = activeLoansByClient.get(loan.clientId);
+        if (!list) {
+          list = [];
+          activeLoansByClient.set(loan.clientId, list);
+        }
+        list.push(loan);
+      }
+    }
+
+    for (const client of clients) {
+      const cNorm = (client.name || '').trim().toUpperCase();
+      if (cNorm && !clientByNormName.has(cNorm)) {
+        clientByNormName.set(cNorm, client);
+      }
+
+      if (!client.endorsement || !client.endorsement.trim()) continue;
 
       const parsed = parseEndorsement(client.endorsement);
-      if (!parsed.name) return;
+      if (!parsed.name) continue;
 
       const normName = parsed.name.trim().toUpperCase();
 
-      // Get all active loans for this client
-      const clientActiveLoans = loans.filter(
-        l => l.clientId === client.id && (l.status === 'Active' || l.status === 'Overdue')
-      );
-      const clientHasActiveLoan = clientActiveLoans.length > 0;
-
-      // Only add to backed clients if they have an active loan
-      if (!clientHasActiveLoan) return;
+      // Get all active loans for this client in O(1)
+      const clientActiveLoans = activeLoansByClient.get(client.id) || [];
+      if (clientActiveLoans.length === 0) continue;
 
       const backedClientInfo = {
         id: client.id,
@@ -436,17 +468,15 @@ export function AvalesClientPage({
         existing.backedClientsCount = existing.clientsBacked.length;
         existing.isLinkedToActiveLoan = true;
       }
-    });
+    }
 
-    // Match endorsers with their own loans if they exist as clients
+    // Match endorsers with their own loans if they exist as clients in O(1)
     Object.keys(grouped).forEach(normName => {
       const endorser = grouped[normName];
-      const matchingClient = clients.find(c => c.name.trim().toUpperCase() === normName);
+      const matchingClient = clientByNormName.get(normName);
       if (matchingClient) {
         endorser.selfClientId = matchingClient.id;
-        endorser.selfActiveLoans = loans.filter(
-          l => l.clientId === matchingClient.id && (l.status === 'Active' || l.status === 'Overdue')
-        );
+        endorser.selfActiveLoans = activeLoansByClient.get(matchingClient.id) || [];
         endorser.selfHasActiveLoan = endorser.selfActiveLoans.length > 0;
       }
     });
@@ -464,15 +494,18 @@ export function AvalesClientPage({
     return { total, linkedActive, selfActive, multiple };
   }, [endorsers]);
 
+  const deferredSearchTerm = useDeferredValue(searchTerm);
+
   // Search and filter
   const filteredEndorsers = useMemo(() => {
+    const term = deferredSearchTerm.toLowerCase();
     return endorsers.filter(e => {
       // Search term
       const matchesSearch = 
-        (e.name || '').toLowerCase().includes(searchTerm.toLowerCase()) ||
-        (e.phone || '').includes(searchTerm) ||
-        `${e.street || ''} ${e.neighborhood || ''} ${e.city || ''}`.toLowerCase().includes(searchTerm.toLowerCase()) ||
-        (e.guarantees || '').toLowerCase().includes(searchTerm.toLowerCase());
+        (e.name || '').toLowerCase().includes(term) ||
+        (e.phone || '').includes(deferredSearchTerm) ||
+        `${e.street || ''} ${e.neighborhood || ''} ${e.city || ''}`.toLowerCase().includes(term) ||
+        (e.guarantees || '').toLowerCase().includes(term);
 
       if (!matchesSearch) return false;
 
@@ -490,7 +523,7 @@ export function AvalesClientPage({
 
       return true;
     });
-  }, [endorsers, searchTerm, filterType, backedClientsFilter]);
+  }, [endorsers, deferredSearchTerm, filterType, backedClientsFilter]);
 
   const sortedEndorsers = useMemo(() => {
     return [...filteredEndorsers].sort((a, b) => {
@@ -514,7 +547,7 @@ export function AvalesClientPage({
   // Reset page when criteria changes
   useEffect(() => {
     setCurrentPage(1);
-  }, [searchTerm, filterType, backedClientsFilter, pageSize, sortOrder]);
+  }, [deferredSearchTerm, filterType, backedClientsFilter, pageSize, sortOrder]);
 
   const toggleSortOrder = () => {
     setSortOrder(prev => (prev === 'asc' ? 'desc' : 'asc'));

@@ -1,4 +1,12 @@
-import { getLoans, getPromotoras, getLocalidades, getPlazas, getClients, getLoanPlans, getAppConfig } from '@/lib/firestore-data';
+import { getLoans } from '@/lib/firestore-data';
+import {
+  getCachedAppConfig,
+  getCachedClients,
+  getCachedLoanPlans,
+  getCachedLocalidades,
+  getCachedPlazas,
+  getCachedPromotoras,
+} from '@/lib/server-cache';
 import { db } from '@/lib/firebase';
 import { collection, getDocs } from 'firebase/firestore';
 import { AguinaldosClientPage } from '@/components/aguinaldos-client-page';
@@ -12,12 +20,12 @@ export const metadata = {
 export default async function AguinaldosPage() {
   const [loans, promotoras, localidades, plazas, clients, loanPlans, appConfig, settlementsSnap] = await Promise.all([
     getLoans().catch(() => []),
-    getPromotoras().catch(() => []),
-    getLocalidades().catch(() => []),
-    getPlazas().catch(() => []),
-    getClients().catch(() => []),
-    getLoanPlans().catch(() => []),
-    getAppConfig().catch(() => null),
+    getCachedPromotoras().catch(() => []),
+    getCachedLocalidades().catch(() => []),
+    getCachedPlazas().catch(() => []),
+    getCachedClients().catch(() => []),
+    getCachedLoanPlans().catch(() => []),
+    getCachedAppConfig().catch(() => null),
     getDocs(collection(db, 'promotoraSettlements')).catch(() => null),
   ]);
 

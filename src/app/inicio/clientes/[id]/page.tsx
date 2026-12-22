@@ -1,6 +1,15 @@
 import { notFound } from 'next/navigation';
 import Link from 'next/link';
-import { getClient, getLoans, getLoanPlans, getUsers, getPlazas, getLocalidades, getPromotoras, getAppConfig, getPersonal } from '@/lib/firestore-data';
+import { getClient, getLoans } from '@/lib/firestore-data';
+import {
+  getCachedAppConfig,
+  getCachedLoanPlans,
+  getCachedLocalidades,
+  getCachedOldestLoan,
+  getCachedPersonal,
+  getCachedPlazas,
+  getCachedPromotoras,
+} from '@/lib/server-cache';
 import { Avatar, AvatarFallback, AvatarImage } from '@/components/ui/avatar';
 import { Card, CardContent, CardHeader, CardTitle } from '@/components/ui/card';
 import { Badge } from '@/components/ui/badge';
@@ -27,16 +36,15 @@ export default async function ClientDetailPage({ params }: { params: Promise<{ i
     notFound();
   }
 
-  const [clientLoans, loanPlans, allLoans, users, plazas, localidades, promotoras, appConfig, personalList] = await Promise.all([
+  const [clientLoans, loanPlans, oldestLoan, plazas, localidades, promotoras, appConfig, personalList] = await Promise.all([
       getLoans(id),
-      getLoanPlans(),
-      getLoans(),
-      getUsers(),
-      getPlazas(),
-      getLocalidades(),
-      getPromotoras(),
-      getAppConfig(),
-      getPersonal(),
+      getCachedLoanPlans(),
+      getCachedOldestLoan(),
+      getCachedPlazas(),
+      getCachedLocalidades(),
+      getCachedPromotoras(),
+      getCachedAppConfig(),
+      getCachedPersonal(),
   ]);
 
   const fullAddress = [
@@ -372,8 +380,7 @@ export default async function ClientDetailPage({ params }: { params: Promise<{ i
           <ClientLoansTable 
             clientLoans={clientLoans} 
             loanPlans={loanPlans} 
-            allLoans={allLoans}
-            users={users}
+            oldestLoanStartDate={oldestLoan?.startDate}
             plazas={plazas}
             localidades={localidades}
             promotoras={promotoras}

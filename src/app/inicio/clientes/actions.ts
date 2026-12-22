@@ -2,7 +2,8 @@
 
 import { doc, updateDoc, deleteDoc, collection, query, where, getDocs, writeBatch } from 'firebase/firestore';
 import { db } from '@/lib/firebase';
-import { revalidatePath } from 'next/cache';
+import { revalidatePath, revalidateTag } from 'next/cache';
+import { CACHE_TAG_CLIENTS } from '@/lib/server-cache';
 import type { Client } from '@/lib/types';
 
 export async function saveClientAction(clientId: string, clientData: Omit<Client, 'id'>) {
@@ -16,6 +17,7 @@ export async function saveClientAction(clientId: string, clientData: Omit<Client
         const { id, ...dataToSave } = clientData as Client;
         await updateDoc(clientRef, dataToSave);
 
+        revalidateTag(CACHE_TAG_CLIENTS);
         revalidatePath('/inicio/clientes');
         revalidatePath(`/inicio/clientes/${clientId}`);
         revalidatePath(`/inicio/clientes/${clientId}/edit`);
@@ -50,6 +52,7 @@ export async function deleteClientAction(clientId: string) {
         
         await batch.commit();
 
+        revalidateTag(CACHE_TAG_CLIENTS);
         revalidatePath('/inicio/clientes');
         revalidatePath('/inicio/control');
         revalidatePath('/inicio');

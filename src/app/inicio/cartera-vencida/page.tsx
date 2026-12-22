@@ -1,5 +1,13 @@
-import { getClients, getLoanPlans, getActiveLoans, getPlazas, getLocalidades, getPromotoras, getAppConfig } from '@/lib/firestore-data';
-import type { Client, Loan, LoanPlan, Plaza, Localidad, Promotora } from '@/lib/types';
+import { getActiveLoans } from '@/lib/firestore-data';
+import {
+  getCachedAppConfig,
+  getCachedClients,
+  getCachedLoanPlans,
+  getCachedLocalidades,
+  getCachedPlazas,
+  getCachedPromotoras,
+} from '@/lib/server-cache';
+import type { Client, Loan, LoanPlan } from '@/lib/types';
 import { OverduePortfolioClientPage } from '@/components/overdue-portfolio-client-page';
 import { getCurrentLoanWeekNumber, getExtraWeekThreshold } from '@/lib/utils';
 
@@ -25,24 +33,29 @@ export type OverdueLoanDetails = {
 export default async function CarteraVencidaPage() {
     const [loans, clients, loanPlans, plazas, localidades, promotoras, config] = await Promise.all([
         getActiveLoans(),
-        getClients(),
-        getLoanPlans(),
-        getPlazas(),
-        getLocalidades(),
-        getPromotoras(),
-        getAppConfig(),
+        getCachedClients(),
+        getCachedLoanPlans(),
+        getCachedPlazas(),
+        getCachedLocalidades(),
+        getCachedPromotoras(),
+        getCachedAppConfig(),
     ]);
 
     const penaltyThreshold = getExtraWeekThreshold(config);
+    const clientMap = new Map(clients.map(c => [c.id, c]));
+    const planMap = new Map(loanPlans.map(p => [p.id, p]));
+    const promMap = new Map(promotoras.map(p => [p.id, p]));
+    const locMap = new Map(localidades.map(l => [l.id, l]));
+    const plazaMap = new Map(plazas.map(p => [p.id, p]));
 
     const overdueLoansDetails: OverdueLoanDetails[] = loans
         .filter(loan => loan.status !== 'Paid Off' && loan.status !== 'Pagado desde CV')
         .map(loan => {
-            const client = clients.find(c => c.id === loan.clientId);
-            const loanPlan = loanPlans.find(p => p.id === loan.loanPlanId);
-            const promotora = promotoras.find(p => p.id === loan.promotoraId);
-            const localidad = localidades.find(l => l.id === promotora?.localidadId);
-            const plaza = plazas.find(p => p.id === localidad?.plazaId);
+            const client = clientMap.get(loan.clientId);
+            const loanPlan = planMap.get(loan.loanPlanId);
+            const promotora = loan.promotoraId ? promMap.get(loan.promotoraId) : undefined;
+            const localidad = promotora?.localidadId ? locMap.get(promotora.localidadId) : undefined;
+            const plaza = localidad?.plazaId ? plazaMap.get(localidad.plazaId) : undefined;
 
             if (!client || !loanPlan) return null;
 
@@ -109,7 +122,7 @@ export default async function CarteraVencidaPage() {
             </div>
             <OverduePortfolioClientPage 
                 initialOverdueLoans={overdueLoansDetails}
-                clients={clients}
+                clients={[]}
                 loanPlans={loanPlans}
                 plazas={plazas}
                 localidades={localidades}

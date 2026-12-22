@@ -1,13 +1,19 @@
-import { getClients, getActiveLoans, getLocalidades, getPromotoras, getPersonal } from '@/lib/firestore-data';
+import { getActiveLoans } from '@/lib/firestore-data';
+import {
+  getCachedClients,
+  getCachedLocalidades,
+  getCachedPersonal,
+  getCachedPromotoras,
+} from '@/lib/server-cache';
 import { ClientsClientPage } from '@/components/clients-client-page';
 
 export default async function ClientsPage() {
   const [clients, loans, localidades, promotoras, personal] = await Promise.all([
-    getClients(),
+    getCachedClients(),
     getActiveLoans(),
-    getLocalidades(),
-    getPromotoras(),
-    getPersonal(),
+    getCachedLocalidades(),
+    getCachedPromotoras(),
+    getCachedPersonal(),
   ]);
 
   return (

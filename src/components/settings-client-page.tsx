@@ -51,6 +51,8 @@ import type { AppConfig, WhatsAppTemplates } from "@/lib/types";
 import { Separator } from "./ui/separator";
 import { useAuth } from "@/hooks/use-auth";
 import { useRealtimeData } from "@/hooks/use-realtime-data";
+import { collection, getDocs } from "firebase/firestore";
+import { db } from "@/lib/firebase";
 import { allLinks } from "./main-nav";
 import { cn, getMexicoNow, getSaturdayOfWeek } from "@/lib/utils";
 
@@ -115,8 +117,9 @@ export function SettingsClientPage({ initialConfig, mode = 'system' }: SettingsC
     const { toast } = useToast();
     const router = useRouter();
     const { appUser } = useAuth();
+    const [isExportingBackup, setIsExportingBackup] = useState(false);
     const { data: systemData } = useRealtimeData(undefined, {
-        enabledCollections: ['loans', 'clients', 'loanPlans', 'plazas', 'localidades', 'promotoras', 'promotoraSettlements', 'users', 'config']
+        enabledCollections: ['loanPlans', 'plazas', 'localidades', 'promotoras', 'config']
     });
 
     const appNameForm = useForm<AppNameFormValues>({
@@ -567,14 +570,26 @@ export function SettingsClientPage({ initialConfig, mode = 'system' }: SettingsC
         }
     };
 
-    const handleExportBackup = () => {
-        if (!systemData) return;
-        
+    const handleExportBackup = async () => {
+        if (!systemData || isExportingBackup) return;
+        setIsExportingBackup(true);
+
         try {
+            const [loansSnap, clientsSnap, settlementsSnap, usersSnap] = await Promise.all([
+                getDocs(collection(db, 'loans')),
+                getDocs(collection(db, 'clients')),
+                getDocs(collection(db, 'promotoraSettlements')),
+                getDocs(collection(db, 'users')),
+            ]);
+
             const backup = {
                 version: '1.0',
                 date: new Date().toISOString(),
-                ...systemData
+                ...systemData,
+                loans: loansSnap.docs.map(d => ({ id: d.id, ...d.data() })),
+                clients: clientsSnap.docs.map(d => ({ id: d.id, ...d.data() })),
+                promotoraSettlements: settlementsSnap.docs.map(d => ({ id: d.id, ...d.data() })),
+                users: usersSnap.docs.map(d => ({ id: d.id, ...d.data() })),
             };
             
             const blob = new Blob([JSON.stringify(backup, null, 2)], { type: 'application/json' });
@@ -590,6 +605,8 @@ export function SettingsClientPage({ initialConfig, mode = 'system' }: SettingsC
             toast({ title: "Respaldo Generado", description: "El archivo se ha descargado correctamente." });
         } catch (error: any) {
             toast({ variant: 'destructive', title: "Error de Exportación", description: error.message });
+        } finally {
+            setIsExportingBackup(false);
         }
     };
 

@@ -18,9 +18,9 @@ import { useToast } from '@/hooks/use-toast';
 import { getSaturdayOfWeek, calculatePromotoraWeeklyDebeAndAbonosSalientes } from '@/lib/utils';
 import type { Plaza, Localidad, Promotora, Loan, LoanPlan } from '@/lib/types';
 import { FileText, Printer, Building, MapPin, Calendar, Layers, FileSpreadsheet, Loader2, CheckSquare, Square } from 'lucide-react';
-import jsPDF from 'jspdf';
-import 'jspdf-autotable';
+import type jsPDF from 'jspdf';
 import type { UserOptions } from 'jspdf-autotable';
+import { loadJsPDF } from '@/lib/export-utils';
 import { collection, query, where, getDocs } from 'firebase/firestore';
 import { db } from '@/lib/firebase';
 import { useAuth } from '@/hooks/use-auth';
@@ -263,7 +263,8 @@ export function BorradorDebeModal({
       }
 
       // PDF setup
-      const doc = new jsPDF({ orientation: 'landscape', unit: 'pt', format: 'letter' }) as jsPDFWithAutoTable;
+      const JsPDFCtor = await loadJsPDF();
+      const doc = new JsPDFCtor({ orientation: 'landscape', unit: 'pt', format: 'letter' }) as jsPDFWithAutoTable;
       const pageWidth = doc.internal.pageSize.getWidth();
       const pageHeight = doc.internal.pageSize.getHeight();
       const margin = 25;

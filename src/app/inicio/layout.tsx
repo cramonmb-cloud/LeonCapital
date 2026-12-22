@@ -115,55 +115,74 @@ export default function DashboardLayout({
   }, [user, appUser, loading, router, pathname]);
 
    useEffect(() => {
+    // Hydrate branding immediately from sessionStorage if available
+    if (typeof window !== 'undefined') {
+      try {
+        const stored = sessionStorage.getItem('cc_app_config');
+        if (stored) {
+          const cached = JSON.parse(stored);
+          if (cached?.logoUrl) setLogoUrl(cached.logoUrl);
+          if (cached?.appName) setAppName(cached.appName);
+          if (cached?.logoFormat) setLogoFormat(cached.logoFormat as 'square' | 'horizontal');
+          if (cached?.menuConfig) setMenuConfig(cached.menuConfig);
+          if (cached?.menuOrder) setMenuOrder(cached.menuOrder);
+          if (cached?.operacionColor) setOperacionColor(cached.operacionColor);
+          if (cached?.administracionColor) setAdministracionColor(cached.administracionColor);
+          if (cached?.gestionColor) setGestionColor(cached.gestionColor);
+          if (cached?.logoHeightHeader !== undefined) setLogoHeightHeader(cached.logoHeightHeader);
+          if (cached?.logoWidthHeader !== undefined) setLogoWidthHeader(cached.logoWidthHeader);
+        }
+      } catch {}
+    }
+
     async function fetchConfig() {
       const config = await getAppConfig();
-      if (config?.logoUrl) {
-        setLogoUrl(config.logoUrl);
-      }
-      if (config?.appName) {
-        setAppName(config.appName);
-      }
-      if (config?.menuConfig) {
-        setMenuConfig(config.menuConfig);
-      }
-      if (config?.menuOrder) {
+      if (!config) return;
+      if (config.logoUrl) setLogoUrl(config.logoUrl);
+      if (config.appName) setAppName(config.appName);
+      if (config.menuConfig) setMenuConfig(config.menuConfig);
+      if (config.menuOrder) {
         setMenuOrder(config.menuOrder);
       } else {
         setMenuOrder(undefined);
       }
-      if (config?.operacionColor) {
-        setOperacionColor(config.operacionColor);
-      }
-      if (config?.administracionColor) {
-        setAdministracionColor(config.administracionColor);
-      }
-      if (config?.gestionColor) {
-        setGestionColor(config.gestionColor);
-      }
-      if (config?.logoFormat) {
-        setLogoFormat(config.logoFormat as 'square' | 'horizontal');
-      }
-      if (config?.logoHeightHeader) {
-        setLogoHeightHeader(config.logoHeightHeader);
-      }
-      if (config?.logoWidthHeader) {
-        setLogoWidthHeader(config.logoWidthHeader);
+      if (config.operacionColor) setOperacionColor(config.operacionColor);
+      if (config.administracionColor) setAdministracionColor(config.administracionColor);
+      if (config.gestionColor) setGestionColor(config.gestionColor);
+      if (config.logoFormat) setLogoFormat(config.logoFormat as 'square' | 'horizontal');
+      if (config.logoHeightHeader !== undefined) setLogoHeightHeader(config.logoHeightHeader);
+      if (config.logoWidthHeader !== undefined) setLogoWidthHeader(config.logoWidthHeader);
+
+      if (typeof window !== 'undefined') {
+        try {
+          sessionStorage.setItem('cc_app_config', JSON.stringify({
+            logoUrl: config.logoUrl || null,
+            logoFormat: (config.logoFormat as 'square' | 'horizontal') || 'square',
+            appName: config.appName || 'CrediControl',
+            menuConfig: config.menuConfig,
+            menuOrder: config.menuOrder,
+            operacionColor: config.operacionColor,
+            administracionColor: config.administracionColor,
+            gestionColor: config.gestionColor,
+            logoHeightHeader: config.logoHeightHeader,
+            logoWidthHeader: config.logoWidthHeader,
+          }));
+        } catch {}
       }
     }
     fetchConfig();
-  }, [pathname]); 
-  const lastPathRef = useRef('');
+  }, []);
   const lastWriteTimeRef = useRef(0);
 
-  // Track user activity and section path
+  // Track user activity and section path (throttled cleanly so route switches stay instant)
   useEffect(() => {
     if (!appUser || !appUser.id) return;
 
-    const WRITE_INTERVAL = 60 * 1000; // Throttle to 1 write per minute maximum
+    const WRITE_INTERVAL = 120 * 1000; // Throttle to 1 write per 2 minutes maximum
 
-    const updateActivity = async (section: string, force = false) => {
+    const updateActivity = async (section: string) => {
       const now = Date.now();
-      if (!force && (now - lastWriteTimeRef.current < WRITE_INTERVAL)) return;
+      if (now - lastWriteTimeRef.current < WRITE_INTERVAL) return;
 
       lastWriteTimeRef.current = now;
       const userRef = doc(db, 'users', appUser.id);
@@ -177,15 +196,10 @@ export default function DashboardLayout({
       }
     };
 
-    // Force write immediately ONLY when pathname actually changes
-    if (pathname !== lastPathRef.current) {
-      lastPathRef.current = pathname;
-      updateActivity(pathname, true);
-    }
+    updateActivity(pathname);
 
-    // Throttled writes on interactions
     const handleInteraction = () => {
-      updateActivity(pathname, false);
+      updateActivity(pathname);
     };
 
     window.addEventListener('click', handleInteraction);

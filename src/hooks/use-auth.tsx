@@ -1,7 +1,7 @@
 'use client';
 
 import * as React from 'react';
-import { useState, useEffect, createContext, useContext } from 'react';
+import { useState, useEffect, useRef, createContext, useContext } from 'react';
 import { auth, db } from '@/lib/firebase';
 import { 
   onAuthStateChanged, 
@@ -32,6 +32,7 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
   const [user, setUser] = useState<User | null>(null);
   const [appUser, setAppUser] = useState<AppUser | null>(null);
   const [loading, setLoading] = useState(true);
+  const lastMeaningfulUserRef = useRef<string>('');
   const router = useRouter();
 
   useEffect(() => {
@@ -66,7 +67,13 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
               return;
             }
 
-            setAppUser({ id: snapshot.id, ...userData } as AppUser);
+            // Skip re-rendering the entire tree when only activity heartbeat fields changed
+            const { lastActive: _la, currentSection: _cs, ...meaningfulFields } = userData;
+            const signature = `${snapshot.id}:${JSON.stringify(meaningfulFields)}`;
+            if (lastMeaningfulUserRef.current !== signature) {
+              lastMeaningfulUserRef.current = signature;
+              setAppUser({ id: snapshot.id, ...userData } as AppUser);
+            }
             setLoading(false);
           } else {
             // User doc doesn't exist, create it
@@ -123,6 +130,7 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
           setLoading(false);
         });
       } else {
+        lastMeaningfulUserRef.current = '';
         setAppUser(null);
         setLoading(false);
       }

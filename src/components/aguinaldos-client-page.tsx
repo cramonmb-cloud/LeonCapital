@@ -21,9 +21,9 @@ import {
 } from 'lucide-react';
 import { cn, parseLocalDate, getMexicoNow, getSaturdayOfWeek } from '@/lib/utils';
 import type { Client, LoanPlan, Loan, Plaza, Localidad, Promotora, AppConfig, PromotoraSettlement } from '@/lib/types';
-import jsPDF from 'jspdf';
-import 'jspdf-autotable';
+import type jsPDF from 'jspdf';
 import type { UserOptions } from 'jspdf-autotable';
+import { loadJsPDF } from '@/lib/export-utils';
 
 interface jsPDFWithAutoTable extends jsPDF {
   autoTable: (options: UserOptions) => jsPDF;
@@ -670,14 +670,15 @@ export function AguinaldosClientPage({
   };
 
   // Export to PDF
-  const handleExportPDF = () => {
+  const handleExportPDF = async () => {
     if (filteredRows.length === 0) {
       toast({ title: 'Sin datos', description: 'No hay filas para imprimir.', variant: 'destructive' });
       return;
     }
 
     try {
-      const doc = new jsPDF({
+      const JsPDFCtor = await loadJsPDF();
+      const doc = new JsPDFCtor({
         orientation: 'landscape',
         unit: 'pt',
         format: 'letter'
@@ -847,14 +848,15 @@ export function AguinaldosClientPage({
   };
 
   // Export dedicated Bonos PDF (Plaza, Localidad, Grupo, Total General Colocado y Bono Calculado)
-  const handleExportBonosPDF = () => {
+  const handleExportBonosPDF = async () => {
     if (filteredRows.length === 0) {
       toast({ title: 'Sin datos', description: 'No hay filas para imprimir.', variant: 'destructive' });
       return;
     }
 
     try {
-      const doc = new jsPDF({
+      const JsPDFCtor = await loadJsPDF();
+      const doc = new JsPDFCtor({
         orientation: 'portrait',
         unit: 'pt',
         format: 'letter'

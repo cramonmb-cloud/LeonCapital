@@ -1,6 +1,6 @@
 'use client';
 
-import { useState, useMemo, useEffect } from 'react';
+import { useState, useMemo, useEffect, useDeferredValue } from 'react';
 import { Card, CardContent } from '@/components/ui/card';
 import { Dialog, DialogContent, DialogTitle } from '@/components/ui/dialog';
 import { ScrollArea } from '@/components/ui/scroll-area';
@@ -56,6 +56,7 @@ export function OverduePortfolioClientPage({
         enabledCollections: ['config']
     });
     const [searchTerm, setSearchTerm] = useState('');
+    const deferredSearchTerm = useDeferredValue(searchTerm);
     const [selectedPlaza, setSelectedPlaza] = useState('all');
     const [selectedLocalidad, setSelectedLocalidad] = useState('all');
     const [selectedPromotora, setSelectedPromotora] = useState('all');
@@ -160,9 +161,9 @@ export function OverduePortfolioClientPage({
     }, [promotoraSearchTerm, allPromotorasWithDetails]);
 
     const filteredLoans = useMemo(() => {
+        const term = deferredSearchTerm.toLowerCase();
         return initialOverdueLoans.filter(details => {
-            const term = searchTerm.toLowerCase();
-            const matchesSearch = searchTerm === '' || 
+            const matchesSearch = term === '' || 
                 (details.client.name || '').toLowerCase().includes(term) ||
                 (details.client.street || '').toLowerCase().includes(term) ||
                 (details.client.phone || '').includes(term) || 
@@ -195,7 +196,7 @@ export function OverduePortfolioClientPage({
 
             return matchesSearch && matchesPlaza && matchesLocalidad && matchesPromotora && matchesFailures && matchesStart && matchesMaturity;
         });
-    }, [initialOverdueLoans, searchTerm, selectedPlaza, selectedLocalidad, selectedPromotora, selectedFailures, selectedStartDate, startFilterMode, selectedMaturityDate, maturityFilterMode]);
+    }, [initialOverdueLoans, deferredSearchTerm, selectedPlaza, selectedLocalidad, selectedPromotora, selectedFailures, selectedStartDate, startFilterMode, selectedMaturityDate, maturityFilterMode]);
 
     const totalDue = filteredLoans.reduce((acc, details) => acc + (isOverduePortfolio ? details.baseArrears : details.amountDue), 0);
     const totalClients = new Set(filteredLoans.map(d => d.client.id)).size;
@@ -881,7 +882,7 @@ export function OverduePortfolioClientPage({
                            <OverdueCard 
                                 key={details.loan.id} 
                                 details={details} 
-                                allClients={clients}
+                                allClients={[details.client]}
                                 allLoanPlans={loanPlans}
                                 plazaColor={plazaColors[details.hierarchy.plazaId] || '#666'}
                                 isOverduePortfolio={isOverduePortfolio}
@@ -973,7 +974,7 @@ export function OverduePortfolioClientPage({
                                         <OverdueCard 
                                             key={details.loan.id} 
                                             details={details} 
-                                            allClients={clients}
+                                            allClients={[details.client]}
                                             allLoanPlans={loanPlans}
                                             plazaColor={plazaColors[details.hierarchy.plazaId] || '#666'}
                                             isOverduePortfolio={isOverduePortfolio}

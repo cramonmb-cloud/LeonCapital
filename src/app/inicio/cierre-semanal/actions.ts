@@ -1,50 +1,323 @@
 'use server';
 
 import { db } from '@/lib/firebase';
-import { 
-  collection, 
-  doc, 
-  getDoc, 
-  getDocs, 
-  setDoc, 
-  writeBatch, 
-  query, 
+import {
+  collection,
+  doc,
+  documentId,
+  getDoc,
+  getDocs,
+  increment,
+  runTransaction,
+  writeBatch,
+  query,
   where,
   orderBy,
-  limit
+  limit,
 } from 'firebase/firestore';
-import { revalidatePath } from 'next/cache';
-import type { 
-  WeeklyClosure, 
-  PlazaClosureSummary, 
-  PromotoraSettlement, 
-  Precaptura, 
-  Loan, 
-  LoanPlan, 
-  Plaza, 
-  Localidad, 
-  Promotora, 
-  AppConfig 
+import { revalidatePath, revalidateTag } from 'next/cache';
+import { CACHE_TAG_CLOSURES } from '@/lib/server-cache';
+import type {
+  WeeklyClosure,
+  PlazaClosureSummary,
+  PromotoraSettlement,
+  Precaptura,
+  PrecapturaRow,
+  Client,
+  Loan,
+  LoanPlan,
+  Plaza,
+  Localidad,
+  Promotora,
+  AppConfig,
 } from '@/lib/types';
-import { computePromotoraWeekMetrics, getPreviousSaturdayStr } from '@/lib/settlement-calculator';
+import {
+  computePromotoraWeekMetrics,
+  getPreviousSaturdayStr,
+  groupLoansByPromotora,
+  indexLoanPlans,
+} from '@/lib/settlement-calculator';
 import { getAppConfig } from '@/lib/firestore-data';
-import { getMexicoNow, getSaturdayOfWeek } from '@/lib/utils';
+import { getExtraWeekThreshold, getMexicoNow, getSaturdayOfWeek } from '@/lib/utils';
 import { fetchClosureContext } from '@/lib/closure-server';
 import {
   addWeeksToWeekStr,
   formatWeekLabelDMY,
+  getActiveOperationalWeekForPlaza,
   getLaterClosedWeeksForPlaza,
   getLaterClosedWeeksGlobal,
   getPreviousOpenWeeksForPlaza,
   getPreviousOpenWeeksGlobal,
+  getWeekSaturdayDate,
   isPlazaClosedInClosure,
   toWeekStr,
 } from '@/lib/closure-utils';
+import {
+  computeLoanAccumulationUpdate,
+  inspectLoanPendingAccumulation,
+  summarizePlazaPendingAccumulation,
+  type PlazaPendingAccumulationSummary,
+} from '@/lib/accumulation-utils';
+
+export interface PlazaDetailPromotoraRow {
+  id: string;
+  name: string;
+  localidadName: string;
+  debeEntregar: number;
+  total: number;
+  falla: number;
+  recuperado: number;
+  venta: number;
+  comicion: number;
+  supervision: number;
+  deuda: number;
+  isFrozen: boolean;
+}
+
+export interface PlazaWeekSummaryData {
+  plazaId: string;
+  weekDate: string;
+  totalPromotoras: number;
+  totalDebeEntregar: number;
+  totalCobrado: number;
+  totalFalla: number;
+  totalRecuperado: number;
+  totalVenta: number;
+  pendingAccumulation: PlazaPendingAccumulationSummary;
+  detailRows: PlazaDetailPromotoraRow[];
+}
+
+export interface AccumulatePlazaResult {
+  success: boolean;
+  message: string;
+  loansProcessed: number;
+  totalPendingLoansBefore: number;
+  remainingLoansCount: number;
+  paymentsAccumulated: number;
+  totalAccumulated: number;
+  hasMore: boolean;
+}
+
+const FIRESTORE_IN_LIMIT = 30;
+const WRITE_BATCH_CHUNK_SIZE = 400;
+
+function chunkArray<T>(items: T[], size: number): T[][] {
+  const chunks: T[][] = [];
+  for (let i = 0; i < items.length; i += size) {
+    chunks.push(items.slice(i, i + size));
+  }
+  return chunks;
+}
+
+function cleanFirestoreData<T>(obj: T): T {
+  if (obj === null || obj === undefined) return obj;
+  if (Array.isArray(obj)) {
+    return obj.map((item) => cleanFirestoreData(item)) as unknown as T;
+  }
+  if (typeof obj === 'object' && !(obj instanceof Date)) {
+    const clean: any = {};
+    for (const [key, value] of Object.entries(obj)) {
+      if (value !== undefined) {
+        clean[key] = cleanFirestoreData(value);
+      }
+    }
+    return clean as T;
+  }
+  return obj;
+}
+
+/**
+ * Helper to commit docs in chunks of 400 in parallel to respect Firestore batch limit of 500.
+ * Callers must guarantee no two operations touch the same document across batches.
+ */
+async function commitBatches(operations: Array<(batch: ReturnType<typeof writeBatch>) => void>) {
+  if (operations.length === 0) return;
+  const batches: Array<ReturnType<typeof writeBatch>> = [];
+  for (let i = 0; i < operations.length; i += WRITE_BATCH_CHUNK_SIZE) {
+    const chunk = operations.slice(i, i + WRITE_BATCH_CHUNK_SIZE);
+    const batch = writeBatch(db);
+    chunk.forEach((op) => op(batch));
+    batches.push(batch);
+  }
+  await Promise.all(batches.map((b) => b.commit()));
+}
+
+async function fetchLoansByPromotoraIds(promIds: string[]): Promise<Loan[]> {
+  const uniquePromIds = Array.from(new Set(promIds.filter(Boolean)));
+  if (uniquePromIds.length === 0) return [];
+  const chunks = chunkArray(uniquePromIds, FIRESTORE_IN_LIMIT);
+  const snaps = await Promise.all(
+    chunks.map((chunk) =>
+      getDocs(query(collection(db, 'loans'), where('promotoraId', 'in', chunk)))
+    )
+  );
+  const loans: Loan[] = [];
+  snaps.forEach((snap) => {
+    snap.docs.forEach((d) => {
+      loans.push({ id: d.id, ...d.data() } as Loan);
+    });
+  });
+  return loans;
+}
+
+async function fetchPlazaPromotoras(plazaId: string): Promise<{
+  plazaPromotoras: Promotora[];
+  localityNamesById: Map<string, string>;
+}> {
+  const localidadesSnap = await getDocs(
+    query(collection(db, 'localidades'), where('plazaId', '==', plazaId))
+  );
+  const localityNamesById = new Map<string, string>();
+  const locIds: string[] = [];
+  localidadesSnap.docs.forEach((d) => {
+    const data = d.data() as Localidad;
+    locIds.push(d.id);
+    localityNamesById.set(d.id, data.name || '');
+  });
+
+  if (locIds.length === 0) {
+    return { plazaPromotoras: [], localityNamesById };
+  }
+
+  const locChunks = chunkArray(locIds, FIRESTORE_IN_LIMIT);
+  const promSnaps = await Promise.all(
+    locChunks.map((chunk) =>
+      getDocs(query(collection(db, 'promotoras'), where('localidadId', 'in', chunk)))
+    )
+  );
+  const plazaPromotoras: Promotora[] = [];
+  promSnaps.forEach((snap) => {
+    snap.docs.forEach((d) => {
+      plazaPromotoras.push({ id: d.id, ...d.data() } as Promotora);
+    });
+  });
+  plazaPromotoras.sort((a, b) => (a.name || '').localeCompare(b.name || '', 'es'));
+  return { plazaPromotoras, localityNamesById };
+}
+
+async function fetchSettlementsForWeeks(
+  weekDates: string[]
+): Promise<Map<string, PromotoraSettlement>> {
+  const uniqueWeeks = Array.from(new Set(weekDates.filter(Boolean)));
+  const map = new Map<string, PromotoraSettlement>();
+  if (uniqueWeeks.length === 0) return map;
+
+  const chunks = chunkArray(uniqueWeeks, FIRESTORE_IN_LIMIT);
+  const snaps = await Promise.all(
+    chunks.map((chunk) =>
+      getDocs(query(collection(db, 'promotoraSettlements'), where('weekDate', 'in', chunk)))
+    )
+  );
+  snaps.forEach((snap) => {
+    snap.docs.forEach((d) => {
+      const data = d.data() as PromotoraSettlement;
+      map.set(d.id, data);
+      if (data.promotoraId && data.weekDate) {
+        map.set(`${data.promotoraId}_${data.weekDate}`, data);
+      }
+    });
+  });
+  return map;
+}
+
+async function fetchPrecapturasForWeeks(weekDates: string[]): Promise<Map<string, Precaptura>> {
+  const uniqueWeeks = Array.from(new Set(weekDates.filter(Boolean)));
+  const map = new Map<string, Precaptura>();
+  if (uniqueWeeks.length === 0) return map;
+
+  const chunks = chunkArray(uniqueWeeks, FIRESTORE_IN_LIMIT);
+  const snaps = await Promise.all(
+    chunks.map((chunk) =>
+      getDocs(query(collection(db, 'precapturas'), where('weekDate', 'in', chunk)))
+    )
+  );
+  snaps.forEach((snap) => {
+    snap.docs.forEach((d) => {
+      const data = d.data() as Precaptura;
+      map.set(d.id, { ...data, id: d.id });
+    });
+  });
+  return map;
+}
+
+function sanitizeLivePrecapturaRow(rawPrecapturaRow?: Partial<PrecapturaRow> | null) {
+  if (!rawPrecapturaRow) return undefined;
+  return {
+    ...rawPrecapturaRow,
+    falla: undefined,
+    venta:
+      rawPrecapturaRow.venta !== undefined && Number(rawPrecapturaRow.venta) > 0
+        ? rawPrecapturaRow.venta
+        : undefined,
+  };
+}
+
+function sanitizeLiveSavedSettlement(curSettlement?: PromotoraSettlement | null) {
+  if (!curSettlement) return undefined;
+  return {
+    ...curSettlement,
+    falla: undefined,
+    venta:
+      curSettlement.venta !== undefined && Number(curSettlement.venta) > 0
+        ? curSettlement.venta
+        : undefined,
+  };
+}
+
+function collectPrecapturaRowFields(
+  updates: Record<string, any>,
+  promotoraId: string,
+  settlement: PromotoraSettlement
+) {
+  updates[`rows.${promotoraId}.falla`] = settlement.falla;
+  updates[`rows.${promotoraId}.efectivo`] = settlement.efectivo;
+  updates[`rows.${promotoraId}.totalEntregar`] = settlement.total;
+  updates[`rows.${promotoraId}.diferencia`] = settlement.diferencia;
+  updates[`rows.${promotoraId}.venta`] = settlement.venta;
+  updates[`rows.${promotoraId}.comision`] = settlement.comicion;
+  updates[`rows.${promotoraId}.supervision`] = settlement.supervision;
+}
+
+function toDetailRow(
+  promotora: Promotora,
+  localityNamesById: Map<string, string>,
+  settlement: PromotoraSettlement,
+  isFrozen: boolean
+): PlazaDetailPromotoraRow {
+  return {
+    id: promotora.id,
+    name: promotora.name,
+    localidadName: localityNamesById.get(promotora.localidadId) || '',
+    debeEntregar: Number(settlement.debeEntregar) || 0,
+    total: Number(settlement.total) || 0,
+    falla: Number(settlement.falla) || 0,
+    recuperado: Number(settlement.recuperado) || 0,
+    venta: Number(settlement.venta) || 0,
+    comicion: Number(settlement.comicion) || 0,
+    supervision: Number(settlement.supervision) || 0,
+    deuda: Number(settlement.deuda) || 0,
+    isFrozen,
+  };
+}
+
+function revalidateClosurePaths(includeLoansAndGastos = false) {
+  revalidateTag(CACHE_TAG_CLOSURES);
+  revalidatePath('/inicio/cierre-semanal');
+  revalidatePath('/inicio/debes');
+  revalidatePath('/inicio/precaptura');
+  revalidatePath('/inicio/resumen');
+  if (includeLoansAndGastos) {
+    revalidatePath('/inicio/prestamos');
+    revalidatePath('/inicio/gastos');
+  }
+}
 
 /**
  * Fetch weekly closure metadata for a specific week
  */
-export async function getWeeklyClosureAction(weekDate: string): Promise<{ success: boolean; data?: WeeklyClosure; message?: string }> {
+export async function getWeeklyClosureAction(
+  weekDate: string
+): Promise<{ success: boolean; data?: WeeklyClosure; message?: string }> {
   try {
     const docRef = doc(db, 'weeklyClosures', weekDate);
     const snap = await getDoc(docRef);
@@ -66,40 +339,194 @@ export async function getWeeklyClosuresListAction(): Promise<WeeklyClosure[]> {
     const colRef = collection(db, 'weeklyClosures');
     const q = query(colRef, orderBy('weekDate', 'desc'), limit(52));
     const snap = await getDocs(q);
-    return snap.docs.map(d => ({ id: d.id, ...d.data() } as WeeklyClosure));
+    return snap.docs.map((d) => ({ id: d.id, ...d.data() } as WeeklyClosure));
   } catch (err: any) {
     console.error('Error fetching closures list:', err);
     return [];
   }
 }
 
-function cleanFirestoreData<T>(obj: T): T {
-  if (obj === null || obj === undefined) return obj;
-  if (Array.isArray(obj)) {
-    return obj.map(item => cleanFirestoreData(item)) as unknown as T;
-  }
-  if (typeof obj === 'object' && !(obj instanceof Date)) {
-    const clean: any = {};
-    for (const [key, value] of Object.entries(obj)) {
-      if (value !== undefined) {
-        clean[key] = cleanFirestoreData(value);
+/**
+ * Computes live summary & detail rows for ONE plaza without downloading loans for other plazas
+ * or sending 4,444 loan documents to the browser.
+ */
+export async function getOpenPlazaWeekSummaryAction({
+  plazaId,
+  weekDate,
+}: {
+  plazaId: string;
+  weekDate: string;
+}): Promise<{ success: boolean; data?: PlazaWeekSummaryData; message?: string }> {
+  try {
+    const normalizedWeekDate = toWeekStr(weekDate);
+    const prevWeekStr = getPreviousSaturdayStr(normalizedWeekDate);
+
+    const [{ plazaPromotoras, localityNamesById }, plansSnap, config, precapturaSnap, settlementsMap] =
+      await Promise.all([
+        fetchPlazaPromotoras(plazaId),
+        getDocs(collection(db, 'loanPlans')),
+        getAppConfig(),
+        getDoc(doc(db, 'precapturas', `${plazaId}_${normalizedWeekDate}`)),
+        fetchSettlementsForWeeks([prevWeekStr, normalizedWeekDate]),
+      ]);
+
+    const promIds = plazaPromotoras.map((p) => p.id);
+    const loans = await fetchLoansByPromotoraIds(promIds);
+    const loansByProm = groupLoansByPromotora(loans);
+    const loanPlans = plansSnap.docs.map((d) => ({ id: d.id, ...d.data() } as LoanPlan));
+    const loanPlansMap = indexLoanPlans(loanPlans);
+    const precapturaData = precapturaSnap.exists() ? (precapturaSnap.data() as Precaptura) : null;
+    const nowRef = getMexicoNow();
+    const targetCutoffSat = getWeekSaturdayDate(normalizedWeekDate);
+    const pendingAccumulation = summarizePlazaPendingAccumulation(
+      loans,
+      loanPlansMap,
+      targetCutoffSat,
+      config
+    );
+
+    let sumDebe = 0;
+    let sumCobrado = 0;
+    let sumFalla = 0;
+    let sumRecuperado = 0;
+    let sumVenta = 0;
+    const detailRows: PlazaDetailPromotoraRow[] = [];
+
+    for (const promotora of plazaPromotoras) {
+      const pId = promotora.id;
+      const saved = settlementsMap.get(`${pId}_${normalizedWeekDate}`);
+
+      if (saved && saved.isClosed) {
+        sumDebe += Number(saved.debeEntregar) || 0;
+        sumCobrado += Number(saved.total) || 0;
+        sumFalla += Number(saved.falla) || 0;
+        sumRecuperado += Number(saved.recuperado) || 0;
+        sumVenta += Number(saved.venta) || 0;
+        detailRows.push(toDetailRow(promotora, localityNamesById, saved, true));
+      } else {
+        const prevSettlement = settlementsMap.get(`${pId}_${prevWeekStr}`);
+        const precapturaRow = precapturaData?.rows?.[pId];
+        const computed = computePromotoraWeekMetrics({
+          promotoraId: pId,
+          promotoraName: promotora.name,
+          targetWeekStr: normalizedWeekDate,
+          loans: [],
+          loanPlans,
+          promotoraLoans: loansByProm.get(pId) || [],
+          loanPlansMap,
+          nowRef,
+          config,
+          prevSettlement,
+          precapturaRow,
+          savedSettlement: saved,
+        });
+
+        sumDebe += computed.debeEntregar;
+        sumCobrado += computed.total;
+        sumFalla += computed.falla;
+        sumRecuperado += computed.recuperado;
+        sumVenta += computed.venta;
+        detailRows.push(toDetailRow(promotora, localityNamesById, computed, false));
       }
     }
-    return clean as T;
+
+    return {
+      success: true,
+      data: {
+        plazaId,
+        weekDate: normalizedWeekDate,
+        totalPromotoras: plazaPromotoras.length,
+        totalDebeEntregar: sumDebe,
+        totalCobrado: sumCobrado,
+        totalFalla: sumFalla,
+        totalRecuperado: sumRecuperado,
+        totalVenta: sumVenta,
+        pendingAccumulation,
+        detailRows,
+      },
+    };
+  } catch (err: any) {
+    console.error('Error getting open plaza summary:', err);
+    return { success: false, message: err.message || 'Error al cargar resumen de la plaza.' };
   }
-  return obj;
 }
 
 /**
- * Helper to commit docs in chunks of 250 to respect Firestore batch limit of 500
+ * Fetches frozen settlement breakdown rows for a closed plaza.
+ * Zero loans are read unless a promotora is unexpectedly missing a saved settlement doc.
  */
-async function commitBatches(operations: Array<(batch: ReturnType<typeof writeBatch>) => void>) {
-  const CHUNK_SIZE = 250;
-  for (let i = 0; i < operations.length; i += CHUNK_SIZE) {
-    const chunk = operations.slice(i, i + CHUNK_SIZE);
-    const batch = writeBatch(db);
-    chunk.forEach(op => op(batch));
-    await batch.commit();
+export async function getClosedPlazaDetailAction({
+  plazaId,
+  weekDate,
+}: {
+  plazaId: string;
+  weekDate: string;
+}): Promise<{ success: boolean; detailRows?: PlazaDetailPromotoraRow[]; message?: string }> {
+  try {
+    const normalizedWeekDate = toWeekStr(weekDate);
+    const [{ plazaPromotoras, localityNamesById }, settlementsMap] = await Promise.all([
+      fetchPlazaPromotoras(plazaId),
+      fetchSettlementsForWeeks([normalizedWeekDate]),
+    ]);
+
+    const missingPromIds = plazaPromotoras
+      .filter((p) => !settlementsMap.has(`${p.id}_${normalizedWeekDate}`))
+      .map((p) => p.id);
+
+    let loansByProm = new Map<string, Loan[]>();
+    let loanPlans: LoanPlan[] = [];
+    let loanPlansMap = new Map<string, LoanPlan>();
+    let config: AppConfig | null = null;
+    let precapturaData: Precaptura | null = null;
+    let prevSettlementsMap = new Map<string, PromotoraSettlement>();
+    let nowRef = getMexicoNow();
+
+    if (missingPromIds.length > 0) {
+      const prevWeekStr = getPreviousSaturdayStr(normalizedWeekDate);
+      const [missingLoans, plansSnap, cfg, precapturaSnap, prevMap] = await Promise.all([
+        fetchLoansByPromotoraIds(missingPromIds),
+        getDocs(collection(db, 'loanPlans')),
+        getAppConfig(),
+        getDoc(doc(db, 'precapturas', `${plazaId}_${normalizedWeekDate}`)),
+        fetchSettlementsForWeeks([prevWeekStr]),
+      ]);
+      loansByProm = groupLoansByPromotora(missingLoans);
+      loanPlans = plansSnap.docs.map((d) => ({ id: d.id, ...d.data() } as LoanPlan));
+      loanPlansMap = indexLoanPlans(loanPlans);
+      config = cfg;
+      precapturaData = precapturaSnap.exists() ? (precapturaSnap.data() as Precaptura) : null;
+      prevSettlementsMap = prevMap;
+      nowRef = getMexicoNow();
+    }
+
+    const prevWeekStr = getPreviousSaturdayStr(normalizedWeekDate);
+    const detailRows: PlazaDetailPromotoraRow[] = plazaPromotoras.map((promotora) => {
+      const saved = settlementsMap.get(`${promotora.id}_${normalizedWeekDate}`);
+      if (saved) {
+        return toDetailRow(promotora, localityNamesById, saved, Boolean(saved.isClosed));
+      }
+
+      const computed = computePromotoraWeekMetrics({
+        promotoraId: promotora.id,
+        promotoraName: promotora.name,
+        targetWeekStr: normalizedWeekDate,
+        loans: [],
+        loanPlans,
+        promotoraLoans: loansByProm.get(promotora.id) || [],
+        loanPlansMap,
+        nowRef,
+        config,
+        prevSettlement: prevSettlementsMap.get(`${promotora.id}_${prevWeekStr}`),
+        precapturaRow: precapturaData?.rows?.[promotora.id],
+        savedSettlement: undefined,
+      });
+      return toDetailRow(promotora, localityNamesById, computed, false);
+    });
+
+    return { success: true, detailRows };
+  } catch (err: any) {
+    console.error('Error getting closed plaza detail:', err);
+    return { success: false, message: err.message || 'Error al cargar el detalle de la plaza.' };
   }
 }
 
@@ -109,7 +536,7 @@ async function commitBatches(operations: Array<(batch: ReturnType<typeof writeBa
 export async function executePlazaClosureAction({
   plazaId,
   weekDate,
-  username
+  username,
 }: {
   plazaId: string;
   weekDate: string;
@@ -142,50 +569,47 @@ export async function executePlazaClosureAction({
 
     const nowIso = new Date().toISOString();
     const prevWeekStr = getPreviousSaturdayStr(normalizedWeekDate);
+    const config = closureCtx.config;
 
-    // 1. Fetch Plaza & Localidades & Promotoras
-    const localidadesSnap = await getDocs(query(collection(db, 'localidades'), where('plazaId', '==', plazaId)));
-    const locIds = localidadesSnap.docs.map(d => d.id);
-
-    const allPromotorasSnap = locIds.length > 0 ? await getDocs(collection(db, 'promotoras')) : null;
-    const plazaPromotoras = allPromotorasSnap
-      ? allPromotorasSnap.docs
-          .map(d => ({ id: d.id, ...d.data() } as Promotora))
-          .filter(p => locIds.includes(p.localidadId))
-      : [];
-
-    // 2. Fetch Loans, LoanPlans, and Config
-    const [loansSnap, plansSnap, config] = await Promise.all([
-      getDocs(collection(db, 'loans')),
+    // 1. Fetch plaza structure, plans, precaptura, settlements, and plazas count in parallel
+    const [
+      { plazaPromotoras },
+      plansSnap,
+      precapturaSnap,
+      settlementsMap,
+      allPlazasSnap,
+    ] = await Promise.all([
+      fetchPlazaPromotoras(plazaId),
       getDocs(collection(db, 'loanPlans')),
-      getAppConfig()
+      getDoc(doc(db, 'precapturas', `${plazaId}_${normalizedWeekDate}`)),
+      fetchSettlementsForWeeks([prevWeekStr, normalizedWeekDate]),
+      getDocs(collection(db, 'plazas')),
     ]);
-    const loans = loansSnap.docs.map(d => ({ id: d.id, ...d.data() } as Loan));
-    const loanPlans = plansSnap.docs.map(d => ({ id: d.id, ...d.data() } as LoanPlan));
 
-    // 3. Fetch any Precaptura for this plaza and week
-    const precapturaRef = doc(db, 'precapturas', `${plazaId}_${weekDate}`);
-    const precapturaSnap = await getDoc(precapturaRef);
+    const promIds = plazaPromotoras.map((p) => p.id);
+    const loans = await fetchLoansByPromotoraIds(promIds);
+    const loanPlans = plansSnap.docs.map((d) => ({ id: d.id, ...d.data() } as LoanPlan));
+    const loanPlansMap = indexLoanPlans(loanPlans);
+    const targetCutoffSat = getWeekSaturdayDate(normalizedWeekDate);
+    const pendingAcc = summarizePlazaPendingAccumulation(
+      loans,
+      loanPlansMap,
+      targetCutoffSat,
+      config
+    );
+    if (pendingAcc.pendingLoansCount > 0) {
+      return {
+        success: false,
+        message: `No se puede cerrar la semana ${formatWeekLabelDMY(normalizedWeekDate)} para esta plaza porque aún tiene ${pendingAcc.pendingLoansCount} préstamo(s) (${pendingAcc.pendingPaymentsCount} abono(s)) sin acumular hasta esa fecha. Acumula primero los pagos de la plaza.`,
+      };
+    }
+
+    const loansByProm = groupLoansByPromotora(loans);
+    const precapturaRef = precapturaSnap.ref;
     const precapturaData = precapturaSnap.exists() ? (precapturaSnap.data() as Precaptura) : null;
+    const nowRef = getMexicoNow();
 
-    // 4. Fetch previous and existing settlements for these promotoras
-    const promIds = plazaPromotoras.map(p => p.id);
-    const prevSettlementsMap: Record<string, PromotoraSettlement> = {};
-    const existingSettlementsMap: Record<string, PromotoraSettlement> = {};
-
-    // Firestore `in` query is limited to 30 items, so fetch with Promise.all for each promotora doc ID
-    await Promise.all(promIds.map(async (pId) => {
-      const prevDocSnap = await getDoc(doc(db, 'promotoraSettlements', `${pId}_${prevWeekStr}`));
-      if (prevDocSnap.exists()) {
-        prevSettlementsMap[pId] = prevDocSnap.data() as PromotoraSettlement;
-      }
-      const curDocSnap = await getDoc(doc(db, 'promotoraSettlements', `${pId}_${weekDate}`));
-      if (curDocSnap.exists()) {
-        existingSettlementsMap[pId] = curDocSnap.data() as PromotoraSettlement;
-      }
-    }));
-
-    // 5. Calculate and freeze settlements
+    // 2. Calculate and freeze settlements in O(L)
     const batchOperations: Array<(batch: ReturnType<typeof writeBatch>) => void> = [];
     let sumDebe = 0;
     let sumCobrado = 0;
@@ -193,18 +617,21 @@ export async function executePlazaClosureAction({
     let sumRecuperado = 0;
     let sumVenta = 0;
 
-    plazaPromotoras.forEach(promotora => {
+    for (const promotora of plazaPromotoras) {
       const pId = promotora.id;
       const precapturaRow = precapturaData?.rows?.[pId];
-      const prevSettlement = prevSettlementsMap[pId];
-      const curSettlement = existingSettlementsMap[pId];
+      const prevSettlement = settlementsMap.get(`${pId}_${prevWeekStr}`);
+      const curSettlement = settlementsMap.get(`${pId}_${normalizedWeekDate}`);
 
       const settlement = computePromotoraWeekMetrics({
         promotoraId: pId,
         promotoraName: promotora.name,
-        targetWeekStr: weekDate,
-        loans,
+        targetWeekStr: normalizedWeekDate,
+        loans: [],
         loanPlans,
+        promotoraLoans: loansByProm.get(pId) || [],
+        loanPlansMap,
+        nowRef,
         config,
         prevSettlement,
         precapturaRow,
@@ -225,12 +652,13 @@ export async function executePlazaClosureAction({
       sumVenta += frozenSettlement.venta;
 
       const setRef = doc(db, 'promotoraSettlements', frozenSettlement.id);
+      const payload = cleanFirestoreData({ ...frozenSettlement, updatedAt: nowIso });
       batchOperations.push((batch) => {
-        batch.set(setRef, { ...frozenSettlement, updatedAt: nowIso }, { merge: true });
+        batch.set(setRef, payload, { merge: true });
       });
-    });
+    }
 
-    // 6. If Precaptura exists, freeze it
+    // 3. If Precaptura exists, freeze it
     if (precapturaSnap.exists()) {
       batchOperations.push((batch) => {
         batch.update(precapturaRef, {
@@ -241,13 +669,16 @@ export async function executePlazaClosureAction({
       });
     }
 
-    // 7. Update WeeklyClosure document
-    const closureRef = doc(db, 'weeklyClosures', weekDate);
-    const closureSnap = await getDoc(closureRef);
-    const existingClosure = closureSnap.exists() ? (closureSnap.data() as WeeklyClosure) : null;
+    // 4. Update WeeklyClosure document using fresh state
+    const closureRef = doc(db, 'weeklyClosures', normalizedWeekDate);
+    const existingClosure =
+      closureCtx.closures.find(
+        (c) => toWeekStr(c.weekDate || c.id) === normalizedWeekDate
+      ) || null;
 
-    const closedPlazaIds = Array.from(new Set([...(existingClosure?.closedPlazaIds || []), plazaId]));
-    const allPlazasSnap = await getDocs(collection(db, 'plazas'));
+    const closedPlazaIds = Array.from(
+      new Set([...(existingClosure?.closedPlazaIds || []), plazaId])
+    );
     const totalCompanyPlazas = allPlazasSnap.size;
     const isGlobalClosed = closedPlazaIds.length >= totalCompanyPlazas;
 
@@ -268,37 +699,32 @@ export async function executePlazaClosureAction({
     };
 
     const newClosureData: WeeklyClosure = {
-      id: weekDate,
-      weekDate,
+      id: normalizedWeekDate,
+      weekDate: normalizedWeekDate,
       isGlobalClosed,
       closedPlazaIds,
       plazaClosures: updatedPlazaClosures,
       updatedAt: nowIso,
       updatedBy: username,
-      ...(isGlobalClosed && !existingClosure?.globalClosedAt ? {
-        globalClosedAt: nowIso,
-        globalClosedBy: username,
-      } : {}),
+      ...(isGlobalClosed && !existingClosure?.globalClosedAt
+        ? {
+            globalClosedAt: nowIso,
+            globalClosedBy: username,
+          }
+        : {}),
       createdAt: existingClosure?.createdAt || nowIso,
     };
 
     batchOperations.push((batch) => {
-      batch.set(closureRef, newClosureData, { merge: true });
+      batch.set(closureRef, cleanFirestoreData(newClosureData), { merge: true });
     });
 
-    // Commit all operations safely
     await commitBatches(batchOperations);
+    revalidateClosurePaths(true);
 
-    revalidatePath('/inicio/cierre-semanal');
-    revalidatePath('/inicio/debes');
-    revalidatePath('/inicio/precaptura');
-    revalidatePath('/inicio/prestamos');
-    revalidatePath('/inicio/gastos');
-    revalidatePath('/inicio/resumen');
-
-    return { 
-      success: true, 
-      message: `Plaza cerrada exitosamente. ${plazaPromotoras.length} promotoras congeladas y guardadas.` 
+    return {
+      success: true,
+      message: `Plaza cerrada exitosamente. ${plazaPromotoras.length} promotoras congeladas y guardadas.`,
     };
   } catch (err: any) {
     console.error('Error executing plaza closure:', err);
@@ -307,11 +733,11 @@ export async function executePlazaClosureAction({
 }
 
 /**
- * Closes and freezes all plazas across the entire company in one click
+ * Closes and freezes all plazas across the entire company in one call
  */
 export async function executeGlobalClosureAction({
   weekDate,
-  username
+  username,
 }: {
   weekDate: string;
   username: string;
@@ -330,22 +756,33 @@ export async function executeGlobalClosureAction({
     const nowIso = new Date().toISOString();
     const prevWeekStr = getPreviousSaturdayStr(normalizedWeekDate);
 
-    // Fetch closure state + structure
-    const [closureCtx, plazasSnap, localidadesSnap, promotorasSnap, loansSnap, plansSnap] = await Promise.all([
+    // Fetch closure state + structure + settlements + precapturas in parallel
+    const [
+      closureCtx,
+      plazasSnap,
+      localidadesSnap,
+      promotorasSnap,
+      loansSnap,
+      plansSnap,
+      precapturasById,
+      settlementsMap,
+    ] = await Promise.all([
       fetchClosureContext(),
       getDocs(collection(db, 'plazas')),
       getDocs(collection(db, 'localidades')),
       getDocs(collection(db, 'promotoras')),
       getDocs(collection(db, 'loans')),
       getDocs(collection(db, 'loanPlans')),
+      fetchPrecapturasForWeeks([normalizedWeekDate]),
+      fetchSettlementsForWeeks([prevWeekStr, normalizedWeekDate]),
     ]);
     const config = closureCtx.config;
 
-    const plazas = plazasSnap.docs.map(d => ({ id: d.id, ...d.data() } as Plaza));
+    const plazas = plazasSnap.docs.map((d) => ({ id: d.id, ...d.data() } as Plaza));
     const openPreviousGlobal = getPreviousOpenWeeksGlobal(
       normalizedWeekDate,
       closureCtx.closures,
-      plazas.map(p => p.id),
+      plazas.map((p) => p.id),
       closureCtx.closureStartWeek
     );
     if (openPreviousGlobal.length > 0) {
@@ -355,41 +792,62 @@ export async function executeGlobalClosureAction({
         message: `No se puede cerrar globalmente la semana ${formatWeekLabelDMY(normalizedWeekDate)} porque la semana anterior ${formatWeekLabelDMY(firstOpen.weekDate)} aún tiene plazas abiertas. Cierra primero esa semana.`,
       };
     }
-    const localidades = localidadesSnap.docs.map(d => ({ id: d.id, ...d.data() } as Localidad));
-    const promotoras = promotorasSnap.docs.map(d => ({ id: d.id, ...d.data() } as Promotora));
-    const loans = loansSnap.docs.map(d => ({ id: d.id, ...d.data() } as Loan));
-    const loanPlans = plansSnap.docs.map(d => ({ id: d.id, ...d.data() } as LoanPlan));
 
-    // Fetch all precapturas for this week
-    const precapturasSnap = await getDocs(query(collection(db, 'precapturas'), where('weekDate', '==', weekDate)));
-    const precapturasByPlaza: Record<string, Precaptura> = {};
-    precapturasSnap.docs.forEach(d => {
-      const data = d.data() as Precaptura;
-      precapturasByPlaza[data.plazaId] = { ...data, id: d.id };
+    const localidades = localidadesSnap.docs.map((d) => ({ id: d.id, ...d.data() } as Localidad));
+    const promotoras = promotorasSnap.docs.map((d) => ({ id: d.id, ...d.data() } as Promotora));
+    const loans = loansSnap.docs.map((d) => ({ id: d.id, ...d.data() } as Loan));
+    const loanPlans = plansSnap.docs.map((d) => ({ id: d.id, ...d.data() } as LoanPlan));
+
+    const loansByProm = groupLoansByPromotora(loans);
+    const loanPlansMap = indexLoanPlans(loanPlans);
+    const nowRef = getMexicoNow();
+    const targetCutoffSat = getWeekSaturdayDate(normalizedWeekDate);
+
+    const existingGlobalClosure =
+      closureCtx.closures.find(
+        (c) => toWeekStr(c.weekDate || c.id) === normalizedWeekDate
+      ) || null;
+    const plazasWithPendingAcc: string[] = [];
+    for (const plaza of plazas) {
+      if (isPlazaClosedInClosure(existingGlobalClosure, plaza.id)) continue;
+      const plazaLocIds = new Set(
+        localidades.filter((l) => l.plazaId === plaza.id).map((l) => l.id)
+      );
+      const pPromIds = new Set(
+        promotoras.filter((p) => plazaLocIds.has(p.localidadId)).map((p) => p.id)
+      );
+      const pLoans = loans.filter((l) => l.promotoraId && pPromIds.has(l.promotoraId));
+      const pendingAcc = summarizePlazaPendingAccumulation(
+        pLoans,
+        loanPlansMap,
+        targetCutoffSat,
+        config
+      );
+      if (pendingAcc.pendingLoansCount > 0) {
+        plazasWithPendingAcc.push(`${plaza.name} (${pendingAcc.pendingLoansCount})`);
+      }
+    }
+    if (plazasWithPendingAcc.length > 0) {
+      return {
+        success: false,
+        message: `No se puede cerrar globalmente la semana ${formatWeekLabelDMY(normalizedWeekDate)} porque hay plazas con pagos pendientes por acumular: ${plazasWithPendingAcc.join(', ')}. Acumula primero los pagos hasta esa fecha.`,
+      };
+    }
+
+    const precapturasByPlaza = new Map<string, Precaptura>();
+    precapturasById.forEach((p) => {
+      precapturasByPlaza.set(p.plazaId, p);
     });
-
-    // Fetch previous settlements for all promotoras
-    const prevSettlementsMap: Record<string, PromotoraSettlement> = {};
-    const curSettlementsMap: Record<string, PromotoraSettlement> = {};
-
-    await Promise.all(promotoras.map(async (p) => {
-      const prevDocSnap = await getDoc(doc(db, 'promotoraSettlements', `${p.id}_${prevWeekStr}`));
-      if (prevDocSnap.exists()) {
-        prevSettlementsMap[p.id] = prevDocSnap.data() as PromotoraSettlement;
-      }
-      const curDocSnap = await getDoc(doc(db, 'promotoraSettlements', `${p.id}_${weekDate}`));
-      if (curDocSnap.exists()) {
-        curSettlementsMap[p.id] = curDocSnap.data() as PromotoraSettlement;
-      }
-    }));
 
     const batchOperations: Array<(batch: ReturnType<typeof writeBatch>) => void> = [];
     const plazaClosures: Record<string, PlazaClosureSummary> = {};
 
-    plazas.forEach(plaza => {
-      const plazaLocIds = localidades.filter(l => l.plazaId === plaza.id).map(l => l.id);
-      const pPromotoras = promotoras.filter(p => plazaLocIds.includes(p.localidadId));
-      const precaptura = precapturasByPlaza[plaza.id];
+    for (const plaza of plazas) {
+      const plazaLocIds = new Set(
+        localidades.filter((l) => l.plazaId === plaza.id).map((l) => l.id)
+      );
+      const pPromotoras = promotoras.filter((p) => plazaLocIds.has(p.localidadId));
+      const precaptura = precapturasByPlaza.get(plaza.id);
 
       let sumDebe = 0;
       let sumCobrado = 0;
@@ -397,18 +855,21 @@ export async function executeGlobalClosureAction({
       let sumRecuperado = 0;
       let sumVenta = 0;
 
-      pPromotoras.forEach(promotora => {
+      for (const promotora of pPromotoras) {
         const pId = promotora.id;
         const precapturaRow = precaptura?.rows?.[pId];
-        const prevSettlement = prevSettlementsMap[pId];
-        const curSettlement = curSettlementsMap[pId];
+        const prevSettlement = settlementsMap.get(`${pId}_${prevWeekStr}`);
+        const curSettlement = settlementsMap.get(`${pId}_${normalizedWeekDate}`);
 
         const settlement = computePromotoraWeekMetrics({
           promotoraId: pId,
           promotoraName: promotora.name,
-          targetWeekStr: weekDate,
-          loans,
+          targetWeekStr: normalizedWeekDate,
+          loans: [],
           loanPlans,
+          promotoraLoans: loansByProm.get(pId) || [],
+          loanPlansMap,
+          nowRef,
           config,
           prevSettlement,
           precapturaRow,
@@ -429,10 +890,11 @@ export async function executeGlobalClosureAction({
         sumVenta += frozenSettlement.venta;
 
         const setRef = doc(db, 'promotoraSettlements', frozenSettlement.id);
+        const payload = cleanFirestoreData({ ...frozenSettlement, updatedAt: nowIso });
         batchOperations.push((batch) => {
-          batch.set(setRef, { ...frozenSettlement, updatedAt: nowIso }, { merge: true });
+          batch.set(setRef, payload, { merge: true });
         });
-      });
+      }
 
       plazaClosures[plaza.id] = {
         closedAt: nowIso,
@@ -455,15 +917,14 @@ export async function executeGlobalClosureAction({
           });
         });
       }
-    });
+    }
 
-    // Update global weekly closure document
-    const closureRef = doc(db, 'weeklyClosures', weekDate);
+    const closureRef = doc(db, 'weeklyClosures', normalizedWeekDate);
     const closureData: WeeklyClosure = {
-      id: weekDate,
-      weekDate,
+      id: normalizedWeekDate,
+      weekDate: normalizedWeekDate,
       isGlobalClosed: true,
-      closedPlazaIds: plazas.map(p => p.id),
+      closedPlazaIds: plazas.map((p) => p.id),
       plazaClosures,
       globalClosedAt: nowIso,
       globalClosedBy: username,
@@ -473,21 +934,15 @@ export async function executeGlobalClosureAction({
     };
 
     batchOperations.push((batch) => {
-      batch.set(closureRef, closureData, { merge: true });
+      batch.set(closureRef, cleanFirestoreData(closureData), { merge: true });
     });
 
     await commitBatches(batchOperations);
+    revalidateClosurePaths(true);
 
-    revalidatePath('/inicio/cierre-semanal');
-    revalidatePath('/inicio/debes');
-    revalidatePath('/inicio/precaptura');
-    revalidatePath('/inicio/prestamos');
-    revalidatePath('/inicio/gastos');
-    revalidatePath('/inicio/resumen');
-
-    return { 
-      success: true, 
-      message: `Semana cerrada globalmente. ${promotoras.length} promotoras congeladas en ${plazas.length} plazas.` 
+    return {
+      success: true,
+      message: `Semana cerrada globalmente. ${promotoras.length} promotoras congeladas en ${plazas.length} plazas.`,
     };
   } catch (err: any) {
     console.error('Error executing global closure:', err);
@@ -501,7 +956,7 @@ export async function executeGlobalClosureAction({
 export async function reopenPlazaClosureAction({
   plazaId,
   weekDate,
-  username
+  username,
 }: {
   plazaId: string;
   weekDate: string;
@@ -510,7 +965,11 @@ export async function reopenPlazaClosureAction({
   try {
     const normalizedWeekDate = toWeekStr(weekDate);
     const closureCtx = await fetchClosureContext();
-    const laterClosed = getLaterClosedWeeksForPlaza(plazaId, normalizedWeekDate, closureCtx.closures);
+    const laterClosed = getLaterClosedWeeksForPlaza(
+      plazaId,
+      normalizedWeekDate,
+      closureCtx.closures
+    );
     if (laterClosed.length > 0) {
       const latestClosed = laterClosed[laterClosed.length - 1];
       return {
@@ -520,76 +979,50 @@ export async function reopenPlazaClosureAction({
     }
 
     const nowIso = new Date().toISOString();
-    const prevWeekStr = getPreviousSaturdayStr(weekDate);
+    const prevWeekStr = getPreviousSaturdayStr(normalizedWeekDate);
+    const config = closureCtx.config;
 
-    // 1. Fetch Localidades of this plaza
-    const localidadesSnap = await getDocs(query(collection(db, 'localidades'), where('plazaId', '==', plazaId)));
-    const locIds = localidadesSnap.docs.map(d => d.id);
-    const [promotorasSnap, loansSnap, plansSnap, config] = await Promise.all([
-      getDocs(collection(db, 'promotoras')),
-      getDocs(collection(db, 'loans')),
+    const [{ plazaPromotoras }, plansSnap, precapturaSnap, settlementsMap] = await Promise.all([
+      fetchPlazaPromotoras(plazaId),
       getDocs(collection(db, 'loanPlans')),
-      getAppConfig()
+      getDoc(doc(db, 'precapturas', `${plazaId}_${normalizedWeekDate}`)),
+      fetchSettlementsForWeeks([prevWeekStr, normalizedWeekDate]),
     ]);
-    const plazaPromotoras = promotorasSnap.docs
-      .map(d => ({ id: d.id, ...d.data() } as Promotora))
-      .filter(p => locIds.includes(p.localidadId));
 
-    const loans = loansSnap.docs.map(d => ({ id: d.id, ...d.data() } as Loan));
-    const loanPlans = plansSnap.docs.map(d => ({ id: d.id, ...d.data() } as LoanPlan));
-
-    const precapturaRef = doc(db, 'precapturas', `${plazaId}_${weekDate}`);
-    const precapturaSnap = await getDoc(precapturaRef);
+    const promIds = plazaPromotoras.map((p) => p.id);
+    const loans = await fetchLoansByPromotoraIds(promIds);
+    const loansByProm = groupLoansByPromotora(loans);
+    const loanPlans = plansSnap.docs.map((d) => ({ id: d.id, ...d.data() } as LoanPlan));
+    const loanPlansMap = indexLoanPlans(loanPlans);
+    const precapturaRef = precapturaSnap.ref;
     const precapturaData = precapturaSnap.exists() ? (precapturaSnap.data() as Precaptura) : null;
-
-    const promIds = plazaPromotoras.map(p => p.id);
-    const prevSettlementsMap: Record<string, PromotoraSettlement> = {};
-    const existingSettlementsMap: Record<string, PromotoraSettlement> = {};
-
-    await Promise.all(promIds.map(async (pId) => {
-      const prevDocSnap = await getDoc(doc(db, 'promotoraSettlements', `${pId}_${prevWeekStr}`));
-      if (prevDocSnap.exists()) {
-        prevSettlementsMap[pId] = prevDocSnap.data() as PromotoraSettlement;
-      }
-      const curDocSnap = await getDoc(doc(db, 'promotoraSettlements', `${pId}_${weekDate}`));
-      if (curDocSnap.exists()) {
-        existingSettlementsMap[pId] = curDocSnap.data() as PromotoraSettlement;
-      }
-    }));
+    const nowRef = getMexicoNow();
 
     const batchOperations: Array<(batch: ReturnType<typeof writeBatch>) => void> = [];
+    const precapturaUpdates: Record<string, any> = {};
     let sumDebe = 0;
     let sumCobrado = 0;
     let sumFalla = 0;
     let sumRecuperado = 0;
     let sumVenta = 0;
 
-    plazaPromotoras.forEach(promotora => {
+    for (const promotora of plazaPromotoras) {
       const pId = promotora.id;
       const rawPrecapturaRow = precapturaData?.rows?.[pId];
-      const precapturaRow = rawPrecapturaRow ? {
-        ...rawPrecapturaRow,
-        falla: undefined,
-        venta: (rawPrecapturaRow.venta !== undefined && Number(rawPrecapturaRow.venta) > 0)
-          ? rawPrecapturaRow.venta
-          : undefined
-      } : undefined;
-      const prevSettlement = prevSettlementsMap[pId];
-      const curSettlement = existingSettlementsMap[pId];
-      const sanitizedCurSettlement = curSettlement ? {
-        ...curSettlement,
-        falla: undefined,
-        venta: (curSettlement.venta !== undefined && Number(curSettlement.venta) > 0)
-          ? curSettlement.venta
-          : undefined
-      } : undefined;
+      const precapturaRow = sanitizeLivePrecapturaRow(rawPrecapturaRow);
+      const prevSettlement = settlementsMap.get(`${pId}_${prevWeekStr}`);
+      const curSettlement = settlementsMap.get(`${pId}_${normalizedWeekDate}`);
+      const sanitizedCurSettlement = sanitizeLiveSavedSettlement(curSettlement);
 
       const settlement = computePromotoraWeekMetrics({
         promotoraId: pId,
         promotoraName: promotora.name,
-        targetWeekStr: weekDate,
-        loans,
+        targetWeekStr: normalizedWeekDate,
+        loans: [],
         loanPlans,
+        promotoraLoans: loansByProm.get(pId) || [],
+        loanPlansMap,
+        nowRef,
         config,
         prevSettlement,
         precapturaRow,
@@ -611,29 +1044,20 @@ export async function reopenPlazaClosureAction({
       sumVenta += updatedSettlement.venta;
 
       const setRef = doc(db, 'promotoraSettlements', updatedSettlement.id);
+      const cleanSettlement = cleanFirestoreData(updatedSettlement);
       batchOperations.push((batch) => {
-        batch.set(setRef, cleanFirestoreData(updatedSettlement), { merge: true });
+        batch.set(setRef, cleanSettlement, { merge: true });
       });
 
       if (precapturaSnap.exists() && rawPrecapturaRow) {
-        batchOperations.push((batch) => {
-          batch.update(precapturaRef, {
-            [`rows.${pId}.falla`]: updatedSettlement.falla,
-            [`rows.${pId}.efectivo`]: updatedSettlement.efectivo,
-            [`rows.${pId}.totalEntregar`]: updatedSettlement.total,
-            [`rows.${pId}.diferencia`]: updatedSettlement.diferencia,
-            [`rows.${pId}.venta`]: updatedSettlement.venta,
-            [`rows.${pId}.comision`]: updatedSettlement.comicion,
-            [`rows.${pId}.supervision`]: updatedSettlement.supervision,
-          });
-        });
+        collectPrecapturaRowFields(precapturaUpdates, pId, updatedSettlement);
       }
-    });
+    }
 
-    // Mark Precaptura isClosed = false
     if (precapturaSnap.exists()) {
       batchOperations.push((batch) => {
         batch.update(precapturaRef, {
+          ...precapturaUpdates,
           isClosed: false,
           updatedAt: nowIso,
           updatedBy: username,
@@ -641,14 +1065,17 @@ export async function reopenPlazaClosureAction({
       });
     }
 
-    // Update WeeklyClosure doc
-    const closureRef = doc(db, 'weeklyClosures', weekDate);
-    const closureSnap = await getDoc(closureRef);
-    if (closureSnap.exists()) {
-      const closureData = closureSnap.data() as WeeklyClosure;
-      const nextClosedPlazas = (closureData.closedPlazaIds || []).filter(id => id !== plazaId);
+    const closureData =
+      closureCtx.closures.find(
+        (c) => toWeekStr(c.weekDate || c.id) === normalizedWeekDate
+      ) || null;
+    if (closureData) {
+      const closureRef = doc(db, 'weeklyClosures', normalizedWeekDate);
+      const nextClosedPlazas = (closureData.closedPlazaIds || []).filter(
+        (id) => id !== plazaId
+      );
       const nextPlazaClosures = { ...(closureData.plazaClosures || {}) };
-      
+
       nextPlazaClosures[plazaId] = {
         totalPromotoras: plazaPromotoras.length,
         totalDebeEntregar: sumDebe,
@@ -659,25 +1086,28 @@ export async function reopenPlazaClosureAction({
       };
 
       batchOperations.push((batch) => {
-        batch.set(closureRef, cleanFirestoreData({
-          ...closureData,
-          isGlobalClosed: false,
-          closedPlazaIds: nextClosedPlazas,
-          plazaClosures: nextPlazaClosures,
-          updatedAt: nowIso,
-          updatedBy: username,
-        }), { merge: true });
+        batch.set(
+          closureRef,
+          cleanFirestoreData({
+            ...closureData,
+            isGlobalClosed: false,
+            closedPlazaIds: nextClosedPlazas,
+            plazaClosures: nextPlazaClosures,
+            updatedAt: nowIso,
+            updatedBy: username,
+          }),
+          { merge: true }
+        );
       });
     }
 
     await commitBatches(batchOperations);
+    revalidateClosurePaths(false);
 
-    revalidatePath('/inicio/cierre-semanal');
-    revalidatePath('/inicio/debes');
-    revalidatePath('/inicio/resumen');
-    revalidatePath('/inicio/precaptura');
-
-    return { success: true, message: 'Plaza reabierta y sincronizada exitosamente con los préstamos actuales.' };
+    return {
+      success: true,
+      message: 'Plaza reabierta y sincronizada exitosamente con los préstamos actuales.',
+    };
   } catch (err: any) {
     console.error('Error reopening plaza closure:', err);
     return { success: false, message: err.message || 'Error al reabrir la plaza.' };
@@ -689,7 +1119,7 @@ export async function reopenPlazaClosureAction({
  */
 export async function reopenGlobalClosureAction({
   weekDate,
-  username
+  username,
 }: {
   weekDate: string;
   username: string;
@@ -707,53 +1137,84 @@ export async function reopenGlobalClosureAction({
     }
 
     const nowIso = new Date().toISOString();
-    const prevWeekStr = getPreviousSaturdayStr(weekDate);
+    const prevWeekStr = getPreviousSaturdayStr(normalizedWeekDate);
+    const config = closureCtx.config;
 
-    // Fetch all structure
-    const [plazasSnap, localidadesSnap, promotorasSnap, loansSnap, plansSnap, config] = await Promise.all([
+    const [
+      plazasSnap,
+      localidadesSnap,
+      promotorasSnap,
+      loansSnap,
+      plansSnap,
+      precapturasById,
+      settlementsMap,
+    ] = await Promise.all([
       getDocs(collection(db, 'plazas')),
       getDocs(collection(db, 'localidades')),
       getDocs(collection(db, 'promotoras')),
       getDocs(collection(db, 'loans')),
       getDocs(collection(db, 'loanPlans')),
-      getAppConfig()
+      fetchPrecapturasForWeeks([normalizedWeekDate]),
+      fetchSettlementsForWeeks([prevWeekStr, normalizedWeekDate]),
     ]);
 
-    const plazas = plazasSnap.docs.map(d => ({ id: d.id, ...d.data() } as Plaza));
-    const localidades = localidadesSnap.docs.map(d => ({ id: d.id, ...d.data() } as Localidad));
-    const promotoras = promotorasSnap.docs.map(d => ({ id: d.id, ...d.data() } as Promotora));
-    const loans = loansSnap.docs.map(d => ({ id: d.id, ...d.data() } as Loan));
-    const loanPlans = plansSnap.docs.map(d => ({ id: d.id, ...d.data() } as LoanPlan));
+    const plazas = plazasSnap.docs.map((d) => ({ id: d.id, ...d.data() } as Plaza));
+    const localidades = localidadesSnap.docs.map((d) => ({ id: d.id, ...d.data() } as Localidad));
+    const promotoras = promotorasSnap.docs.map((d) => ({ id: d.id, ...d.data() } as Promotora));
+    const loans = loansSnap.docs.map((d) => ({ id: d.id, ...d.data() } as Loan));
+    const loanPlans = plansSnap.docs.map((d) => ({ id: d.id, ...d.data() } as LoanPlan));
 
-    // Fetch all precapturas for this week
-    const precapturasSnap = await getDocs(query(collection(db, 'precapturas'), where('weekDate', '==', weekDate)));
-    const precapturasByPlaza: Record<string, Precaptura> = {};
-    precapturasSnap.docs.forEach(d => {
-      const data = d.data() as Precaptura;
-      precapturasByPlaza[data.plazaId] = { ...data, id: d.id };
+    const loansByProm = groupLoansByPromotora(loans);
+    const loanPlansMap = indexLoanPlans(loanPlans);
+    const nowRef = getMexicoNow();
+    const targetCutoffSat = getWeekSaturdayDate(normalizedWeekDate);
+
+    const existingGlobalClosure =
+      closureCtx.closures.find(
+        (c) => toWeekStr(c.weekDate || c.id) === normalizedWeekDate
+      ) || null;
+    const plazasWithPendingAcc: string[] = [];
+    for (const plaza of plazas) {
+      if (isPlazaClosedInClosure(existingGlobalClosure, plaza.id)) continue;
+      const plazaLocIds = new Set(
+        localidades.filter((l) => l.plazaId === plaza.id).map((l) => l.id)
+      );
+      const pPromIds = new Set(
+        promotoras.filter((p) => plazaLocIds.has(p.localidadId)).map((p) => p.id)
+      );
+      const pLoans = loans.filter((l) => l.promotoraId && pPromIds.has(l.promotoraId));
+      const pendingAcc = summarizePlazaPendingAccumulation(
+        pLoans,
+        loanPlansMap,
+        targetCutoffSat,
+        config
+      );
+      if (pendingAcc.pendingLoansCount > 0) {
+        plazasWithPendingAcc.push(`${plaza.name} (${pendingAcc.pendingLoansCount})`);
+      }
+    }
+    if (plazasWithPendingAcc.length > 0) {
+      return {
+        success: false,
+        message: `No se puede cerrar globalmente la semana ${formatWeekLabelDMY(normalizedWeekDate)} porque hay plazas con pagos pendientes por acumular: ${plazasWithPendingAcc.join(', ')}. Acumula primero los pagos hasta esa fecha.`,
+      };
+    }
+
+    const precapturasByPlaza = new Map<string, Precaptura>();
+    precapturasById.forEach((p) => {
+      precapturasByPlaza.set(p.plazaId, p);
     });
-
-    const prevSettlementsMap: Record<string, PromotoraSettlement> = {};
-    const curSettlementsMap: Record<string, PromotoraSettlement> = {};
-
-    await Promise.all(promotoras.map(async (p) => {
-      const prevDocSnap = await getDoc(doc(db, 'promotoraSettlements', `${p.id}_${prevWeekStr}`));
-      if (prevDocSnap.exists()) {
-        prevSettlementsMap[p.id] = prevDocSnap.data() as PromotoraSettlement;
-      }
-      const curDocSnap = await getDoc(doc(db, 'promotoraSettlements', `${p.id}_${weekDate}`));
-      if (curDocSnap.exists()) {
-        curSettlementsMap[p.id] = curDocSnap.data() as PromotoraSettlement;
-      }
-    }));
 
     const batchOperations: Array<(batch: ReturnType<typeof writeBatch>) => void> = [];
     const plazaClosures: Record<string, PlazaClosureSummary> = {};
 
-    plazas.forEach(plaza => {
-      const plazaLocIds = localidades.filter(l => l.plazaId === plaza.id).map(l => l.id);
-      const pPromotoras = promotoras.filter(p => plazaLocIds.includes(p.localidadId));
-      const precaptura = precapturasByPlaza[plaza.id];
+    for (const plaza of plazas) {
+      const plazaLocIds = new Set(
+        localidades.filter((l) => l.plazaId === plaza.id).map((l) => l.id)
+      );
+      const pPromotoras = promotoras.filter((p) => plazaLocIds.has(p.localidadId));
+      const precaptura = precapturasByPlaza.get(plaza.id);
+      const precapturaUpdates: Record<string, any> = {};
 
       let sumDebe = 0;
       let sumCobrado = 0;
@@ -761,32 +1222,23 @@ export async function reopenGlobalClosureAction({
       let sumRecuperado = 0;
       let sumVenta = 0;
 
-      pPromotoras.forEach(promotora => {
+      for (const promotora of pPromotoras) {
         const pId = promotora.id;
         const rawPrecapturaRow = precaptura?.rows?.[pId];
-        const precapturaRow = rawPrecapturaRow ? {
-          ...rawPrecapturaRow,
-          falla: undefined,
-          venta: (rawPrecapturaRow.venta !== undefined && Number(rawPrecapturaRow.venta) > 0)
-            ? rawPrecapturaRow.venta
-            : undefined
-        } : undefined;
-        const prevSettlement = prevSettlementsMap[pId];
-        const curSettlement = curSettlementsMap[pId];
-        const sanitizedCurSettlement = curSettlement ? {
-          ...curSettlement,
-          falla: undefined,
-          venta: (curSettlement.venta !== undefined && Number(curSettlement.venta) > 0)
-            ? curSettlement.venta
-            : undefined
-        } : undefined;
+        const precapturaRow = sanitizeLivePrecapturaRow(rawPrecapturaRow);
+        const prevSettlement = settlementsMap.get(`${pId}_${prevWeekStr}`);
+        const curSettlement = settlementsMap.get(`${pId}_${normalizedWeekDate}`);
+        const sanitizedCurSettlement = sanitizeLiveSavedSettlement(curSettlement);
 
         const settlement = computePromotoraWeekMetrics({
           promotoraId: pId,
           promotoraName: promotora.name,
-          targetWeekStr: weekDate,
-          loans,
+          targetWeekStr: normalizedWeekDate,
+          loans: [],
           loanPlans,
+          promotoraLoans: loansByProm.get(pId) || [],
+          loanPlansMap,
+          nowRef,
           config,
           prevSettlement,
           precapturaRow,
@@ -808,24 +1260,15 @@ export async function reopenGlobalClosureAction({
         sumVenta += updatedSettlement.venta;
 
         const setRef = doc(db, 'promotoraSettlements', updatedSettlement.id);
+        const cleanSettlement = cleanFirestoreData(updatedSettlement);
         batchOperations.push((batch) => {
-          batch.set(setRef, cleanFirestoreData(updatedSettlement), { merge: true });
+          batch.set(setRef, cleanSettlement, { merge: true });
         });
 
         if (precaptura && rawPrecapturaRow) {
-          batchOperations.push((batch) => {
-            batch.update(doc(db, 'precapturas', precaptura.id), {
-              [`rows.${pId}.falla`]: updatedSettlement.falla,
-              [`rows.${pId}.efectivo`]: updatedSettlement.efectivo,
-              [`rows.${pId}.totalEntregar`]: updatedSettlement.total,
-              [`rows.${pId}.diferencia`]: updatedSettlement.diferencia,
-              [`rows.${pId}.venta`]: updatedSettlement.venta,
-              [`rows.${pId}.comision`]: updatedSettlement.comicion,
-              [`rows.${pId}.supervision`]: updatedSettlement.supervision,
-            });
-          });
+          collectPrecapturaRowFields(precapturaUpdates, pId, updatedSettlement);
         }
-      });
+      }
 
       plazaClosures[plaza.id] = {
         totalPromotoras: pPromotoras.length,
@@ -839,19 +1282,19 @@ export async function reopenGlobalClosureAction({
       if (precaptura) {
         batchOperations.push((batch) => {
           batch.update(doc(db, 'precapturas', precaptura.id), {
+            ...precapturaUpdates,
             isClosed: false,
             updatedAt: nowIso,
             updatedBy: username,
           });
         });
       }
-    });
+    }
 
-    // Update global weekly closure document
-    const closureRef = doc(db, 'weeklyClosures', weekDate);
+    const closureRef = doc(db, 'weeklyClosures', normalizedWeekDate);
     const closureData: WeeklyClosure = {
-      id: weekDate,
-      weekDate,
+      id: normalizedWeekDate,
+      weekDate: normalizedWeekDate,
       isGlobalClosed: false,
       closedPlazaIds: [],
       plazaClosures,
@@ -865,19 +1308,184 @@ export async function reopenGlobalClosureAction({
     });
 
     await commitBatches(batchOperations);
+    revalidateClosurePaths(false);
 
-    revalidatePath('/inicio/cierre-semanal');
-    revalidatePath('/inicio/debes');
-    revalidatePath('/inicio/resumen');
-    revalidatePath('/inicio/precaptura');
-
-    return { 
-      success: true, 
-      message: 'La semana fue reabierta y sincronizada globalmente en todas las plazas con los préstamos actuales.' 
+    return {
+      success: true,
+      message:
+        'La semana fue reabierta y sincronizada globalmente en todas las plazas con los préstamos actuales.',
     };
   } catch (err: any) {
     console.error('Error reopening global closure:', err);
     return { success: false, message: err.message || 'Error al reabrir la semana globalmente.' };
+  }
+}
+
+/**
+ * Recalcula y sincroniza los valores de UNA plaza para una semana desde préstamos en vivo
+ * sin alterar su estado de apertura/cierre. Retorna los datos recalculados para refrescar la UI.
+ */
+export async function recalculatePlazaWeekAction({
+  plazaId,
+  weekDate,
+  username,
+}: {
+  plazaId: string;
+  weekDate: string;
+  username: string;
+}): Promise<{ success: boolean; message: string; data?: PlazaWeekSummaryData }> {
+  try {
+    const normalizedWeekDate = toWeekStr(weekDate);
+    const nowIso = new Date().toISOString();
+    const prevWeekStr = getPreviousSaturdayStr(normalizedWeekDate);
+
+    const [
+      { plazaPromotoras, localityNamesById },
+      plansSnap,
+      config,
+      precapturaSnap,
+      settlementsMap,
+      closureSnap,
+    ] = await Promise.all([
+      fetchPlazaPromotoras(plazaId),
+      getDocs(collection(db, 'loanPlans')),
+      getAppConfig(),
+      getDoc(doc(db, 'precapturas', `${plazaId}_${normalizedWeekDate}`)),
+      fetchSettlementsForWeeks([prevWeekStr, normalizedWeekDate]),
+      getDoc(doc(db, 'weeklyClosures', normalizedWeekDate)),
+    ]);
+
+    const promIds = plazaPromotoras.map((p) => p.id);
+    const loans = await fetchLoansByPromotoraIds(promIds);
+    const loansByProm = groupLoansByPromotora(loans);
+    const loanPlans = plansSnap.docs.map((d) => ({ id: d.id, ...d.data() } as LoanPlan));
+    const loanPlansMap = indexLoanPlans(loanPlans);
+    const precapturaRef = precapturaSnap.ref;
+    const precapturaData = precapturaSnap.exists() ? (precapturaSnap.data() as Precaptura) : null;
+    const nowRef = getMexicoNow();
+    const targetCutoffSat = getWeekSaturdayDate(normalizedWeekDate);
+    const pendingAccumulation = summarizePlazaPendingAccumulation(
+      loans,
+      loanPlansMap,
+      targetCutoffSat,
+      config
+    );
+
+    const batchOperations: Array<(batch: ReturnType<typeof writeBatch>) => void> = [];
+    const precapturaUpdates: Record<string, any> = {};
+    const detailRows: PlazaDetailPromotoraRow[] = [];
+
+    let sumDebe = 0;
+    let sumCobrado = 0;
+    let sumFalla = 0;
+    let sumRecuperado = 0;
+    let sumVenta = 0;
+
+    for (const promotora of plazaPromotoras) {
+      const pId = promotora.id;
+      const rawPrecapturaRow = precapturaData?.rows?.[pId];
+      const precapturaRow = sanitizeLivePrecapturaRow(rawPrecapturaRow);
+      const prevSettlement = settlementsMap.get(`${pId}_${prevWeekStr}`);
+      const curSettlement = settlementsMap.get(`${pId}_${normalizedWeekDate}`);
+      const sanitizedCurSettlement = sanitizeLiveSavedSettlement(curSettlement);
+
+      const settlement = computePromotoraWeekMetrics({
+        promotoraId: pId,
+        promotoraName: promotora.name,
+        targetWeekStr: normalizedWeekDate,
+        loans: [],
+        loanPlans,
+        promotoraLoans: loansByProm.get(pId) || [],
+        loanPlansMap,
+        nowRef,
+        config,
+        prevSettlement,
+        precapturaRow,
+        savedSettlement: sanitizedCurSettlement,
+      });
+
+      const isClosed = curSettlement?.isClosed ?? false;
+      const updatedSettlement: PromotoraSettlement = {
+        ...curSettlement,
+        ...settlement,
+        isClosed,
+        updatedAt: nowIso,
+        updatedBy: username,
+      };
+
+      sumDebe += updatedSettlement.debeEntregar;
+      sumCobrado += updatedSettlement.total;
+      sumFalla += updatedSettlement.falla;
+      sumRecuperado += updatedSettlement.recuperado;
+      sumVenta += updatedSettlement.venta;
+
+      detailRows.push(toDetailRow(promotora, localityNamesById, updatedSettlement, isClosed));
+
+      const setRef = doc(db, 'promotoraSettlements', updatedSettlement.id);
+      const cleanSettlement = cleanFirestoreData(updatedSettlement);
+      batchOperations.push((batch) => {
+        batch.set(setRef, cleanSettlement, { merge: true });
+      });
+
+      if (precapturaSnap.exists() && rawPrecapturaRow) {
+        collectPrecapturaRowFields(precapturaUpdates, pId, updatedSettlement);
+      }
+    }
+
+    if (precapturaSnap.exists() && Object.keys(precapturaUpdates).length > 0) {
+      batchOperations.push((batch) => {
+        batch.update(precapturaRef, precapturaUpdates);
+      });
+    }
+
+    if (closureSnap.exists()) {
+      const existingClosure = closureSnap.data() as WeeklyClosure;
+      const nextPlazaSummary: PlazaClosureSummary = {
+        ...(existingClosure?.plazaClosures?.[plazaId] || {}),
+        totalPromotoras: plazaPromotoras.length,
+        totalDebeEntregar: sumDebe,
+        totalCobrado: sumCobrado,
+        totalFalla: sumFalla,
+        totalRecuperado: sumRecuperado,
+        totalVenta: sumVenta,
+      };
+      batchOperations.push((batch) => {
+        batch.set(
+          closureSnap.ref,
+          cleanFirestoreData({
+            plazaClosures: {
+              [plazaId]: nextPlazaSummary,
+            },
+            updatedAt: nowIso,
+            updatedBy: username,
+          }),
+          { merge: true }
+        );
+      });
+    }
+
+    await commitBatches(batchOperations);
+    revalidateClosurePaths(false);
+
+    return {
+      success: true,
+      message: 'Plaza sincronizada exitosamente.',
+      data: {
+        plazaId,
+        weekDate: normalizedWeekDate,
+        totalPromotoras: plazaPromotoras.length,
+        totalDebeEntregar: sumDebe,
+        totalCobrado: sumCobrado,
+        totalFalla: sumFalla,
+        totalRecuperado: sumRecuperado,
+        totalVenta: sumVenta,
+        pendingAccumulation,
+        detailRows,
+      },
+    };
+  } catch (err: any) {
+    console.error('Error recalculating plaza week:', err);
+    return { success: false, message: err.message || 'Error al recalcular la plaza.' };
   }
 }
 
@@ -887,60 +1495,66 @@ export async function reopenGlobalClosureAction({
  */
 export async function recalculateWeekAction({
   weekDate,
-  username
+  username,
 }: {
   weekDate: string;
   username: string;
 }): Promise<{ success: boolean; message: string }> {
   try {
+    const normalizedWeekDate = toWeekStr(weekDate);
     const nowIso = new Date().toISOString();
-    const prevWeekStr = getPreviousSaturdayStr(weekDate);
+    const prevWeekStr = getPreviousSaturdayStr(normalizedWeekDate);
 
-    const [plazasSnap, localidadesSnap, promotorasSnap, loansSnap, plansSnap, config, closureSnap] = await Promise.all([
+    const [
+      plazasSnap,
+      localidadesSnap,
+      promotorasSnap,
+      loansSnap,
+      plansSnap,
+      config,
+      closureSnap,
+      precapturasById,
+      settlementsMap,
+    ] = await Promise.all([
       getDocs(collection(db, 'plazas')),
       getDocs(collection(db, 'localidades')),
       getDocs(collection(db, 'promotoras')),
       getDocs(collection(db, 'loans')),
       getDocs(collection(db, 'loanPlans')),
       getAppConfig(),
-      getDoc(doc(db, 'weeklyClosures', weekDate))
+      getDoc(doc(db, 'weeklyClosures', normalizedWeekDate)),
+      fetchPrecapturasForWeeks([normalizedWeekDate]),
+      fetchSettlementsForWeeks([prevWeekStr, normalizedWeekDate]),
     ]);
 
-    const plazas = plazasSnap.docs.map(d => ({ id: d.id, ...d.data() } as Plaza));
-    const localidades = localidadesSnap.docs.map(d => ({ id: d.id, ...d.data() } as Localidad));
-    const promotoras = promotorasSnap.docs.map(d => ({ id: d.id, ...d.data() } as Promotora));
-    const loans = loansSnap.docs.map(d => ({ id: d.id, ...d.data() } as Loan));
-    const loanPlans = plansSnap.docs.map(d => ({ id: d.id, ...d.data() } as LoanPlan));
+    const plazas = plazasSnap.docs.map((d) => ({ id: d.id, ...d.data() } as Plaza));
+    const localidades = localidadesSnap.docs.map((d) => ({ id: d.id, ...d.data() } as Localidad));
+    const promotoras = promotorasSnap.docs.map((d) => ({ id: d.id, ...d.data() } as Promotora));
+    const loans = loansSnap.docs.map((d) => ({ id: d.id, ...d.data() } as Loan));
+    const loanPlans = plansSnap.docs.map((d) => ({ id: d.id, ...d.data() } as LoanPlan));
     const closureData = closureSnap.exists() ? (closureSnap.data() as WeeklyClosure) : null;
 
-    const precapturasSnap = await getDocs(query(collection(db, 'precapturas'), where('weekDate', '==', weekDate)));
-    const precapturasByPlaza: Record<string, Precaptura> = {};
-    precapturasSnap.docs.forEach(d => {
-      const data = d.data() as Precaptura;
-      precapturasByPlaza[data.plazaId] = { ...data, id: d.id };
+    const loansByProm = groupLoansByPromotora(loans);
+    const loanPlansMap = indexLoanPlans(loanPlans);
+    const nowRef = getMexicoNow();
+
+    const precapturasByPlaza = new Map<string, Precaptura>();
+    precapturasById.forEach((p) => {
+      precapturasByPlaza.set(p.plazaId, p);
     });
 
-    const prevSettlementsMap: Record<string, PromotoraSettlement> = {};
-    const curSettlementsMap: Record<string, PromotoraSettlement> = {};
-
-    await Promise.all(promotoras.map(async (p) => {
-      const prevDocSnap = await getDoc(doc(db, 'promotoraSettlements', `${p.id}_${prevWeekStr}`));
-      if (prevDocSnap.exists()) {
-        prevSettlementsMap[p.id] = prevDocSnap.data() as PromotoraSettlement;
-      }
-      const curDocSnap = await getDoc(doc(db, 'promotoraSettlements', `${p.id}_${weekDate}`));
-      if (curDocSnap.exists()) {
-        curSettlementsMap[p.id] = curDocSnap.data() as PromotoraSettlement;
-      }
-    }));
-
     const batchOperations: Array<(batch: ReturnType<typeof writeBatch>) => void> = [];
-    const plazaClosures: Record<string, PlazaClosureSummary> = { ...(closureData?.plazaClosures || {}) };
+    const plazaClosures: Record<string, PlazaClosureSummary> = {
+      ...(closureData?.plazaClosures || {}),
+    };
 
-    plazas.forEach(plaza => {
-      const plazaLocIds = localidades.filter(l => l.plazaId === plaza.id).map(l => l.id);
-      const pPromotoras = promotoras.filter(p => plazaLocIds.includes(p.localidadId));
-      const precaptura = precapturasByPlaza[plaza.id];
+    for (const plaza of plazas) {
+      const plazaLocIds = new Set(
+        localidades.filter((l) => l.plazaId === plaza.id).map((l) => l.id)
+      );
+      const pPromotoras = promotoras.filter((p) => plazaLocIds.has(p.localidadId));
+      const precaptura = precapturasByPlaza.get(plaza.id);
+      const precapturaUpdates: Record<string, any> = {};
 
       let sumDebe = 0;
       let sumCobrado = 0;
@@ -948,32 +1562,23 @@ export async function recalculateWeekAction({
       let sumRecuperado = 0;
       let sumVenta = 0;
 
-      pPromotoras.forEach(promotora => {
+      for (const promotora of pPromotoras) {
         const pId = promotora.id;
         const rawPrecapturaRow = precaptura?.rows?.[pId];
-        const precapturaRow = rawPrecapturaRow ? {
-          ...rawPrecapturaRow,
-          falla: undefined,
-          venta: (rawPrecapturaRow.venta !== undefined && Number(rawPrecapturaRow.venta) > 0)
-            ? rawPrecapturaRow.venta
-            : undefined
-        } : undefined;
-        const prevSettlement = prevSettlementsMap[pId];
-        const curSettlement = curSettlementsMap[pId];
-        const sanitizedCurSettlement = curSettlement ? {
-          ...curSettlement,
-          falla: undefined,
-          venta: (curSettlement.venta !== undefined && Number(curSettlement.venta) > 0)
-            ? curSettlement.venta
-            : undefined
-        } : undefined;
+        const precapturaRow = sanitizeLivePrecapturaRow(rawPrecapturaRow);
+        const prevSettlement = settlementsMap.get(`${pId}_${prevWeekStr}`);
+        const curSettlement = settlementsMap.get(`${pId}_${normalizedWeekDate}`);
+        const sanitizedCurSettlement = sanitizeLiveSavedSettlement(curSettlement);
 
         const settlement = computePromotoraWeekMetrics({
           promotoraId: pId,
           promotoraName: promotora.name,
-          targetWeekStr: weekDate,
-          loans,
+          targetWeekStr: normalizedWeekDate,
+          loans: [],
           loanPlans,
+          promotoraLoans: loansByProm.get(pId) || [],
+          loanPlansMap,
+          nowRef,
           config,
           prevSettlement,
           precapturaRow,
@@ -996,24 +1601,21 @@ export async function recalculateWeekAction({
         sumVenta += updatedSettlement.venta;
 
         const setRef = doc(db, 'promotoraSettlements', updatedSettlement.id);
+        const cleanSettlement = cleanFirestoreData(updatedSettlement);
         batchOperations.push((batch) => {
-          batch.set(setRef, cleanFirestoreData(updatedSettlement), { merge: true });
+          batch.set(setRef, cleanSettlement, { merge: true });
         });
 
         if (precaptura && rawPrecapturaRow) {
-          batchOperations.push((batch) => {
-            batch.update(doc(db, 'precapturas', precaptura.id), {
-              [`rows.${pId}.falla`]: updatedSettlement.falla,
-              [`rows.${pId}.efectivo`]: updatedSettlement.efectivo,
-              [`rows.${pId}.totalEntregar`]: updatedSettlement.total,
-              [`rows.${pId}.diferencia`]: updatedSettlement.diferencia,
-              [`rows.${pId}.venta`]: updatedSettlement.venta,
-              [`rows.${pId}.comision`]: updatedSettlement.comicion,
-              [`rows.${pId}.supervision`]: updatedSettlement.supervision,
-            });
-          });
+          collectPrecapturaRowFields(precapturaUpdates, pId, updatedSettlement);
         }
-      });
+      }
+
+      if (precaptura && Object.keys(precapturaUpdates).length > 0) {
+        batchOperations.push((batch) => {
+          batch.update(doc(db, 'precapturas', precaptura.id), precapturaUpdates);
+        });
+      }
 
       plazaClosures[plaza.id] = {
         ...(plazaClosures[plaza.id] || {}),
@@ -1024,7 +1626,7 @@ export async function recalculateWeekAction({
         totalRecuperado: sumRecuperado,
         totalVenta: sumVenta,
       };
-    });
+    }
 
     if (closureSnap.exists()) {
       batchOperations.push((batch) => {
@@ -1037,19 +1639,196 @@ export async function recalculateWeekAction({
     }
 
     await commitBatches(batchOperations);
+    revalidateClosurePaths(false);
 
-    revalidatePath('/inicio/cierre-semanal');
-    revalidatePath('/inicio/debes');
-    revalidatePath('/inicio/resumen');
-    revalidatePath('/inicio/precaptura');
-
-    return { 
-      success: true, 
-      message: 'Semana recalculada y sincronizada exitosamente con los préstamos actuales.' 
+    return {
+      success: true,
+      message: 'Semana recalculada y sincronizada exitosamente con los préstamos actuales.',
     };
   } catch (err: any) {
     console.error('Error recalculating week:', err);
     return { success: false, message: err.message || 'Error al recalcular la semana.' };
+  }
+}
+
+/**
+ * Closes a single historical (plazaId, weekDate) pair strictly earlier than closureStartWeek
+ * for fast progressive regularization without gateway timeouts.
+ */
+export async function closeHistoricalPlazaWeekAction({
+  plazaId,
+  weekDate,
+  username,
+}: {
+  plazaId: string;
+  weekDate: string;
+  username: string;
+}): Promise<{ success: boolean; message: string }> {
+  try {
+    const normalizedWeekDate = toWeekStr(weekDate);
+    const closureCtx = await fetchClosureContext();
+    const anchorWeek = closureCtx.closureStartWeek;
+
+    if (normalizedWeekDate >= anchorWeek) {
+      return {
+        success: false,
+        message: `La semana ${formatWeekLabelDMY(normalizedWeekDate)} no es anterior al inicio de control (${formatWeekLabelDMY(anchorWeek)}).`,
+      };
+    }
+
+    const existingClosure =
+      closureCtx.closures.find(
+        (c) => toWeekStr(c.weekDate || c.id) === normalizedWeekDate
+      ) || null;
+    if (
+      isPlazaClosedInClosure(existingClosure, plazaId) &&
+      existingClosure?.plazaClosures?.[plazaId]
+    ) {
+      return {
+        success: true,
+        message: `Semana histórica ${formatWeekLabelDMY(normalizedWeekDate)} ya estaba cerrada para esta plaza.`,
+      };
+    }
+
+    const nowIso = new Date().toISOString();
+    const prevWeekStr = getPreviousSaturdayStr(normalizedWeekDate);
+    const config = closureCtx.config;
+
+    const [
+      { plazaPromotoras },
+      plansSnap,
+      precapturaSnap,
+      settlementsMap,
+      allPlazasSnap,
+    ] = await Promise.all([
+      fetchPlazaPromotoras(plazaId),
+      getDocs(collection(db, 'loanPlans')),
+      getDoc(doc(db, 'precapturas', `${plazaId}_${normalizedWeekDate}`)),
+      fetchSettlementsForWeeks([prevWeekStr, normalizedWeekDate]),
+      getDocs(collection(db, 'plazas')),
+    ]);
+
+    const promIds = plazaPromotoras.map((p) => p.id);
+    const loans = await fetchLoansByPromotoraIds(promIds);
+    const loansByProm = groupLoansByPromotora(loans);
+    const loanPlans = plansSnap.docs.map((d) => ({ id: d.id, ...d.data() } as LoanPlan));
+    const loanPlansMap = indexLoanPlans(loanPlans);
+    const precaptura = precapturaSnap.exists() ? (precapturaSnap.data() as Precaptura) : null;
+    const nowRef = getMexicoNow();
+
+    const batchOperations: Array<(batch: ReturnType<typeof writeBatch>) => void> = [];
+    let sumDebe = 0;
+    let sumCobrado = 0;
+    let sumFalla = 0;
+    let sumRecuperado = 0;
+    let sumVenta = 0;
+
+    for (const promotora of plazaPromotoras) {
+      const pId = promotora.id;
+      const prevSettlement = settlementsMap.get(`${pId}_${prevWeekStr}`);
+      const curSettlement = settlementsMap.get(`${pId}_${normalizedWeekDate}`);
+      const precapturaRow = precaptura?.rows?.[pId];
+
+      const computed = computePromotoraWeekMetrics({
+        promotoraId: pId,
+        promotoraName: promotora.name,
+        targetWeekStr: normalizedWeekDate,
+        loans: [],
+        loanPlans,
+        promotoraLoans: loansByProm.get(pId) || [],
+        loanPlansMap,
+        nowRef,
+        config,
+        prevSettlement,
+        precapturaRow,
+        savedSettlement: curSettlement,
+      });
+
+      const frozenSettlement: PromotoraSettlement = {
+        ...computed,
+        isClosed: true,
+        closedAt: curSettlement?.closedAt || nowIso,
+        closedBy: curSettlement?.closedBy || username,
+      };
+
+      sumDebe += frozenSettlement.debeEntregar;
+      sumCobrado += frozenSettlement.total;
+      sumFalla += frozenSettlement.falla;
+      sumRecuperado += frozenSettlement.recuperado;
+      sumVenta += frozenSettlement.venta;
+
+      const setRef = doc(db, 'promotoraSettlements', frozenSettlement.id);
+      const cleanSettlement = cleanFirestoreData({ ...frozenSettlement, updatedAt: nowIso });
+      batchOperations.push((batch) => {
+        batch.set(setRef, cleanSettlement, { merge: true });
+      });
+    }
+
+    if (precaptura && !precaptura.isClosed) {
+      batchOperations.push((batch) => {
+        batch.update(precapturaSnap.ref, {
+          isClosed: true,
+          updatedAt: nowIso,
+          updatedBy: username,
+        });
+      });
+    }
+
+    const closedPlazaIds = Array.from(
+      new Set([...(existingClosure?.closedPlazaIds || []), plazaId])
+    );
+    const totalCompanyPlazas = allPlazasSnap.size;
+    const isGlobalClosed = closedPlazaIds.length >= totalCompanyPlazas;
+
+    const updatedPlazaClosures: Record<string, PlazaClosureSummary> = {
+      ...(existingClosure?.plazaClosures || {}),
+      [plazaId]: {
+        closedAt: existingClosure?.plazaClosures?.[plazaId]?.closedAt || nowIso,
+        closedBy: existingClosure?.plazaClosures?.[plazaId]?.closedBy || username,
+        totalPromotoras: plazaPromotoras.length,
+        totalDebeEntregar: sumDebe,
+        totalCobrado: sumCobrado,
+        totalFalla: sumFalla,
+        totalRecuperado: sumRecuperado,
+        totalVenta: sumVenta,
+      },
+    };
+
+    const closureRef = doc(db, 'weeklyClosures', normalizedWeekDate);
+    const updatedClosure: WeeklyClosure = {
+      id: normalizedWeekDate,
+      weekDate: normalizedWeekDate,
+      isGlobalClosed,
+      closedPlazaIds,
+      plazaClosures: updatedPlazaClosures,
+      ...(isGlobalClosed
+        ? {
+            globalClosedAt: existingClosure?.globalClosedAt || nowIso,
+            globalClosedBy: existingClosure?.globalClosedBy || username,
+          }
+        : {}),
+      updatedAt: nowIso,
+      updatedBy: username,
+      createdAt: existingClosure?.createdAt || nowIso,
+    };
+
+    batchOperations.push((batch) => {
+      batch.set(closureRef, cleanFirestoreData(updatedClosure), { merge: true });
+    });
+
+    await commitBatches(batchOperations);
+    revalidateClosurePaths(false);
+
+    return {
+      success: true,
+      message: `Semana histórica ${formatWeekLabelDMY(normalizedWeekDate)} cerrada para la plaza.`,
+    };
+  } catch (err: any) {
+    console.error('Error closing historical plaza week:', err);
+    return {
+      success: false,
+      message: err.message || 'Error al cerrar semana histórica para la plaza.',
+    };
   }
 }
 
@@ -1068,66 +1847,54 @@ export async function closeHistoricalWeeksBatchAction({
     const closureCtx = await fetchClosureContext();
     const anchorWeek = closureCtx.closureStartWeek;
     const targetWeeks = Array.from(
-      new Set(
-        (weekDates || [])
-          .map((w) => toWeekStr(w))
-          .filter((w) => w < anchorWeek)
-      )
+      new Set((weekDates || []).map((w) => toWeekStr(w)).filter((w) => w < anchorWeek))
     ).sort();
 
     if (targetWeeks.length === 0) {
-      return { success: false, message: 'No hay semanas históricas anteriores al inicio de control por cerrar.' };
+      return {
+        success: false,
+        message: 'No hay semanas históricas anteriores al inicio de control por cerrar.',
+      };
     }
 
+    const allSettlementWeeks = Array.from(
+      new Set(targetWeeks.flatMap((w) => [w, getPreviousSaturdayStr(w)]))
+    );
+
     const nowIso = new Date().toISOString();
-    const [plazasSnap, localidadesSnap, promotorasSnap, loansSnap, plansSnap, precapturasSnap] = await Promise.all([
+    const [
+      plazasSnap,
+      localidadesSnap,
+      promotorasSnap,
+      loansSnap,
+      plansSnap,
+      precapturaByKey,
+      settlementsMap,
+    ] = await Promise.all([
       getDocs(collection(db, 'plazas')),
       getDocs(collection(db, 'localidades')),
       getDocs(collection(db, 'promotoras')),
       getDocs(collection(db, 'loans')),
       getDocs(collection(db, 'loanPlans')),
-      getDocs(collection(db, 'precapturas')),
+      fetchPrecapturasForWeeks(targetWeeks),
+      fetchSettlementsForWeeks(allSettlementWeeks),
     ]);
 
-    const plazas = plazasSnap.docs.map(d => ({ id: d.id, ...d.data() } as Plaza));
-    const localidades = localidadesSnap.docs.map(d => ({ id: d.id, ...d.data() } as Localidad));
-    const promotoras = promotorasSnap.docs.map(d => ({ id: d.id, ...d.data() } as Promotora));
-    const loans = loansSnap.docs.map(d => ({ id: d.id, ...d.data() } as Loan));
-    const loanPlans = plansSnap.docs.map(d => ({ id: d.id, ...d.data() } as LoanPlan));
+    const plazas = plazasSnap.docs.map((d) => ({ id: d.id, ...d.data() } as Plaza));
+    const localidades = localidadesSnap.docs.map((d) => ({ id: d.id, ...d.data() } as Localidad));
+    const promotoras = promotorasSnap.docs.map((d) => ({ id: d.id, ...d.data() } as Promotora));
+    const loans = loansSnap.docs.map((d) => ({ id: d.id, ...d.data() } as Loan));
+    const loanPlans = plansSnap.docs.map((d) => ({ id: d.id, ...d.data() } as LoanPlan));
     const config = closureCtx.config;
 
+    const loansByProm = groupLoansByPromotora(loans);
+    const loanPlansMap = indexLoanPlans(loanPlans);
+    const nowRef = getMexicoNow();
+
     const existingClosuresByWeek = new Map<string, WeeklyClosure>();
-    closureCtx.closures.forEach(c => {
+    closureCtx.closures.forEach((c) => {
       existingClosuresByWeek.set(toWeekStr(c.weekDate || c.id), c);
     });
-
-    const precapturaByKey = new Map<string, Precaptura>();
-    precapturasSnap.docs.forEach(d => {
-      precapturaByKey.set(d.id, { ...(d.data() as Precaptura), id: d.id });
-    });
-
-    // Fetch relevant existing settlements in parallel across targetWeeks + prevWeek
-    const settlementFetchIds = new Set<string>();
-    targetWeeks.forEach(w => {
-      const prevW = getPreviousSaturdayStr(w);
-      promotoras.forEach(p => {
-        settlementFetchIds.add(`${p.id}_${w}`);
-        settlementFetchIds.add(`${p.id}_${prevW}`);
-      });
-    });
-
-    const settlementsMap = new Map<string, PromotoraSettlement>();
-    const allIdsArr = Array.from(settlementFetchIds);
-    const READ_CHUNK = 120;
-    for (let i = 0; i < allIdsArr.length; i += READ_CHUNK) {
-      const slice = allIdsArr.slice(i, i + READ_CHUNK);
-      const snaps = await Promise.all(slice.map(id => getDoc(doc(db, 'promotoraSettlements', id))));
-      snaps.forEach(s => {
-        if (s.exists()) {
-          settlementsMap.set(s.id, s.data() as PromotoraSettlement);
-        }
-      });
-    }
 
     const batchOperations: Array<(batch: ReturnType<typeof writeBatch>) => void> = [];
 
@@ -1144,8 +1911,10 @@ export async function closeHistoricalWeeksBatchAction({
           continue;
         }
 
-        const plazaLocIds = localidades.filter(l => l.plazaId === plaza.id).map(l => l.id);
-        const pPromotoras = promotoras.filter(p => plazaLocIds.includes(p.localidadId));
+        const plazaLocIds = new Set(
+          localidades.filter((l) => l.plazaId === plaza.id).map((l) => l.id)
+        );
+        const pPromotoras = promotoras.filter((p) => plazaLocIds.has(p.localidadId));
         const precaptura = precapturaByKey.get(`${plaza.id}_${wDate}`);
 
         let sumDebe = 0;
@@ -1164,8 +1933,11 @@ export async function closeHistoricalWeeksBatchAction({
             promotoraId: pId,
             promotoraName: promotora.name,
             targetWeekStr: wDate,
-            loans,
+            loans: [],
             loanPlans,
+            promotoraLoans: loansByProm.get(pId) || [],
+            loanPlansMap,
+            nowRef,
             config,
             prevSettlement,
             precapturaRow,
@@ -1187,8 +1959,12 @@ export async function closeHistoricalWeeksBatchAction({
           sumVenta += frozenSettlement.venta;
 
           const setRef = doc(db, 'promotoraSettlements', frozenSettlement.id);
+          const cleanSettlement = cleanFirestoreData({
+            ...frozenSettlement,
+            updatedAt: nowIso,
+          });
           batchOperations.push((batch) => {
-            batch.set(setRef, cleanFirestoreData({ ...frozenSettlement, updatedAt: nowIso }), { merge: true });
+            batch.set(setRef, cleanSettlement, { merge: true });
           });
         }
 
@@ -1219,7 +1995,7 @@ export async function closeHistoricalWeeksBatchAction({
         id: wDate,
         weekDate: wDate,
         isGlobalClosed: true,
-        closedPlazaIds: plazas.map(p => p.id),
+        closedPlazaIds: plazas.map((p) => p.id),
         plazaClosures: nextPlazaClosures,
         globalClosedAt: existingClosure?.globalClosedAt || nowIso,
         globalClosedBy: existingClosure?.globalClosedBy || username,
@@ -1234,11 +2010,7 @@ export async function closeHistoricalWeeksBatchAction({
     }
 
     await commitBatches(batchOperations);
-
-    revalidatePath('/inicio/cierre-semanal');
-    revalidatePath('/inicio/debes');
-    revalidatePath('/inicio/precaptura');
-    revalidatePath('/inicio/resumen');
+    revalidateClosurePaths(false);
 
     return {
       success: true,
@@ -1248,5 +2020,270 @@ export async function closeHistoricalWeeksBatchAction({
   } catch (err: any) {
     console.error('Error closing historical weeks batch:', err);
     return { success: false, message: err.message || 'Error al cerrar semanas históricas.' };
+  }
+}
+
+/**
+ * Accumulates pending/unflagged payments for a single complete Plaza up to `weekDate`.
+ * Processes in bounded chunks (`maxLoansPerCall`) so large plazas progress reliably with a UI progress bar and never hit gateway timeouts.
+ */
+export async function accumulatePlazaPaymentsUntilWeekAction({
+  plazaId,
+  weekDate,
+  userId,
+  maxLoansPerCall = 160,
+}: {
+  plazaId: string;
+  weekDate: string;
+  userId?: string;
+  maxLoansPerCall?: number;
+}): Promise<AccumulatePlazaResult> {
+  try {
+    const normalizedWeekDate = toWeekStr(weekDate);
+    const mexicoNow = getMexicoNow();
+    const calendarSatStr = toWeekStr(getSaturdayOfWeek(mexicoNow));
+    const maxClosableWeek = addWeeksToWeekStr(calendarSatStr, 1);
+
+    if (normalizedWeekDate > maxClosableWeek) {
+      return {
+        success: false,
+        message: `No se pueden acumular pagos para la semana futura ${formatWeekLabelDMY(normalizedWeekDate)} más allá del ${formatWeekLabelDMY(maxClosableWeek)}.`,
+        loansProcessed: 0,
+        totalPendingLoansBefore: 0,
+        remainingLoansCount: 0,
+        paymentsAccumulated: 0,
+        totalAccumulated: 0,
+        hasMore: false,
+      };
+    }
+
+    const closureCtx = await fetchClosureContext();
+    const plazaActiveWeekStr = getActiveOperationalWeekForPlaza(
+      plazaId,
+      closureCtx.closures,
+      mexicoNow,
+      closureCtx.closureStartWeek
+    );
+
+    if (normalizedWeekDate > plazaActiveWeekStr) {
+      return {
+        success: false,
+        message: `La semana ${formatWeekLabelDMY(normalizedWeekDate)} aún no está habilitada para esta plaza. Primero debes cerrar la semana ${formatWeekLabelDMY(plazaActiveWeekStr)} en Cierre Semanal.`,
+        loansProcessed: 0,
+        totalPendingLoansBefore: 0,
+        remainingLoansCount: 0,
+        paymentsAccumulated: 0,
+        totalAccumulated: 0,
+        hasMore: false,
+      };
+    }
+
+    const [{ plazaPromotoras }, plansSnap] = await Promise.all([
+      fetchPlazaPromotoras(plazaId),
+      getDocs(collection(db, 'loanPlans')),
+    ]);
+
+    const promIds = plazaPromotoras.map((p) => p.id);
+    const loans = await fetchLoansByPromotoraIds(promIds);
+    const loanPlans = plansSnap.docs.map((d) => ({ id: d.id, ...d.data() } as LoanPlan));
+    const loanPlansMap = indexLoanPlans(loanPlans);
+    const penaltyThreshold = getExtraWeekThreshold(closureCtx.config);
+
+    const cutoffSat = getWeekSaturdayDate(normalizedWeekDate);
+    const activePlazaSat = getWeekSaturdayDate(plazaActiveWeekStr);
+
+    const pendingItems = [];
+    for (const loan of loans) {
+      const plan = loanPlansMap.get(loan.loanPlanId);
+      const pending = inspectLoanPendingAccumulation(
+        loan,
+        plan,
+        cutoffSat,
+        penaltyThreshold,
+        activePlazaSat
+      );
+      if (pending) {
+        pendingItems.push(pending);
+      }
+    }
+
+    const totalPendingLoansBefore = pendingItems.length;
+    if (totalPendingLoansBefore === 0) {
+      return {
+        success: true,
+        message: `Todos los pagos hasta el ${formatWeekLabelDMY(normalizedWeekDate)} ya estaban acumulados.`,
+        loansProcessed: 0,
+        totalPendingLoansBefore: 0,
+        remainingLoansCount: 0,
+        paymentsAccumulated: 0,
+        totalAccumulated: 0,
+        hasMore: false,
+      };
+    }
+
+    const batchItems = pendingItems.slice(0, Math.max(1, maxLoansPerCall));
+    const remainingLoansCount = Math.max(0, totalPendingLoansBefore - batchItems.length);
+    const hasMore = remainingLoansCount > 0;
+
+    // Fetch ONLY client names referenced in this batch
+    const clientIds = Array.from(
+      new Set(batchItems.map((item) => item.loan.clientId).filter(Boolean))
+    );
+    const clientNamesById = new Map<string, string>();
+    if (clientIds.length > 0) {
+      const clientChunks = chunkArray(clientIds, FIRESTORE_IN_LIMIT);
+      const clientSnaps = await Promise.all(
+        clientChunks.map((chunk) =>
+          getDocs(query(collection(db, 'clients'), where(documentId(), 'in', chunk)))
+        )
+      );
+      clientSnaps.forEach((snap) => {
+        snap.docs.forEach((d) => {
+          const data = d.data() as Client;
+          clientNamesById.set(d.id, data?.name || 'N/A');
+        });
+      });
+    }
+
+    // Dynamic Firestore transaction chunks: <= 35 loans & <= 350 ops per transaction (safely below 500 write limit)
+    const txChunks: typeof batchItems[] = [];
+    let currentChunk: typeof batchItems = [];
+    let currentEstimatedOps = 1; // wallet update
+
+    for (const item of batchItems) {
+      const estOpsForLoan = 1 + item.missingAssumedCount;
+      if (
+        currentChunk.length >= 35 ||
+        (currentChunk.length > 0 && currentEstimatedOps + estOpsForLoan > 350)
+      ) {
+        txChunks.push(currentChunk);
+        currentChunk = [];
+        currentEstimatedOps = 1;
+      }
+      currentChunk.push(item);
+      currentEstimatedOps += estOpsForLoan;
+    }
+    if (currentChunk.length > 0) {
+      txChunks.push(currentChunk);
+    }
+
+    let totalAccumulated = 0;
+    let paymentsAccumulated = 0;
+    let loansProcessed = 0;
+    const nowIso = new Date().toISOString();
+
+    for (const txChunk of txChunks) {
+      const result = await runTransaction(db, async (transaction) => {
+        const walletRef = doc(db, 'wallet', 'main');
+        const [walletSnap, ...loanSnaps] = await Promise.all([
+          transaction.get(walletRef),
+          ...txChunk.map((item) => transaction.get(doc(db, 'loans', item.loan.id))),
+        ]);
+
+        let chunkAccumulated = 0;
+        let chunkCount = 0;
+        let chunkLoansChanged = 0;
+        const updateOps: Array<{ ref: ReturnType<typeof doc>; data: Record<string, any> }> = [];
+        const txOps: Array<Record<string, any>> = [];
+
+        for (let i = 0; i < loanSnaps.length; i++) {
+          const loanSnap = loanSnaps[i];
+          if (!loanSnap.exists()) continue;
+
+          const liveLoan = { id: loanSnap.id, ...(loanSnap.data() as Omit<Loan, 'id'>) } as Loan;
+          const plan = loanPlansMap.get(liveLoan.loanPlanId);
+          if (!plan) continue;
+
+          const clientName = clientNamesById.get(liveLoan.clientId) || 'N/A';
+          const computed = computeLoanAccumulationUpdate({
+            loan: liveLoan,
+            plan,
+            cutoffSat,
+            activePlazaSat,
+            penaltyThreshold,
+            clientName,
+            userId,
+            nowIso,
+          });
+
+          if (computed.changed) {
+            updateOps.push({
+              ref: loanSnap.ref,
+              data: cleanFirestoreData({
+                payments: computed.payments,
+                status: computed.status,
+                hasPenalty: computed.hasPenalty,
+              }),
+            });
+            chunkLoansChanged++;
+          }
+
+          if (computed.addedCount > 0) {
+            chunkAccumulated += computed.addedAmount;
+            chunkCount += computed.addedCount;
+            computed.walletTransactions.forEach((wt) => {
+              txOps.push({
+                ...wt,
+                date: new Date(),
+              });
+            });
+          }
+        }
+
+        updateOps.forEach((op) => transaction.update(op.ref, op.data));
+        txOps.forEach((txData) => {
+          const txRef = doc(collection(db, 'walletTransactions'));
+          transaction.set(txRef, txData);
+        });
+
+        if (chunkAccumulated > 0) {
+          if (walletSnap.exists()) {
+            transaction.update(walletRef, { balance: increment(chunkAccumulated) });
+          } else {
+            transaction.set(walletRef, { balance: chunkAccumulated }, { merge: true });
+          }
+        }
+
+        return { chunkAccumulated, chunkCount, chunkLoansChanged: Math.max(chunkLoansChanged, txChunk.length) };
+      });
+
+      totalAccumulated += result.chunkAccumulated;
+      paymentsAccumulated += result.chunkCount;
+      loansProcessed += result.chunkLoansChanged;
+    }
+
+    if (!hasMore) {
+      revalidateClosurePaths(true);
+    }
+
+    const formattedAmt = new Intl.NumberFormat('es-MX', {
+      style: 'currency',
+      currency: 'MXN',
+    }).format(totalAccumulated);
+
+    return {
+      success: true,
+      message: hasMore
+        ? `Procesados ${loansProcessed} de ${totalPendingLoansBefore} préstamos (${formattedAmt}).`
+        : `Se acumularon ${paymentsAccumulated} abono(s) hasta el ${formatWeekLabelDMY(normalizedWeekDate)} por ${formattedAmt}.`,
+      loansProcessed,
+      totalPendingLoansBefore,
+      remainingLoansCount,
+      paymentsAccumulated,
+      totalAccumulated,
+      hasMore,
+    };
+  } catch (err: any) {
+    console.error('Error accumulating plaza payments until week:', err);
+    return {
+      success: false,
+      message: err?.message || 'Error al acumular pagos de la plaza.',
+      loansProcessed: 0,
+      totalPendingLoansBefore: 0,
+      remainingLoansCount: 0,
+      paymentsAccumulated: 0,
+      totalAccumulated: 0,
+      hasMore: false,
+    };
   }
 }

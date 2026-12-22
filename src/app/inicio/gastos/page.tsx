@@ -1,4 +1,8 @@
-import { getPlazas, getAppConfig, getWeeklyClosures } from '@/lib/firestore-data';
+import {
+  getCachedAppConfig,
+  getCachedPlazas,
+  getCachedWeeklyClosures,
+} from '@/lib/server-cache';
 import { GastosClientPage } from '@/components/gastos-client-page';
 
 export const metadata = {
@@ -8,9 +12,9 @@ export const metadata = {
 
 export default async function GastosPage() {
   const [plazas, appConfig, closures] = await Promise.all([
-    getPlazas(),
-    getAppConfig(),
-    getWeeklyClosures(),
+    getCachedPlazas(),
+    getCachedAppConfig(),
+    getCachedWeeklyClosures(),
   ]);
 
   return (

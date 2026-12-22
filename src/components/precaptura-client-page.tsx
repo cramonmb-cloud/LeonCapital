@@ -26,9 +26,9 @@ import {
   Printer, DollarSign, UserCheck, Plus, Trash2,
   FolderLock, FolderOpen, RefreshCw, FileSpreadsheet
 } from 'lucide-react';
-import jsPDF from 'jspdf';
-import 'jspdf-autotable';
+import type jsPDF from 'jspdf';
 import type { UserOptions } from 'jspdf-autotable';
+import { loadJsPDF } from '@/lib/export-utils';
 
 interface jsPDFWithAutoTable extends jsPDF {
   autoTable: (options: UserOptions) => jsPDF;
@@ -559,7 +559,7 @@ export function PrecapturaClientPage({
       loans: dynamicLoansQuery,
       promotoraSettlements: dynamicSettlementsQuery
     },
-    deps: [plazaPromotoraIds]
+    deps: [plazaPromotoraIds, selectedWeek]
   });
 
   const plazas = useMemo(() => realtime?.plazas || initialPlazas, [realtime?.plazas, initialPlazas]);
@@ -1304,7 +1304,7 @@ export function PrecapturaClientPage({
   };
 
   // Institutional PDF Generation (Matching exact layout of the attached document)
-  const handlePrint = () => {
+  const handlePrint = async () => {
     if (isPrintDisabled) {
       toast({
         title: 'Impresión no disponible',
@@ -1317,7 +1317,8 @@ export function PrecapturaClientPage({
     }
 
     try {
-      const doc = new jsPDF({ orientation: 'landscape', unit: 'pt', format: 'letter' }) as jsPDFWithAutoTable;
+      const JsPDFCtor = await loadJsPDF();
+      const doc = new JsPDFCtor({ orientation: 'landscape', unit: 'pt', format: 'letter' }) as jsPDFWithAutoTable;
       const pageWidth = doc.internal.pageSize.getWidth();
       const pageHeight = doc.internal.pageSize.getHeight();
       const margin = 20;

@@ -18,9 +18,9 @@ import { addGastoAction, removeGastoAction, getGastoConceptsAction, saveGastoCon
 import { ImportGastosExcelDialog } from '@/components/import-gastos-excel-dialog';
 import { useAuth } from '@/hooks/use-auth';
 import { FileDown, Loader2 } from 'lucide-react';
-import jsPDF from 'jspdf';
-import 'jspdf-autotable';
+import type jsPDF from 'jspdf';
 import type { UserOptions } from 'jspdf-autotable';
+import { loadJsPDF } from '@/lib/export-utils';
 
 interface jsPDFWithAutoTable extends jsPDF {
   autoTable: (options: UserOptions) => jsPDF;
@@ -354,7 +354,7 @@ export function GastosClientPage({
     return (initialConfig?.appName?.trim() || 'LEÓN CAPITAL').toUpperCase();
   }, [initialConfig?.appName]);
 
-  const handleExportPDF = () => {
+  const handleExportPDF = async () => {
     if (filteredGastos.length === 0) {
       toast({
         title: 'Sin gastos para exportar',
@@ -365,7 +365,8 @@ export function GastosClientPage({
     }
 
     try {
-      const doc = new jsPDF({
+      const JsPDFCtor = await loadJsPDF();
+      const doc = new JsPDFCtor({
         orientation: 'portrait',
         unit: 'pt',
         format: 'letter',

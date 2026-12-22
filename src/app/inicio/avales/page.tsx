@@ -1,14 +1,21 @@
-import { getClients, getActiveLoans, getLoanPlans, getPlazas, getLocalidades, getPromotoras } from '@/lib/firestore-data';
+import { getActiveLoans } from '@/lib/firestore-data';
+import {
+  getCachedClients,
+  getCachedLoanPlans,
+  getCachedLocalidades,
+  getCachedPlazas,
+  getCachedPromotoras,
+} from '@/lib/server-cache';
 import { AvalesClientPage } from '@/components/avales-client-page';
 
 export default async function AvalesPage() {
   const [clients, loans, plans, plazas, localidades, promotoras] = await Promise.all([
-    getClients(),
+    getCachedClients(),
     getActiveLoans(),
-    getLoanPlans(),
-    getPlazas(),
-    getLocalidades(),
-    getPromotoras()
+    getCachedLoanPlans(),
+    getCachedPlazas(),
+    getCachedLocalidades(),
+    getCachedPromotoras()
   ]);
 
   return (

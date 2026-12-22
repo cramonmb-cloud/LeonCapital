@@ -51,7 +51,7 @@ export default function Loading({
   });
 
   useEffect(() => {
-    if (propLogoUrl !== undefined) return;
+    if (propLogoUrl !== undefined || config !== null) return;
 
     let isMounted = true;
     getAppConfig().then((fetched) => {

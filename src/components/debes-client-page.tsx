@@ -18,12 +18,70 @@ import { computePromotoraWeekMetrics } from '@/lib/settlement-calculator';
 import { useAuth } from '@/hooks/use-auth';
 import { Coins, Download, Save, Loader2, Building, MapPin, Calendar, AlertCircle, Lock, Unlock, RotateCcw, Printer } from 'lucide-react';
 import { BorradorDebeModal } from '@/components/borrador-debe-modal';
-import jsPDF from 'jspdf';
-import 'jspdf-autotable';
+import type jsPDF from 'jspdf';
 import type { UserOptions } from 'jspdf-autotable';
+import { loadJsPDF } from '@/lib/export-utils';
 
 interface jsPDFWithAutoTable extends jsPDF {
   autoTable: (options: UserOptions) => jsPDF;
+}
+
+interface DebesNumericInputProps {
+  value: number;
+  allowZeroDisplay?: boolean;
+  disabled?: boolean;
+  placeholder?: string;
+  className?: string;
+  onCommit: (nextValue: number) => void;
+}
+
+function DebesNumericInput({
+  value,
+  allowZeroDisplay = false,
+  disabled,
+  placeholder,
+  className,
+  onCommit,
+}: DebesNumericInputProps) {
+  const [draft, setDraft] = useState<string | null>(null);
+
+  const formattedValue = allowZeroDisplay
+    ? String(value === undefined ? 0 : value)
+    : (value === 0 ? '' : String(value));
+
+  const commitDraft = () => {
+    if (draft === null) return;
+    const parsed = draft.trim() === '' ? 0 : Number(draft);
+    const next = isNaN(parsed) ? 0 : Math.max(0, parsed);
+    setDraft(null);
+    if (next !== (value ?? 0)) {
+      onCommit(next);
+    }
+  };
+
+  return (
+    <Input
+      type="number"
+      value={draft !== null ? draft : formattedValue}
+      onFocus={(e) => {
+        setDraft(formattedValue);
+        e.target.select();
+      }}
+      onChange={(e) => setDraft(e.target.value)}
+      onBlur={commitDraft}
+      onKeyDown={(e) => {
+        if (e.key === 'Enter') {
+          e.currentTarget.blur();
+        } else if (e.key === 'Escape') {
+          setDraft(null);
+          e.currentTarget.blur();
+        }
+      }}
+      disabled={disabled}
+      placeholder={placeholder}
+      className={className}
+    />
+  );
 }
 
 interface DebesClientPageProps {
@@ -203,6 +261,44 @@ export function DebesClientPage({
   const loanPlans = useMemo(() => realtime?.loanPlans || initialLoanPlans, [realtime?.loanPlans, initialLoanPlans]);
   const savedSettlements = useMemo(() => realtime?.promotoraSettlements || [], [realtime?.promotoraSettlements]);
 
+  const savedSettlementsMap = useMemo(() => {
+    const map = new Map<string, PromotoraSettlement>();
+    for (const s of savedSettlements) map.set(s.id, s);
+    return map;
+  }, [savedSettlements]);
+
+  const loanPlansMap = useMemo(() => {
+    const map = new Map<string, LoanPlan>();
+    for (const lp of loanPlans) map.set(lp.id, lp);
+    return map;
+  }, [loanPlans]);
+
+  const loansByPromotora = useMemo(() => {
+    const map = new Map<string, Loan[]>();
+    for (const l of loans) {
+      if (!l.promotoraId) continue;
+      let list = map.get(l.promotoraId);
+      if (!list) {
+        list = [];
+        map.set(l.promotoraId, list);
+      }
+      list.push(l);
+    }
+    return map;
+  }, [loans]);
+
+  const promotoraById = useMemo(() => {
+    const map = new Map<string, Promotora>();
+    for (const p of promotoras) map.set(p.id, p);
+    return map;
+  }, [promotoras]);
+
+  const personalById = useMemo(() => {
+    const map = new Map<string, any>();
+    for (const per of realtime?.personal || []) map.set(per.id, per);
+    return map;
+  }, [realtime?.personal]);
+
   // Derived filter chains
   const sortedPlazas = useMemo(() => [...plazas].sort((a, b) => (a?.name || '').localeCompare(b?.name || '')), [plazas]);
   const filteredLocalidades = useMemo(() => 
@@ -215,18 +311,16 @@ export function DebesClientPage({
   );
 
   const getSemanaExtraCountForPromotora = (pId: string, targetWeekStr: string) => {
-    const pLoans = loans.filter(l => 
-      l.promotoraId === pId && 
-      l.status !== 'Overdue' && 
-      l.status !== 'Paid Off' && 
-      l.status !== 'Pagado desde CV'
-    );
+    const groupLoans = loansByPromotora.get(pId) || [];
     let total = 0;
 
-    pLoans.forEach(loan => {
-      const plan = loanPlans.find(lp => lp.id === loan.loanPlanId);
+    for (const loan of groupLoans) {
+      if (loan.status === 'Overdue' || loan.status === 'Paid Off' || loan.status === 'Pagado desde CV') {
+        continue;
+      }
+      const plan = loanPlansMap.get(loan.loanPlanId);
       total += getLoanSemanaExtraPaidAmountForWeek(loan, plan, targetWeekStr, realtime?.config);
-    });
+    }
 
     return total;
   };
@@ -234,10 +328,12 @@ export function DebesClientPage({
   const rows = useMemo(() => {
     if (!selectedPlaza || !selectedLocalidad || !selectedWeek) return [];
 
+    const minStartTime = new Date('2026-03-01T00:00:00').getTime();
+
     return filteredPromotoras.map(promotora => {
       const pId = promotora.id;
       const selectedSettlementId = `${pId}_${selectedWeek}`;
-      const directSaved = savedSettlements.find(s => s.id === selectedSettlementId);
+      const directSaved = savedSettlementsMap.get(selectedSettlementId);
       const local = overrides[pId] || {};
 
       // 1. Direct saved in database and finalized/closed: load instantly with zero calculations!
@@ -273,14 +369,15 @@ export function DebesClientPage({
       const prevDate = new Date(selectedWeek + 'T00:00:00');
       prevDate.setDate(prevDate.getDate() - 7);
       const prevWeekStr = getSaturdayOfWeek(prevDate).toISOString().split('T')[0];
-      const prevSaved = savedSettlements.find(s => s.id === `${pId}_${prevWeekStr}`);
+      const prevSaved = savedSettlementsMap.get(`${pId}_${prevWeekStr}`);
+      const groupLoansAll = loansByPromotora.get(pId) || [];
 
       if (prevSaved) {
         const computed = computePromotoraWeekMetrics({
           promotoraId: pId,
           promotoraName: promotora.name,
           targetWeekStr: selectedWeek,
-          loans,
+          loans: groupLoansAll,
           loanPlans,
           config: realtime?.config,
           prevSettlement: prevSaved,
@@ -329,9 +426,8 @@ export function DebesClientPage({
         };
       }
 
-      const pLoans = loans.filter(l => 
-        l.promotoraId === pId && 
-        parseLocalDate(l.startDate) >= new Date('2026-03-01T00:00:00')
+      const pLoans = groupLoansAll.filter(l => 
+        parseLocalDate(l.startDate).getTime() >= minStartTime
       );
       
       if (pLoans.length === 0) {
@@ -401,13 +497,19 @@ export function DebesClientPage({
       const filteredSaturdays = saturdays.filter(d => d.getTime() <= maxDate.getTime());
       const chronoWeeks = filteredSaturdays.sort((a, b) => a.getTime() - b.getTime());
 
+      const ventaByWeekTime = new Map<number, number>();
+      for (const l of pLoans) {
+        const wTime = getSaturdayOfWeek(parseLocalDate(l.startDate)).getTime();
+        ventaByWeekTime.set(wTime, (ventaByWeekTime.get(wTime) || 0) + l.amount);
+      }
+
       const computedChronoRows: any[] = [];
 
       for (let index = 0; index < chronoWeeks.length; index++) {
         const week = chronoWeeks[index];
         const weekStr = week.toISOString().split('T')[0];
         const id = `${pId}_${weekStr}`;
-        const saved = savedSettlements.find(s => s.id === id);
+        const saved = savedSettlementsMap.get(id);
         
         const local = (weekStr === selectedWeek) ? (overrides[pId] || {}) : {};
         const weekTime = week.getTime();
@@ -420,7 +522,7 @@ export function DebesClientPage({
         let realAdelEnt = 0;
 
         pLoans.forEach(loan => {
-          const plan = loanPlans.find(lp => lp.id === loan.loanPlanId);
+          const plan = loanPlansMap.get(loan.loanPlanId);
           if (!plan) return;
 
           const breakdown = getLoanAbonoSalienteForWeek(loan, plan, week, realtime?.config);
@@ -495,13 +597,7 @@ export function DebesClientPage({
           realAdelEnt += calculateLoanAdelantoEntranteForWeek(loan, week, targetWeekNumber);
         });
 
-        const getVenta = (weekDate: Date) => {
-          return pLoans
-            .filter(l => getSaturdayOfWeek(parseLocalDate(l.startDate)).getTime() === weekDate.getTime())
-            .reduce((sum, l) => sum + l.amount, 0);
-        };
-
-        const ventaVal = getVenta(week);
+        const ventaVal = ventaByWeekTime.get(weekTime) || 0;
         const abonoSemanalVal = realDebeEntregar;
 
         let debeEntregar = 0;
@@ -625,7 +721,7 @@ export function DebesClientPage({
         isSavedInDb: false,
       };
     });
-  }, [selectedPlaza, selectedLocalidad, selectedWeek, filteredPromotoras, loans, savedSettlements, overrides, loanPlans]);
+  }, [selectedPlaza, selectedLocalidad, selectedWeek, filteredPromotoras, loansByPromotora, savedSettlementsMap, overrides, loanPlans, loanPlansMap, realtime?.config]);
 
   const totals = useMemo(() => {
     let debeEntregar = 0;
@@ -835,10 +931,11 @@ export function DebesClientPage({
     }).format(amount);
   };
 
-  const handleExportConsolidatedPDF = () => {
+  const handleExportConsolidatedPDF = async () => {
     if (rows.length === 0) return;
 
-    const doc = new jsPDF({ orientation: 'landscape', unit: 'pt', format: 'letter' }) as jsPDFWithAutoTable;
+    const JsPDFCtor = await loadJsPDF();
+    const doc = new JsPDFCtor({ orientation: 'landscape', unit: 'pt', format: 'letter' }) as jsPDFWithAutoTable;
     const pageWidth = doc.internal.pageSize.getWidth();
     const margin = 30;
     const topMargin = 50;
@@ -1125,8 +1222,8 @@ export function DebesClientPage({
                         <TableCell className="text-left text-[11px] py-2 px-3 uppercase">
                           <div className="font-bold text-slate-700 dark:text-slate-200">{row.promotoraName}</div>
                           {(() => {
-                            const prom = promotoras.find(p => p.id === row.promotoraId);
-                            const assigned = realtime?.personal?.find(per => per.id === prom?.personalId);
+                            const prom = promotoraById.get(row.promotoraId);
+                            const assigned = prom?.personalId ? personalById.get(prom.personalId) : undefined;
                             if (!assigned) return null;
                             return (
                               <div className="text-[10px] font-semibold text-emerald-700 dark:text-emerald-400 mt-0.5 normal-case">
@@ -1138,10 +1235,10 @@ export function DebesClientPage({
 
                         {/* % Com */}
                         <TableCell className="text-center py-2 px-1">
-                          <Input
-                            type="number"
+                          <DebesNumericInput
                             value={row.comicionPercent === undefined ? 0 : row.comicionPercent}
-                            onChange={(e) => handleCellChange(row.promotoraId, 'comicionPercent', Number(e.target.value), row.debeEntregar)}
+                            allowZeroDisplay
+                            onCommit={(nextVal) => handleCellChange(row.promotoraId, 'comicionPercent', nextVal, row.debeEntregar)}
                             disabled={isRowDisabled(row)}
                             placeholder="0"
                             className="h-7 w-[46px] px-0.5 text-xs text-center mx-auto rounded-lg font-semibold tracking-tighter border disabled:opacity-85"
@@ -1150,10 +1247,10 @@ export function DebesClientPage({
 
                         {/* % Sup */}
                         <TableCell className="text-center py-2 px-1">
-                          <Input
-                            type="number"
+                          <DebesNumericInput
                             value={row.supervisionPercent === undefined ? 0 : row.supervisionPercent}
-                            onChange={(e) => handleCellChange(row.promotoraId, 'supervisionPercent', Number(e.target.value), row.debeEntregar)}
+                            allowZeroDisplay
+                            onCommit={(nextVal) => handleCellChange(row.promotoraId, 'supervisionPercent', nextVal, row.debeEntregar)}
                             disabled={isRowDisabled(row)}
                             placeholder="0"
                             className="h-7 w-[46px] px-0.5 text-xs text-center mx-auto rounded-lg font-semibold tracking-tighter border disabled:opacity-85"
@@ -1167,10 +1264,9 @@ export function DebesClientPage({
 
                         {/* Falla */}
                         <TableCell className="text-center py-2 px-1">
-                          <Input
-                            type="number"
-                            value={row.falla === 0 ? '' : row.falla}
-                            onChange={(e) => handleCellChange(row.promotoraId, 'falla', Number(e.target.value), row.debeEntregar)}
+                          <DebesNumericInput
+                            value={row.falla}
+                            onCommit={(nextVal) => handleCellChange(row.promotoraId, 'falla', nextVal, row.debeEntregar)}
                             placeholder="0"
                             disabled={isRowDisabled(row)}
                             className="h-7 w-[65px] px-0.5 text-xs text-center mx-auto rounded-lg font-semibold tracking-tighter border focus-visible:ring-red-500 disabled:opacity-85"
@@ -1179,10 +1275,9 @@ export function DebesClientPage({
 
                         {/* Efectivo */}
                         <TableCell className="text-center py-2 px-1">
-                          <Input
-                            type="number"
-                            value={row.efectivo === 0 ? '' : row.efectivo}
-                            onChange={(e) => handleCellChange(row.promotoraId, 'efectivo', Number(e.target.value), row.debeEntregar)}
+                          <DebesNumericInput
+                            value={row.efectivo}
+                            onCommit={(nextVal) => handleCellChange(row.promotoraId, 'efectivo', nextVal, row.debeEntregar)}
                             placeholder="0"
                             disabled={isRowDisabled(row)}
                             className="h-7 w-[70px] px-0.5 text-xs text-center mx-auto rounded-lg font-semibold tracking-tighter border focus-visible:ring-emerald-500 disabled:opacity-85"
@@ -1191,10 +1286,9 @@ export function DebesClientPage({
 
                         {/* Recuperado */}
                         <TableCell className="text-center py-2 px-1">
-                          <Input
-                            type="number"
-                            value={row.recuperado === 0 ? '' : row.recuperado}
-                            onChange={(e) => handleCellChange(row.promotoraId, 'recuperado', Number(e.target.value), row.debeEntregar)}
+                          <DebesNumericInput
+                            value={row.recuperado}
+                            onCommit={(nextVal) => handleCellChange(row.promotoraId, 'recuperado', nextVal, row.debeEntregar)}
                             placeholder="0"
                             disabled={isRowDisabled(row)}
                             className="h-7 w-[65px] px-0.5 text-xs text-center mx-auto rounded-lg font-semibold tracking-tighter border focus-visible:ring-blue-500 disabled:opacity-85"
@@ -1227,10 +1321,9 @@ export function DebesClientPage({
 
                         {/* Comisión */}
                         <TableCell className="text-center py-2 px-1">
-                          <Input
-                            type="number"
-                            value={row.comicion === 0 ? '' : row.comicion}
-                            onChange={(e) => handleCellChange(row.promotoraId, 'comicion', Number(e.target.value), row.debeEntregar)}
+                          <DebesNumericInput
+                            value={row.comicion}
+                            onCommit={(nextVal) => handleCellChange(row.promotoraId, 'comicion', nextVal, row.debeEntregar)}
                             placeholder="0"
                             disabled={isRowDisabled(row)}
                             className="h-7 w-[65px] px-0.5 text-xs text-center mx-auto rounded-lg font-semibold tracking-tighter border disabled:opacity-85"
@@ -1239,10 +1332,9 @@ export function DebesClientPage({
 
                         {/* Supervisión */}
                         <TableCell className="text-center py-2 px-1">
-                          <Input
-                            type="number"
-                            value={row.supervision === 0 ? '' : row.supervision}
-                            onChange={(e) => handleCellChange(row.promotoraId, 'supervision', Number(e.target.value), row.debeEntregar)}
+                          <DebesNumericInput
+                            value={row.supervision}
+                            onCommit={(nextVal) => handleCellChange(row.promotoraId, 'supervision', nextVal, row.debeEntregar)}
                             placeholder="0"
                             disabled={isRowDisabled(row)}
                             className="h-7 w-[65px] px-0.5 text-xs text-center mx-auto rounded-lg font-semibold tracking-tighter border disabled:opacity-85"
@@ -1251,10 +1343,9 @@ export function DebesClientPage({
 
                         {/* Adelanto Entrante */}
                         <TableCell className="text-center py-2 px-1">
-                          <Input
-                            type="number"
-                            value={row.adelEnt === 0 ? '' : row.adelEnt}
-                            onChange={(e) => handleCellChange(row.promotoraId, 'adelEnt', Number(e.target.value), row.debeEntregar)}
+                          <DebesNumericInput
+                            value={row.adelEnt}
+                            onCommit={(nextVal) => handleCellChange(row.promotoraId, 'adelEnt', nextVal, row.debeEntregar)}
                             placeholder="0"
                             disabled={isRowDisabled(row)}
                             className="h-7 w-[65px] px-0.5 text-xs text-center mx-auto rounded-lg font-semibold tracking-tighter border focus-visible:ring-indigo-500 disabled:opacity-85"
@@ -1263,10 +1354,9 @@ export function DebesClientPage({
 
                         {/* Adelanto Saliente */}
                         <TableCell className="text-center py-2 px-1">
-                          <Input
-                            type="number"
-                            value={row.adelSal === 0 ? '' : row.adelSal}
-                            onChange={(e) => handleCellChange(row.promotoraId, 'adelSal', Number(e.target.value), row.debeEntregar)}
+                          <DebesNumericInput
+                            value={row.adelSal}
+                            onCommit={(nextVal) => handleCellChange(row.promotoraId, 'adelSal', nextVal, row.debeEntregar)}
                             placeholder="0"
                             disabled={isRowDisabled(row)}
                             className="h-7 w-[65px] px-0.5 text-xs text-center mx-auto rounded-lg font-semibold tracking-tighter border focus-visible:ring-amber-500 disabled:opacity-85"

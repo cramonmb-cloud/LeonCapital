@@ -1,10 +1,10 @@
-import { getAppConfig } from '@/lib/firestore-data';
+import { getCachedAppConfig } from '@/lib/server-cache';
 import { Logo } from '@/components/logo';
 import { LoginForm } from './login-form';
 import { FloatingDollars } from './floating-dollars';
 
 export default async function LoginPage() {
-  const config = await getAppConfig();
+  const config = await getCachedAppConfig();
   const logoUrl = config?.logoUrl;
   const appName = config?.appName || 'CrediControl';
   const coverImageUrl = config?.loginCoverUrl;

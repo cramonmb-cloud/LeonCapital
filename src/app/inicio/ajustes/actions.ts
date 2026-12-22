@@ -2,7 +2,8 @@
 
 import { db } from '@/lib/firebase';
 import { collection, getDocs, writeBatch, doc, getDoc, addDoc, deleteDoc, setDoc, increment, Timestamp, updateDoc, query, where } from 'firebase/firestore';
-import { revalidatePath } from 'next/cache';
+import { revalidatePath, revalidateTag } from 'next/cache';
+import { CACHE_TAG_METADATA, CACHE_TAG_CLIENTS } from '@/lib/server-cache';
 import type { Plaza, Localidad, Promotora, AppUser, AppConfig, Loan, LoanPlan, Client, WalletTransaction, WhatsAppTemplates } from '@/lib/types';
 import { getCurrentLoanWeekNumber, parseLocalDate } from '@/lib/utils';
 
@@ -15,11 +16,15 @@ async function deleteCollection(collectionPath: string) {
     if (snapshot.empty) {
         return;
     }
-    const batch = writeBatch(db);
-    snapshot.docs.forEach(doc => {
-        batch.delete(doc.ref);
-    });
-    await batch.commit();
+    const CHUNK_SIZE = 400;
+    for (let i = 0; i < snapshot.docs.length; i += CHUNK_SIZE) {
+        const chunk = snapshot.docs.slice(i, i + CHUNK_SIZE);
+        const batch = writeBatch(db);
+        chunk.forEach(d => {
+            batch.delete(d.ref);
+        });
+        await batch.commit();
+    }
 }
 
 
@@ -41,6 +46,8 @@ export async function deleteAllDataAction() {
         batch.set(walletRef, { balance: 0 });
         await batch.commit();
 
+        revalidateTag(CACHE_TAG_METADATA);
+        revalidateTag(CACHE_TAG_CLIENTS);
         revalidatePath('/inicio');
         revalidatePath('/inicio/bitacora');
         revalidatePath('/inicio/clientes');
@@ -173,7 +180,11 @@ export async function accumulateAllSystemPaymentsAction(userId?: string, onlyPri
             await batch.commit();
         }
 
-        revalidatePath('/inicio', 'layout');
+        revalidateTag(CACHE_TAG_METADATA);
+        revalidatePath('/inicio');
+        revalidatePath('/inicio/prestamos');
+        revalidatePath('/inicio/pendientes');
+        revalidatePath('/inicio/cartera-vencida');
         
         return { 
             success: true, 
@@ -216,6 +227,7 @@ export async function savePlazaAction(name: string, highlight?: boolean, id?: st
         } else {
             await addDoc(collection(db, 'plazas'), data);
         }
+        revalidateTag(CACHE_TAG_METADATA);
         revalidatePath('/inicio/ajustes');
         return { success: true, message: id ? 'Plaza actualizada con éxito.' : 'Plaza guardada con éxito.' };
     } catch (error: any) {
@@ -226,6 +238,7 @@ export async function savePlazaAction(name: string, highlight?: boolean, id?: st
 export async function deletePlazaAction(id: string) {
     try {
         await deleteDoc(doc(db, 'plazas', id));
+        revalidateTag(CACHE_TAG_METADATA);
         revalidatePath('/inicio/ajustes');
         return { success: true, message: 'Plaza eliminada con éxito.' };
     } catch (error: any) {
@@ -241,6 +254,7 @@ export async function saveLocalidadAction(data: Omit<Localidad, 'id'>, id?: stri
         } else {
             await addDoc(collection(db, 'localidades'), data);
         }
+        revalidateTag(CACHE_TAG_METADATA);
         revalidatePath('/inicio/ajustes');
         return { success: true, message: id ? 'Localidad actualizada con éxito.' : 'Localidad guardada con éxito.' };
     } catch (error: any) {
@@ -251,6 +265,7 @@ export async function saveLocalidadAction(data: Omit<Localidad, 'id'>, id?: stri
 export async function deleteLocalidadAction(id: string) {
     try {
         await deleteDoc(doc(db, 'localidades', id));
+        revalidateTag(CACHE_TAG_METADATA);
         revalidatePath('/inicio/ajustes');
         return { success: true, message: 'Localidad eliminada con éxito.' };
     } catch (error: any) {
@@ -293,6 +308,7 @@ export async function savePromotoraAction(data: Omit<Promotora, 'id'>, id?: stri
             }
         }
 
+        revalidateTag(CACHE_TAG_METADATA);
         revalidatePath('/inicio/ajustes');
         revalidatePath('/inicio/personal');
         return { success: true, message: id ? 'Promotora actualizada con éxito.' : 'Promotora guardada con éxito.' };
@@ -311,6 +327,7 @@ export async function deletePromotoraAction(id: string) {
             await setDoc(doc(db, 'personal', d.id), { promotoraId: '' }, { merge: true });
         }
 
+        revalidateTag(CACHE_TAG_METADATA);
         revalidatePath('/inicio/ajustes');
         revalidatePath('/inicio/personal');
         return { success: true, message: 'Promotora eliminada con éxito.' };
@@ -350,6 +367,7 @@ export async function saveLogoAction(
             imgbbApiKey: imgbbApiKey || '',
             ...sizes
         }, { merge: true });
+        revalidateTag(CACHE_TAG_METADATA);
         revalidatePath('/inicio', 'layout');
         revalidatePath('/login');
         return { success: true, message: 'Identidad visual y logotipo actualizados con éxito.' };
@@ -362,6 +380,7 @@ export async function saveAppNameAction(appName: string) {
     try {
         const configRef = doc(db, 'config', 'main');
         await setDoc(configRef, { appName }, { merge: true });
+        revalidateTag(CACHE_TAG_METADATA);
         revalidatePath('/inicio', 'layout');
         return { success: true, message: 'Nombre de la aplicación actualizado con éxito.' };
     } catch (error: any) {
@@ -377,7 +396,8 @@ export async function saveGuarantorLimitAction(limit: number, authCode: string) 
             guarantorAuthCode: authCode,
             guarantorAuthCodeUpdatedAt: new Date().toISOString()
         }, { merge: true });
-        revalidatePath('/inicio', 'layout');
+        revalidateTag(CACHE_TAG_METADATA);
+        revalidatePath('/inicio/ajustes');
         return { success: true, message: 'Configuración de límite y clave de aval guardados con éxito.' };
     } catch (error: any) {
         return { success: false, message: `Error al guardar la configuración de avales: ${error.message}` };
@@ -394,7 +414,8 @@ export async function saveExtraWeekThresholdAction(threshold: number) {
         await setDoc(configRef, { 
             extraWeekMissedThreshold: Math.floor(val)
         }, { merge: true });
-        revalidatePath('/inicio', 'layout');
+        revalidateTag(CACHE_TAG_METADATA);
+        revalidatePath('/inicio/ajustes');
         return { 
             success: true, 
             message: `Regla actualizada: La semana extra se habilitará a partir de ${Math.floor(val)} fallo${Math.floor(val) === 1 ? '' : 's'}.` 
@@ -424,7 +445,7 @@ export async function getOrRotateGuarantorAuthCodeAction(): Promise<{ code: stri
                 guarantorAuthCode: newCode,
                 guarantorAuthCodeUpdatedAt: newUpdatedAt
             }, { merge: true });
-            revalidatePath('/inicio', 'layout');
+            revalidateTag(CACHE_TAG_METADATA);
             return { code: newCode, updatedAt: newUpdatedAt, rotated: true };
         }
 
@@ -444,7 +465,8 @@ export async function rotateGuarantorAuthCodeNowAction(): Promise<{ success: boo
             guarantorAuthCode: newCode,
             guarantorAuthCodeUpdatedAt: newUpdatedAt
         }, { merge: true });
-        revalidatePath('/inicio', 'layout');
+        revalidateTag(CACHE_TAG_METADATA);
+        revalidatePath('/inicio/ajustes');
         return { success: true, code: newCode, message: `Nueva clave de autorización generada: ${newCode}` };
     } catch (error: any) {
         return { success: false, message: `Error al generar la clave: ${error.message}` };
@@ -455,7 +477,8 @@ export async function saveWhatsAppTemplateAction(template: string) {
     try {
         const configRef = doc(db, 'config', 'main');
         await setDoc(configRef, { whatsappTemplate: template }, { merge: true });
-        revalidatePath('/inicio', 'layout');
+        revalidateTag(CACHE_TAG_METADATA);
+        revalidatePath('/inicio/ajustes');
         return { success: true, message: 'Plantilla de WhatsApp guardada con éxito.' };
     } catch (error: any) {
         return { success: false, message: `Error al guardar la plantilla: ${error.message}` };
@@ -471,7 +494,8 @@ export async function savePlazaWhatsAppTemplatesAction(plazaId: string, template
                 [plazaId]: templates 
             } 
         }, { merge: true });
-        revalidatePath('/inicio', 'layout');
+        revalidateTag(CACHE_TAG_METADATA);
+        revalidatePath('/inicio/ajustes');
         return { success: true, message: 'Plantillas de la plaza actualizadas correctamente.' };
     } catch (error: any) {
         return { success: false, message: `Error al guardar plantillas por plaza: ${error.message}` };
@@ -487,7 +511,12 @@ export async function migrateLocalidadAction(localidadId: string, targetPlazaId:
         const localidadRef = doc(db, 'localidades', localidadId);
         await updateDoc(localidadRef, { plazaId: targetPlazaId });
         
-        revalidatePath('/inicio', 'layout');
+        revalidateTag(CACHE_TAG_METADATA);
+        revalidatePath('/inicio/ajustes');
+        revalidatePath('/inicio/debes');
+        revalidatePath('/inicio/precaptura');
+        revalidatePath('/inicio/cierre-semanal');
+        revalidatePath('/inicio/resumen');
         
         return { 
             success: true, 
@@ -579,7 +608,10 @@ export async function revertExtraWeekPaymentsAction() {
             await batch.commit();
         }
 
-        revalidatePath('/inicio', 'layout');
+        revalidateTag(CACHE_TAG_METADATA);
+        revalidatePath('/inicio/ajustes');
+        revalidatePath('/inicio/pendientes');
+        revalidatePath('/inicio/cartera-vencida');
 
         return { 
             success: true, 
@@ -658,6 +690,8 @@ export async function importBackupAction(backupData: any) {
             await batch.commit();
         }
 
+        revalidateTag(CACHE_TAG_METADATA);
+        revalidateTag(CACHE_TAG_CLIENTS);
         revalidatePath('/inicio', 'layout');
 
         return { success: true, message: 'El respaldo ha sido restaurado exitosamente.' };
@@ -761,7 +795,9 @@ export async function syncWithSupervisorAppAction(
             await batch.commit();
         }
 
-        revalidatePath('/inicio', 'layout');
+        revalidateTag(CACHE_TAG_CLIENTS);
+        revalidatePath('/inicio/prestamos');
+        revalidatePath('/inicio/clientes');
 
         return { 
             success: true, 
@@ -781,6 +817,7 @@ export async function saveMenuConfigAction(
     try {
         const configRef = doc(db, 'config', 'main');
         await setDoc(configRef, { menuConfig, menuOrder: menuOrder || null }, { merge: true });
+        revalidateTag(CACHE_TAG_METADATA);
         revalidatePath('/inicio', 'layout');
         return { success: true, message: 'Distribución del menú guardada con éxito.' };
     } catch (error: any) {
@@ -796,6 +833,7 @@ export async function saveMenuColorsAction(operacionColor: string, administracio
             administracionColor,
             ...(gestionColor ? { gestionColor } : {})
         }, { merge: true });
+        revalidateTag(CACHE_TAG_METADATA);
         revalidatePath('/inicio', 'layout');
         return { success: true, message: 'Colores de los menús guardados con éxito.' };
     } catch (error: any) {
@@ -807,8 +845,9 @@ export async function saveStaffTypesAction(staffTypes: string[]) {
     try {
         const configRef = doc(db, 'config', 'main');
         await setDoc(configRef, { staffTypes }, { merge: true });
-        revalidatePath('/inicio', 'layout');
+        revalidateTag(CACHE_TAG_METADATA);
         revalidatePath('/inicio/ajustes');
+        revalidatePath('/inicio/personal');
         return { success: true, message: 'Tipos de personal guardados con éxito.' };
     } catch (error: any) {
         return { success: false, message: `Error al guardar los tipos de personal: ${error.message}` };
@@ -819,7 +858,8 @@ export async function saveImprentaUrlAction(imprentaIframeUrl: string) {
     try {
         const configRef = doc(db, 'config', 'main');
         await setDoc(configRef, { imprentaIframeUrl }, { merge: true });
-        revalidatePath('/inicio', 'layout');
+        revalidateTag(CACHE_TAG_METADATA);
+        revalidatePath('/inicio/ajustes');
         revalidatePath('/inicio/imprenta');
         return { success: true, message: 'URL del iframe de Imprenta guardada con éxito.' };
     } catch (error: any) {
@@ -837,15 +877,8 @@ export async function saveImprentaUrlAction(imprentaIframeUrl: string) {
  */
 export async function mergeDuplicateClientsAction() {
     try {
-        const [clientsSnap, loansSnap, transactionsSnap] = await Promise.all([
-            getDocs(collection(db, 'clients')),
-            getDocs(collection(db, 'loans')),
-            getDocs(collection(db, 'walletTransactions'))
-        ]);
-
+        const clientsSnap = await getDocs(collection(db, 'clients'));
         const clients = clientsSnap.docs.map(doc => ({ id: doc.id, ...doc.data() } as Client));
-        const loans = loansSnap.docs.map(doc => ({ id: doc.id, ...doc.data() } as Loan));
-        const transactions = transactionsSnap.docs.map(doc => ({ id: doc.id, ...doc.data() } as WalletTransaction));
 
         // Group clients by normalized name
         const groups: Record<string, Client[]> = {};
@@ -858,21 +891,19 @@ export async function mergeDuplicateClientsAction() {
             groups[normalizedName].push(client);
         });
 
-        let mergeCount = 0;
-        let clientsDeleted = 0;
-        let loansUpdated = 0;
-        let transactionsUpdated = 0;
+        const duplicateGroups = Object.values(groups).filter(g => g.length > 1);
+        if (duplicateGroups.length === 0) {
+            return {
+                success: true,
+                message: 'No se encontraron clientes duplicados para unificar.',
+            };
+        }
 
-        let batch = writeBatch(db);
-        let batchCount = 0;
+        const dupIdsList: string[] = [];
+        const dupToPrimaryMap = new Map<string, string>();
+        const duplicateDocsByGroup: Array<{ primaryClient: Client; duplicateClients: Client[] }> = [];
 
-        for (const [name, group] of Object.entries(groups)) {
-            if (group.length <= 1) continue;
-
-            mergeCount++;
-            
-            // Choose the primary client
-            // Rule: choose the one with the most complete contact/address info, or simply the first/oldest
+        for (const group of duplicateGroups) {
             const primaryClient = group.reduce((prev, curr) => {
                 const prevScore = (prev.street ? 1 : 0) + (prev.phone ? 1 : 0) + (prev.neighborhood ? 1 : 0) + (prev.endorsement ? 1 : 0);
                 const currScore = (curr.street ? 1 : 0) + (curr.phone ? 1 : 0) + (curr.neighborhood ? 1 : 0) + (curr.endorsement ? 1 : 0);
@@ -880,8 +911,52 @@ export async function mergeDuplicateClientsAction() {
             }, group[0]);
 
             const duplicateClients = group.filter(c => c.id !== primaryClient.id);
+            duplicateClients.forEach(d => {
+                dupIdsList.push(d.id);
+                dupToPrimaryMap.set(d.id, primaryClient.id);
+            });
+            duplicateDocsByGroup.push({ primaryClient, duplicateClients });
+        }
 
-            // Merge details into primaryClient (if duplicates have details primary doesn't have)
+        // Fetch ONLY loans and walletTransactions belonging to duplicate client IDs
+        const FIRESTORE_IN_LIMIT = 30;
+        const loansToUpdate: Array<{ id: string; primaryClientId: string }> = [];
+        const txToUpdate: Array<{ id: string; primaryClientId: string }> = [];
+
+        for (let i = 0; i < dupIdsList.length; i += FIRESTORE_IN_LIMIT) {
+            const chunk = dupIdsList.slice(i, i + FIRESTORE_IN_LIMIT);
+            const [lSnap, tSnap] = await Promise.all([
+                getDocs(query(collection(db, 'loans'), where('clientId', 'in', chunk))),
+                getDocs(query(collection(db, 'walletTransactions'), where('clientId', 'in', chunk))),
+            ]);
+            lSnap.docs.forEach(d => {
+                const cid = (d.data() as Loan).clientId;
+                const primaryId = dupToPrimaryMap.get(cid);
+                if (primaryId) loansToUpdate.push({ id: d.id, primaryClientId: primaryId });
+            });
+            tSnap.docs.forEach(d => {
+                const cid = (d.data() as WalletTransaction).clientId;
+                const primaryId = cid ? dupToPrimaryMap.get(cid) : undefined;
+                if (primaryId) txToUpdate.push({ id: d.id, primaryClientId: primaryId });
+            });
+        }
+
+        const mergeCount = duplicateDocsByGroup.length;
+        let clientsDeleted = 0;
+        let loansUpdated = 0;
+        let transactionsUpdated = 0;
+
+        let batch = writeBatch(db);
+        let batchCount = 0;
+        const flushIfNeeded = async () => {
+            if (batchCount >= 400) {
+                await batch.commit();
+                batch = writeBatch(db);
+                batchCount = 0;
+            }
+        };
+
+        for (const { primaryClient, duplicateClients } of duplicateDocsByGroup) {
             const updatedPrimaryData = { ...primaryClient };
             duplicateClients.forEach(dup => {
                 if (!updatedPrimaryData.street && dup.street) updatedPrimaryData.street = dup.street;
@@ -893,52 +968,38 @@ export async function mergeDuplicateClientsAction() {
                 if (!updatedPrimaryData.endorsement && dup.endorsement) updatedPrimaryData.endorsement = dup.endorsement;
             });
 
-            // Update primary client in firestore
-            const primaryRef = doc(db, 'clients', primaryClient.id);
             const { id, ...saveData } = updatedPrimaryData;
-            batch.update(primaryRef, saveData);
+            batch.update(doc(db, 'clients', primaryClient.id), saveData);
             batchCount++;
+            await flushIfNeeded();
 
-            // Gather duplicate client IDs
-            const dupIds = duplicateClients.map(c => c.id);
-
-            // Update associated loans to use the primaryClient ID
-            const loansToUpdate = loans.filter(l => dupIds.includes(l.clientId));
-            loansToUpdate.forEach(loan => {
-                const loanRef = doc(db, 'loans', loan.id);
-                batch.update(loanRef, { clientId: primaryClient.id });
-                loansUpdated++;
-                batchCount++;
-            });
-
-            // Update associated wallet transactions to use the primaryClient ID
-            const transactionsToUpdate = transactions.filter(t => t.clientId && dupIds.includes(t.clientId));
-            transactionsToUpdate.forEach(tx => {
-                const txRef = doc(db, 'walletTransactions', tx.id);
-                batch.update(txRef, { clientId: primaryClient.id });
-                transactionsUpdated++;
-                batchCount++;
-            });
-
-            // Delete duplicate clients
-            duplicateClients.forEach(dup => {
-                const dupRef = doc(db, 'clients', dup.id);
-                batch.delete(dupRef);
+            for (const dup of duplicateClients) {
+                batch.delete(doc(db, 'clients', dup.id));
                 clientsDeleted++;
                 batchCount++;
-            });
-
-            if (batchCount >= 400) {
-                await batch.commit();
-                batch = writeBatch(db);
-                batchCount = 0;
+                await flushIfNeeded();
             }
+        }
+
+        for (const item of loansToUpdate) {
+            batch.update(doc(db, 'loans', item.id), { clientId: item.primaryClientId });
+            loansUpdated++;
+            batchCount++;
+            await flushIfNeeded();
+        }
+
+        for (const item of txToUpdate) {
+            batch.update(doc(db, 'walletTransactions', item.id), { clientId: item.primaryClientId });
+            transactionsUpdated++;
+            batchCount++;
+            await flushIfNeeded();
         }
 
         if (batchCount > 0) {
             await batch.commit();
         }
 
+        revalidateTag(CACHE_TAG_CLIENTS);
         revalidatePath('/inicio/clientes');
         revalidatePath('/inicio/prestamos');
         revalidatePath('/inicio/ajustes');

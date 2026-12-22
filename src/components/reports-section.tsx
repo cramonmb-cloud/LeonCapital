@@ -7,10 +7,9 @@ import { Button } from '@/components/ui/button';
 import { DatePicker } from '@/components/ui/date-picker';
 import { FileDown, FileSpreadsheet, Loader2, Info, Landmark, AlertCircle, FileText, CheckCircle, FileBarChart2, X } from 'lucide-react';
 import type { Loan, Client, LoanPlan, Plaza, Localidad, Promotora, AppConfig } from '@/lib/types';
-import * as XLSX from 'xlsx';
-import jsPDF from 'jspdf';
-import 'jspdf-autotable';
+import type jsPDF from 'jspdf';
 import type { UserOptions } from 'jspdf-autotable';
+import { loadJsPDF, loadXLSX } from '@/lib/export-utils';
 import { useToast } from '@/hooks/use-toast';
 import type { DateRange } from 'react-day-picker';
 import { getCurrentLoanWeekNumber, getExtraWeekThreshold, doesLoanHavePenalty, isWeekMissedOrRecovered, parseEndorsement } from '@/lib/utils';
@@ -410,7 +409,7 @@ export function ReportsSection({ loans, clients, loanPlans, plazas, localidades,
     return { count, totalColocado, totalSaldo };
   }, [reportData, reportType]);
 
-  const handleExportExcel = () => {
+  const handleExportExcel = async () => {
     if (reportData.length === 0) {
       toast({
         variant: 'destructive',
@@ -422,6 +421,7 @@ export function ReportsSection({ loans, clients, loanPlans, plazas, localidades,
     setIsExportingExcel(true);
 
     try {
+      const XLSX = await loadXLSX();
       let dataToExport: any[] = [];
       let sheetName = 'Informe';
 
@@ -525,7 +525,7 @@ export function ReportsSection({ loans, clients, loanPlans, plazas, localidades,
     }
   };
 
-  const handleExportPDF = () => {
+  const handleExportPDF = async () => {
     if (reportData.length === 0) {
       toast({
         variant: 'destructive',
@@ -537,8 +537,9 @@ export function ReportsSection({ loans, clients, loanPlans, plazas, localidades,
     setIsExportingPDF(true);
 
     try {
+      const JsPDFCtor = await loadJsPDF();
       // Tamaño Oficio (Legal: 8.5" x 14") en orientación horizontal (1008 pt x 612 pt)
-      const doc = new jsPDF({ orientation: 'landscape', unit: 'pt', format: 'legal' }) as jsPDFWithAutoTable;
+      const doc = new JsPDFCtor({ orientation: 'landscape', unit: 'pt', format: 'legal' }) as jsPDFWithAutoTable;
       const pageWidth = doc.internal.pageSize.getWidth();
       const pageHeight = doc.internal.pageSize.getHeight();
       const marginX = 24;

@@ -1,7 +1,7 @@
 import { AvisosClientPage } from '@/components/avisos-client-page';
-import { getAppConfig } from '@/lib/firestore-data';
+import { getCachedAppConfig } from '@/lib/server-cache';
 
 export default async function AvisosPage() {
-  const config = await getAppConfig();
+  const config = await getCachedAppConfig();
   return <AvisosClientPage imgbbApiKey={config?.imgbbApiKey} />;
 }

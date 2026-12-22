@@ -2,7 +2,8 @@
 
 import { db } from '@/lib/firebase';
 import { collection, doc, addDoc, setDoc, deleteDoc, getDocs, query, where } from 'firebase/firestore';
-import { revalidatePath } from 'next/cache';
+import { revalidatePath, revalidateTag } from 'next/cache';
+import { CACHE_TAG_METADATA } from '@/lib/server-cache';
 import type { Personal } from '@/lib/types';
 
 export async function savePersonalAction(data: Omit<Personal, 'id' | 'createdAt'>, id?: string) {
@@ -43,6 +44,7 @@ export async function savePersonalAction(data: Omit<Personal, 'id' | 'createdAt'
             }
         }
 
+        revalidateTag(CACHE_TAG_METADATA);
         revalidatePath('/inicio/personal');
         revalidatePath('/inicio/ajustes');
         return { success: true, message: id ? 'Ficha de personal actualizada con éxito.' : 'Personal registrado con éxito.' };
@@ -62,6 +64,7 @@ export async function deletePersonalAction(id: string) {
             await setDoc(doc(db, 'promotoras', d.id), { personalId: '' }, { merge: true });
         }
 
+        revalidateTag(CACHE_TAG_METADATA);
         revalidatePath('/inicio/personal');
         revalidatePath('/inicio/ajustes');
         return { success: true, message: 'Ficha de personal eliminada con éxito.' };

@@ -3,8 +3,9 @@
 import type { Client, Loan, LoanPlan, AppUser, Payment, AppConfig, PromotoraSettlement, Precaptura, Promotora, Localidad, WeeklyClosure } from '@/lib/types';
 import { collection, doc, addDoc, serverTimestamp, updateDoc, runTransaction, increment, writeBatch, getDoc, getDocs, query, where, deleteDoc, Timestamp } from 'firebase/firestore';
 import { db } from '@/lib/firebase';
-import { revalidatePath } from 'next/cache';
+import { revalidatePath, revalidateTag } from 'next/cache';
 import { getLoanPlan, getClient, getLoan, getAppConfig } from '@/lib/firestore-data';
+import { CACHE_TAG_CLIENTS, CACHE_TAG_CLOSURES, getCachedClients } from '@/lib/server-cache';
 import { getSaturdayOfWeek, getMexicoNow, getCurrentLoanWeekNumber, parseLocalDate, getExtraWeekThreshold, doesLoanHavePenalty, getPaymentCollectionDate } from '@/lib/utils';
 import { computePromotoraWeekMetrics, getPreviousSaturdayStr } from '@/lib/settlement-calculator';
 import {
@@ -18,6 +19,10 @@ import {
     getWeekSaturdayDate,
     toWeekStr,
 } from '@/lib/closure-utils';
+
+// Identificador positivo fuera de rango normal para consolidar excedentes de adelanto
+// evitando que `weekNumber <= 0` caiga en el respaldo por fecha de pago regular.
+const OVERFLOW_WEEK_NUMBER = 999;
 
 async function resolveActiveWeekForLoanId(loanId: string) {
     const loanSnap = await getDoc(doc(db, 'loans', loanId));
@@ -69,6 +74,8 @@ export async function createLoanAction(input: CreateLoanInput) {
         const saturday = activeWeekInfo.activeWeekDate;
 
         let clientId = input.client.id;
+        let cachedClientsList: Client[] | null = null;
+        let clientsMutated = false;
 
         if (!clientId) {
             const clientNameNormalized = input.client.name.trim().toUpperCase();
@@ -78,23 +85,20 @@ export async function createLoanAction(input: CreateLoanInput) {
             const q = query(clientsRef, where('name', '==', clientNameNormalized));
             const querySnapshot = await getDocs(q);
             
-            let matchedClientDoc = null;
+            let matchedClientDocId: string | null = null;
             if (!querySnapshot.empty) {
-                matchedClientDoc = querySnapshot.docs[0];
+                matchedClientDocId = querySnapshot.docs[0].id;
             } else {
-                // Robust check for trailing/leading space differences in the database
-                const allClientsSnap = await getDocs(clientsRef);
-                const matchedDoc = allClientsSnap.docs.find(doc => {
-                    const dbName = (doc.data().name || '').trim().toUpperCase();
-                    return dbName === clientNameNormalized;
-                });
-                if (matchedDoc) {
-                    matchedClientDoc = matchedDoc;
+                // Use cached clients directory for trailing/leading space fallback
+                cachedClientsList = await getCachedClients();
+                const matchedClient = cachedClientsList.find(c => (c.name || '').trim().toUpperCase() === clientNameNormalized);
+                if (matchedClient) {
+                    matchedClientDocId = matchedClient.id;
                 }
             }
 
-            if (matchedClientDoc) {
-                clientId = matchedClientDoc.id;
+            if (matchedClientDocId) {
+                clientId = matchedClientDocId;
                 // Synchronize the existing client information
                 const clientRef = doc(db, 'clients', clientId);
                 const { id, ...updateData } = input.client;
@@ -102,6 +106,7 @@ export async function createLoanAction(input: CreateLoanInput) {
                     ...updateData,
                     name: clientNameNormalized
                 });
+                clientsMutated = true;
             } else {
                 const newClientData = {
                     ...input.client,
@@ -110,15 +115,15 @@ export async function createLoanAction(input: CreateLoanInput) {
                 };
                 const docRef = await addDoc(collection(db, 'clients'), newClientData);
                 clientId = docRef.id;
+                clientsMutated = true;
             }
         } else {
             // Sincronizar la información del cliente
             const clientRef = doc(db, 'clients', clientId);
             const { id, ...updateData } = input.client;
             await updateDoc(clientRef, updateData);
+            clientsMutated = true;
         }
-
-        // Se permite la renovación de crédito aunque el cliente cuente con préstamos activos o vencidos.
 
         // Sincronizar datos del aval con otros clientes que compartan el mismo aval
         if (input.client.endorsement) {
@@ -127,21 +132,22 @@ export async function createLoanAction(input: CreateLoanInput) {
             const newEndorsementName = newEndorsementMatch ? newEndorsementMatch[1].trim().toUpperCase() : newEndorsement.trim().toUpperCase();
             
             if (newEndorsementName) {
-                const clientsSnap = await getDocs(collection(db, 'clients'));
+                if (!cachedClientsList) {
+                    cachedClientsList = await getCachedClients();
+                }
                 const batch = writeBatch(db);
                 let hasUpdates = false;
                 
-                clientsSnap.docs.forEach(clientDoc => {
-                    if (clientDoc.id === clientId) return;
+                cachedClientsList.forEach(clientData => {
+                    if (clientData.id === clientId) return;
                     
-                    const clientData = clientDoc.data();
                     const existingEndorsement = clientData.endorsement;
                     if (existingEndorsement) {
                         const existingMatch = existingEndorsement.match(/(.*) \((.*)\)/);
                         const existingName = existingMatch ? existingMatch[1].trim().toUpperCase() : existingEndorsement.trim().toUpperCase();
                         
                         if (existingName === newEndorsementName && existingEndorsement !== newEndorsement) {
-                            batch.update(clientDoc.ref, { endorsement: newEndorsement });
+                            batch.update(doc(db, 'clients', clientData.id), { endorsement: newEndorsement });
                             hasUpdates = true;
                         }
                     }
@@ -149,8 +155,13 @@ export async function createLoanAction(input: CreateLoanInput) {
                 
                 if (hasUpdates) {
                     await batch.commit();
+                    clientsMutated = true;
                 }
             }
+        }
+
+        if (clientsMutated) {
+            revalidateTag(CACHE_TAG_CLIENTS);
         }
 
         const newLoan = {
@@ -482,46 +493,62 @@ export async function registerPaymentAction(loanId: string, paymentStartDate: Da
                     const willHavePenalty = doesLoanHavePenalty({ ...loan, payments: tempPaymentsForPenalty }, baseTerm, weeklyPayment, penaltyThreshold);
                     const maxAllowedWeek = baseTerm + (willHavePenalty ? 1 : 0);
 
-                    while (remaining > 0) {
-                        const existingNext = updatedPaymentsMap.get(nextWeek)?.amount || 0;
-                        const neededNext = Math.max(0, weeklyPayment - existingNext);
-                        
-                        if (neededNext <= 0) {
-                            nextWeek++;
-                            if (nextWeek > maxAllowedWeek + 5) break;
-                            continue;
-                        }
+                    if (weeklyPayment > 0) {
+                        while (remaining > 0 && nextWeek <= maxAllowedWeek) {
+                            const existingNext = updatedPaymentsMap.get(nextWeek)?.amount || 0;
+                            const neededNext = Math.max(0, weeklyPayment - existingNext);
+                            
+                            if (neededNext <= 0) {
+                                nextWeek++;
+                                continue;
+                            }
 
-                        const isAdv = nextWeek > currentLoanWeek;
-                        if (remaining >= neededNext) {
-                            updatedPaymentsMap.set(nextWeek, { 
-                                amount: weeklyPayment, 
-                                isRecovered: false,
-                                isAdvance: isAdv,
-                                isAccumulated: true,
-                                paymentType: isAdv ? 'adelanto_entrante' : 'regular',
-                                registeredWeekDate: isAdv ? paymentWeekDateStr : undefined
-                            });
-                            remaining -= neededNext;
-                            nextWeek++;
-                        } else {
-                            updatedPaymentsMap.set(nextWeek, { 
-                                amount: existingNext + remaining, 
-                                isRecovered: false,
-                                isAdvance: isAdv,
-                                isAccumulated: true,
-                                paymentType: isAdv ? 'adelanto_entrante' : 'regular',
-                                registeredWeekDate: isAdv ? paymentWeekDateStr : undefined
-                            });
-                            remaining = 0;
+                            const isAdv = nextWeek > currentLoanWeek;
+                            if (remaining >= neededNext) {
+                                updatedPaymentsMap.set(nextWeek, { 
+                                    amount: weeklyPayment, 
+                                    isRecovered: false,
+                                    isAdvance: isAdv,
+                                    isAccumulated: true,
+                                    paymentType: isAdv ? 'adelanto_entrante' : 'regular',
+                                    registeredWeekDate: isAdv ? paymentWeekDateStr : undefined
+                                });
+                                remaining -= neededNext;
+                                nextWeek++;
+                            } else {
+                                updatedPaymentsMap.set(nextWeek, { 
+                                    amount: existingNext + remaining, 
+                                    isRecovered: false,
+                                    isAdvance: isAdv,
+                                    isAccumulated: true,
+                                    paymentType: isAdv ? 'adelanto_entrante' : 'regular',
+                                    registeredWeekDate: isAdv ? paymentWeekDateStr : undefined
+                                });
+                                remaining = 0;
+                            }
                         }
+                    }
+
+                    if (remaining > 0) {
+                        const existingOverflow = updatedPaymentsMap.get(OVERFLOW_WEEK_NUMBER)?.amount || 0;
+                        updatedPaymentsMap.set(OVERFLOW_WEEK_NUMBER, {
+                            amount: existingOverflow + remaining,
+                            isRecovered: false,
+                            isAdvance: true,
+                            isAccumulated: true,
+                            paymentType: 'adelanto_entrante',
+                            registeredWeekDate: paymentWeekDateStr,
+                        });
+                        remaining = 0;
                     }
                 }
 
                 // Convertir el mapa de regreso al arreglo de pagos
                 updatedPaymentsMap.forEach((val, wk) => {
                     const existingP = currentPayments.find(p => p.weekNumber === wk);
-                    const weekSat = new Date(loanStartSat.getTime() + (wk * 7 * 24 * 3600 * 1000));
+                    const weekSat = wk === OVERFLOW_WEEK_NUMBER
+                        ? (paymentWeekDateStr ? parseLocalDate(paymentWeekDateStr) : new Date())
+                        : new Date(loanStartSat.getTime() + (wk * 7 * 24 * 3600 * 1000));
                     const weekSatIso = weekSat.toISOString();
                     const paymentDate = existingP?.date || val.date || weekSatIso;
 
@@ -625,7 +652,12 @@ export async function registerPaymentAction(loanId: string, paymentStartDate: Da
             });
         }
 
-        revalidatePath('/inicio', 'layout');
+        revalidatePath('/inicio/prestamos');
+        revalidatePath('/inicio/pendientes');
+        revalidatePath('/inicio/cartera-vencida');
+        revalidatePath('/inicio/clientes');
+        revalidatePath(`/inicio/clientes/${loanId}`);
+        revalidatePath('/inicio/bitacora');
         
         return { success: true, message: amountPaid < 0 ? 'Pago eliminado con éxito.' : 'Pago registrado con éxito.' };
 
@@ -814,15 +846,16 @@ export async function manualAdjustPaymentAction(
             await syncPromotoraSettlementsFromWeek(adjustedPromotoraId, targetWeekDateStr);
         }
 
-        revalidatePath('/inicio', 'layout');
         revalidatePath('/inicio/clientes');
-        revalidatePath('/inicio/clientes/[id]', 'page');
+        revalidatePath(`/inicio/clientes/${loanId}`);
         revalidatePath('/inicio/prestamos');
         revalidatePath('/inicio/consultar-cliente');
         revalidatePath('/inicio/debes');
         revalidatePath('/inicio/resumen');
         revalidatePath('/inicio/cierre-semanal');
         revalidatePath('/inicio/precaptura');
+        revalidatePath('/inicio/pendientes');
+        revalidatePath('/inicio/cartera-vencida');
         
         return { 
             success: true, 
@@ -911,8 +944,9 @@ export async function removeExtraWeekPenaltyAction(
             }));
         });
 
-        revalidatePath('/inicio', 'layout');
-        revalidatePath('/inicio/clientes', 'layout');
+        revalidatePath('/inicio/clientes');
+        revalidatePath(`/inicio/clientes/${loanId}`);
+        revalidatePath('/inicio/prestamos');
         revalidatePath('/inicio/debes');
         revalidatePath('/inicio/resumen');
         revalidatePath('/inicio/cierre-semanal');
@@ -996,8 +1030,9 @@ export async function restoreExtraWeekPenaltyAction(
             }));
         });
 
-        revalidatePath('/inicio', 'layout');
-        revalidatePath('/inicio/clientes', 'layout');
+        revalidatePath('/inicio/clientes');
+        revalidatePath(`/inicio/clientes/${loanId}`);
+        revalidatePath('/inicio/prestamos');
         revalidatePath('/inicio/debes');
         revalidatePath('/inicio/resumen');
         revalidatePath('/inicio/cierre-semanal');
@@ -1176,33 +1211,43 @@ export async function syncPromotoraSettlementsFromWeek(promotoraId: string, from
                 if (pClosure) {
                     const locsSnap = await getDocs(query(collection(db, 'localidades'), where('plazaId', '==', plazaId)));
                     const locIds = locsSnap.docs.map(d => d.id);
-                    const promsSnap = await getDocs(collection(db, 'promotoras'));
-                    const plazaProms = promsSnap.docs
-                        .map(d => ({ id: d.id, ...d.data() } as Promotora))
-                        .filter(p => locIds.includes(p.localidadId));
+                    const plazaPromIds = new Set<string>();
+                    for (let i = 0; i < locIds.length; i += 30) {
+                        const locChunk = locIds.slice(i, i + 30);
+                        const pSnap = await getDocs(query(collection(db, 'promotoras'), where('localidadId', 'in', locChunk)));
+                        pSnap.docs.forEach(d => plazaPromIds.add(d.id));
+                    }
+
+                    const weekSettlementsSnap = await getDocs(
+                        query(collection(db, 'promotoraSettlements'), where('weekDate', '==', wDate))
+                    );
 
                     let sumDebe = 0;
                     let sumCobrado = 0;
                     let sumFalla = 0;
                     let sumRecuperado = 0;
                     let sumVenta = 0;
+                    let sawUpdatedPromotora = false;
 
-                    await Promise.all(plazaProms.map(async (p) => {
-                        let sData: PromotoraSettlement | null = null;
-                        if (p.id === promotoraId) {
-                            sData = updatedSettlement;
-                        } else {
-                            const pDoc = await getDoc(doc(db, 'promotoraSettlements', `${p.id}_${wDate}`));
-                            if (pDoc.exists()) sData = pDoc.data() as PromotoraSettlement;
-                        }
-                        if (sData) {
-                            sumDebe += Number(sData.debeEntregar) || 0;
-                            sumCobrado += Number(sData.total) || 0;
-                            sumFalla += Number(sData.falla) || 0;
-                            sumRecuperado += Number(sData.recuperado) || 0;
-                            sumVenta += Number(sData.venta) || 0;
-                        }
-                    }));
+                    weekSettlementsSnap.docs.forEach((docSnap) => {
+                        if (!plazaPromIds.has(docSnap.data().promotoraId)) return;
+                        const sData = docSnap.id === updatedSettlement.id
+                            ? (sawUpdatedPromotora = true, updatedSettlement)
+                            : (docSnap.data() as PromotoraSettlement);
+                        sumDebe += Number(sData.debeEntregar) || 0;
+                        sumCobrado += Number(sData.total) || 0;
+                        sumFalla += Number(sData.falla) || 0;
+                        sumRecuperado += Number(sData.recuperado) || 0;
+                        sumVenta += Number(sData.venta) || 0;
+                    });
+
+                    if (!sawUpdatedPromotora && plazaPromIds.has(promotoraId)) {
+                        sumDebe += Number(updatedSettlement.debeEntregar) || 0;
+                        sumCobrado += Number(updatedSettlement.total) || 0;
+                        sumFalla += Number(updatedSettlement.falla) || 0;
+                        sumRecuperado += Number(updatedSettlement.recuperado) || 0;
+                        sumVenta += Number(updatedSettlement.venta) || 0;
+                    }
 
                     const updatedPlazaClosures = {
                         ...(cData.plazaClosures || {}),
@@ -1229,6 +1274,7 @@ export async function syncPromotoraSettlementsFromWeek(promotoraId: string, from
             await batch.commit();
         }
 
+        revalidateTag(CACHE_TAG_CLOSURES);
         revalidatePath('/inicio/debes');
         revalidatePath('/inicio/resumen');
         revalidatePath('/inicio/cierre-semanal');
@@ -1346,7 +1392,7 @@ export async function payOffLoanAction(loanId: string, userId?: string) {
                 newPayments.push({
                     date: new Date().toISOString(),
                     amount: remainingToDistribute,
-                    weekNumber: -1,
+                    weekNumber: OVERFLOW_WEEK_NUMBER,
                     isAdvance: true,
                     isAccumulated: true,
                     paymentType: 'adelanto_entrante',
@@ -1376,7 +1422,12 @@ export async function payOffLoanAction(loanId: string, userId?: string) {
             return { success: true, message: "Préstamo liquidado con éxito." };
         });
 
-        revalidatePath('/inicio', 'layout');
+        revalidatePath('/inicio/prestamos');
+        revalidatePath('/inicio/pendientes');
+        revalidatePath('/inicio/cartera-vencida');
+        revalidatePath('/inicio/clientes');
+        revalidatePath(`/inicio/clientes/${loanId}`);
+        revalidatePath('/inicio/bitacora');
 
         return result;
 
@@ -1393,15 +1444,16 @@ export async function accumulateAssumedPaymentsAction(
     overdueAbonos?: { loanId: string; amount: number; gestor?: string }[]
 ) {
     try {
-        const [plansSnap, clientsSnap, configSnap, closureCtx, promToPlazaMap] = await Promise.all([
+        const isTinyOverdueOnly = loanIds.length === 0 && (overdueAbonos?.length || 0) <= 5;
+        const [plansSnap, clientsList, configSnap, closureCtx, promToPlazaMap] = await Promise.all([
             getDocs(collection(db, 'loanPlans')),
-            getDocs(collection(db, 'clients')),
+            isTinyOverdueOnly ? Promise.resolve([] as Client[]) : getCachedClients(),
             getDoc(doc(db, 'config', 'main')),
             fetchClosureContext(),
-            buildPromotoraToPlazaMap(),
+            isTinyOverdueOnly ? Promise.resolve(new Map<string, string>()) : buildPromotoraToPlazaMap(),
         ]);
         const loanPlans = plansSnap.docs.map(d => ({ id: d.id, ...d.data() } as LoanPlan));
-        const clients = clientsSnap.docs.map(d => ({ id: d.id, ...d.data() } as Client));
+        const clientByIdMap = new Map<string, Client>(clientsList.map(c => [c.id, c]));
         const penaltyThreshold = getExtraWeekThreshold(configSnap.data() as AppConfig | undefined);
 
         let totalAccumulated = 0;
@@ -1451,7 +1503,7 @@ export async function accumulateAssumedPaymentsAction(
                     const plan = loanPlans.find(p => p.id === loan.loanPlanId);
                     if (!plan) continue;
 
-                    const client = clients.find(c => c.id === loan.clientId);
+                    const client = clientByIdMap.get(loan.clientId);
                     const weeklyPayment = (loan.amount / 1000) * plan.weeklyPaymentRate;
                     const loanStartDate = parseFirestoreDate(loan.startDate);
                     const loanStartSat = getSaturdayOfWeek(loanStartDate);
@@ -1606,9 +1658,17 @@ export async function accumulateAssumedPaymentsAction(
                         const oLoan = oSnap.data() as Loan;
                         const oPlan = loanPlans.find(p => p.id === oLoan.loanPlanId);
                         if (!oPlan) continue;
-                        const oClient = clients.find(c => c.id === oLoan.clientId);
+                        const oClient = clientByIdMap.get(oLoan.clientId) || (await getClient(oLoan.clientId));
 
-                        const oPlazaId = promToPlazaMap.get(oLoan.promotoraId || '') || '';
+                        let oPlazaId = promToPlazaMap.get(oLoan.promotoraId || '') || '';
+                        if (!oPlazaId && oLoan.promotoraId) {
+                            const promSnap = await getDoc(doc(db, 'promotoras', oLoan.promotoraId));
+                            const locId = promSnap.exists() ? (promSnap.data() as Promotora)?.localidadId : undefined;
+                            if (locId) {
+                                const locSnap = await getDoc(doc(db, 'localidades', locId));
+                                if (locSnap.exists()) oPlazaId = (locSnap.data() as Localidad)?.plazaId || '';
+                            }
+                        }
                         const cvPaymentWeekDateStr = getActiveOperationalWeekForPlaza(
                             oPlazaId,
                             closureCtx.closures,
@@ -1659,21 +1719,25 @@ export async function accumulateAssumedPaymentsAction(
                             }
                         }
 
-                        // 2. Si aún sobra, cubrir semanas de penalización
-                        while (remaining > 0) {
-                            const maxW = Math.max(0, ...updatedPayments.map(p => p.weekNumber));
-                            const nextW = Math.max(baseTerm + 1, maxW + 1);
-                            const toPay = Math.min(wp, remaining);
-                            updatedPayments.push({
-                                date: new Date().toISOString(),
-                                amount: toPay,
-                                weekNumber: nextW,
-                                isRecovered: true,
-                                isAccumulated: true,
-                                paymentType: 'recovered',
-                                registeredWeekDate: cvPaymentWeekDateStr
-                            });
-                            remaining -= toPay;
+                        // 2. Si aún sobra, cubrir semana de penalización (máximo 1 semana extra; excedente a entrada única)
+                        let penaltyLoopCount = 0;
+                        if (wp > 0) {
+                            while (remaining > 0 && penaltyLoopCount < 2) {
+                                penaltyLoopCount++;
+                                const maxW = Math.max(0, ...updatedPayments.map(p => p.weekNumber));
+                                const nextW = Math.max(baseTerm + 1, maxW + 1);
+                                const toPay = penaltyLoopCount === 1 ? Math.min(wp, remaining) : remaining;
+                                updatedPayments.push({
+                                    date: new Date().toISOString(),
+                                    amount: toPay,
+                                    weekNumber: penaltyLoopCount === 1 ? nextW : -1,
+                                    isRecovered: true,
+                                    isAccumulated: true,
+                                    paymentType: 'recovered',
+                                    registeredWeekDate: cvPaymentWeekDateStr
+                                });
+                                remaining -= toPay;
+                            }
                         }
 
                         // 3. Recalcular saldo y status
@@ -1725,7 +1789,10 @@ export async function accumulateAssumedPaymentsAction(
             });
         }
 
-        revalidatePath('/inicio', 'layout');
+        revalidatePath('/inicio/prestamos');
+        revalidatePath('/inicio/pendientes');
+        revalidatePath('/inicio/cartera-vencida');
+        revalidatePath('/inicio/bitacora');
         let message = `Se formalizaron ${count} abonos asumidos`;
         if (overdueCount > 0) {
             message += ` y se descontaron ${overdueCount} abonos de Cartera Vencida`;
@@ -1808,7 +1875,10 @@ export async function revertPaymentsForWeekAction(loanIds: string[], weekNumber:
             }
         });
 
-        revalidatePath('/inicio', 'layout');
+        revalidatePath('/inicio/prestamos');
+        revalidatePath('/inicio/pendientes');
+        revalidatePath('/inicio/cartera-vencida');
+        revalidatePath('/inicio/bitacora');
         return { success: true, message: `Se revirtieron ${count} abonos. Saldo de cartera ajustado en -${new Intl.NumberFormat('es-MX', { style: 'currency', currency: 'MXN' }).format(totalToSubtract)}.` };
     } catch (error: any) {
         console.error('Error reverting payments:', error);

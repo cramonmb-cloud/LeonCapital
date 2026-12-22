@@ -1,15 +1,23 @@
-import { getClients, getActiveLoans, getLoanPlans, getPlazas, getLocalidades, getPromotoras, getAppConfig } from '@/lib/firestore-data';
+import { getActiveLoans } from '@/lib/firestore-data';
+import {
+  getCachedAppConfig,
+  getCachedClients,
+  getCachedLoanPlans,
+  getCachedLocalidades,
+  getCachedPlazas,
+  getCachedPromotoras,
+} from '@/lib/server-cache';
 import { ConsultarClientePage } from '@/components/consultar-cliente-page';
 
 export default async function ConsultarClienteContainer() {
   const [clients, loans, loanPlans, plazas, localidades, promotoras, config] = await Promise.all([
-    getClients(),
+    getCachedClients(),
     getActiveLoans(),
-    getLoanPlans(),
-    getPlazas(),
-    getLocalidades(),
-    getPromotoras(),
-    getAppConfig(),
+    getCachedLoanPlans(),
+    getCachedPlazas(),
+    getCachedLocalidades(),
+    getCachedPromotoras(),
+    getCachedAppConfig(),
   ]);
 
   return <ConsultarClientePage 

@@ -2,7 +2,7 @@ import type { Metadata, Viewport } from 'next';
 import './globals.css';
 import { Toaster } from "@/components/ui/toaster";
 import { AuthProvider } from '@/hooks/use-auth';
-import { getAppConfig } from '@/lib/firestore-data';
+import { getCachedAppConfig } from '@/lib/server-cache';
 
 export const viewport: Viewport = {
   width: 'device-width',
@@ -13,7 +13,7 @@ export const viewport: Viewport = {
 
 export async function generateMetadata(): Promise<Metadata> {
   try {
-    const config = await getAppConfig();
+    const config = await getCachedAppConfig();
     const appName = config?.appName || 'CrediControl';
     const logoUrl = config?.logoUrl || '';
     const description = `Gestión de préstamos personales para ${appName}`;

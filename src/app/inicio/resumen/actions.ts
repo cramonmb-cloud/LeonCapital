@@ -1,30 +1,38 @@
 'use server';
 
 import { db } from '@/lib/firebase';
-import { 
-  collection, 
-  doc, 
-  getDoc, 
-  getDocs, 
-  writeBatch, 
-  query, 
-  where 
+import {
+  collection,
+  doc,
+  documentId,
+  getDoc,
+  getDocs,
+  writeBatch,
+  query,
+  where,
 } from 'firebase/firestore';
 import { revalidatePath } from 'next/cache';
-import type { 
-  WeeklyClosure, 
-  PlazaClosureSummary, 
-  PromotoraSettlement, 
-  Precaptura, 
-  Loan, 
-  LoanPlan, 
-  Plaza, 
-  Localidad, 
-  Promotora, 
-  AppConfig 
+import type {
+  WeeklyClosure,
+  PlazaClosureSummary,
+  PromotoraSettlement,
+  Precaptura,
+  Loan,
+  LoanPlan,
+  Plaza,
+  Localidad,
+  Promotora,
+  Client,
+  AppConfig,
 } from '@/lib/types';
-import { computePromotoraWeekMetrics, getPreviousSaturdayStr } from '@/lib/settlement-calculator';
+import {
+  computePromotoraWeekMetrics,
+  getPreviousSaturdayStr,
+  groupLoansByPromotora,
+  indexLoanPlans,
+} from '@/lib/settlement-calculator';
 import { getAppConfig } from '@/lib/firestore-data';
+import { getMexicoNow } from '@/lib/utils';
 
 function cleanFirestoreData<T>(obj: T): T {
   if (obj === null || obj === undefined) return obj;
@@ -43,13 +51,176 @@ function cleanFirestoreData<T>(obj: T): T {
   return obj;
 }
 
+const WRITE_BATCH_CHUNK_SIZE = 400;
+const FIRESTORE_IN_LIMIT = 30;
+
 async function commitBatches(operations: Array<(batch: ReturnType<typeof writeBatch>) => void>) {
-  const CHUNK_SIZE = 250;
-  for (let i = 0; i < operations.length; i += CHUNK_SIZE) {
-    const chunk = operations.slice(i, i + CHUNK_SIZE);
+  if (operations.length === 0) return;
+  const batches: Array<ReturnType<typeof writeBatch>> = [];
+  for (let i = 0; i < operations.length; i += WRITE_BATCH_CHUNK_SIZE) {
+    const chunk = operations.slice(i, i + WRITE_BATCH_CHUNK_SIZE);
     const batch = writeBatch(db);
-    chunk.forEach(op => op(batch));
-    await batch.commit();
+    chunk.forEach((op) => op(batch));
+    batches.push(batch);
+  }
+  await Promise.all(batches.map((b) => b.commit()));
+}
+
+async function fetchSettlementsByWeeks(weekDates: string[]): Promise<Map<string, PromotoraSettlement>> {
+  const uniqueWeeks = Array.from(new Set(weekDates.filter(Boolean)));
+  const map = new Map<string, PromotoraSettlement>();
+  if (uniqueWeeks.length === 0) return map;
+
+  for (let i = 0; i < uniqueWeeks.length; i += FIRESTORE_IN_LIMIT) {
+    const chunk = uniqueWeeks.slice(i, i + FIRESTORE_IN_LIMIT);
+    const snap = await getDocs(query(collection(db, 'promotoraSettlements'), where('weekDate', 'in', chunk)));
+    snap.docs.forEach((d) => {
+      const data = d.data() as PromotoraSettlement;
+      map.set(d.id, data);
+      if (data.promotoraId && data.weekDate) {
+        map.set(`${data.promotoraId}_${data.weekDate}`, data);
+      }
+    });
+  }
+  return map;
+}
+
+/**
+ * Computes live loan-derived metrics on the server in O(L) so Resumen never streams 4,444 loans to the browser.
+ */
+export async function getResumenComputedWeeksAction({
+  weekDates,
+  mode,
+}: {
+  weekDates: string[];
+  mode: 'hybrid' | 'live';
+}): Promise<{
+  success: boolean;
+  computedByKey?: Record<string, PromotoraSettlement>;
+  settlements?: PromotoraSettlement[];
+  message?: string;
+}> {
+  try {
+    const uniqueWeeks = Array.from(new Set((weekDates || []).filter(Boolean)));
+    if (uniqueWeeks.length === 0) {
+      return { success: true, computedByKey: {}, settlements: [] };
+    }
+
+    const [promotorasSnap, plansSnap, config, settlementsMap] = await Promise.all([
+      getDocs(collection(db, 'promotoras')),
+      getDocs(collection(db, 'loanPlans')),
+      getAppConfig(),
+      fetchSettlementsByWeeks(uniqueWeeks),
+    ]);
+
+    const promotoras = promotorasSnap.docs.map((d) => ({ id: d.id, ...d.data() } as Promotora));
+    const settlementsList: PromotoraSettlement[] = [];
+    const seenSettlementIds = new Set<string>();
+    settlementsMap.forEach((s) => {
+      if (!seenSettlementIds.has(s.id)) {
+        seenSettlementIds.add(s.id);
+        settlementsList.push(s);
+      }
+    });
+
+    // If every promotora in every requested week is closed in hybrid mode, skip reading loans altogether!
+    const allClosedInHybrid =
+      mode === 'hybrid' &&
+      uniqueWeeks.every((w) =>
+        promotoras.every((p) => settlementsMap.get(`${p.id}_${w}`)?.isClosed)
+      );
+
+    if (allClosedInHybrid) {
+      return {
+        success: true,
+        computedByKey: {},
+        settlements: settlementsList,
+      };
+    }
+
+    const loansSnap = await getDocs(collection(db, 'loans'));
+    const loans = loansSnap.docs.map((d) => ({ id: d.id, ...d.data() } as Loan));
+    const loanPlans = plansSnap.docs.map((d) => ({ id: d.id, ...d.data() } as LoanPlan));
+    const loansByProm = groupLoansByPromotora(loans);
+    const loanPlansMap = indexLoanPlans(loanPlans);
+    const nowRef = getMexicoNow();
+
+    const computedByKey: Record<string, PromotoraSettlement> = {};
+
+    for (const w of uniqueWeeks) {
+      for (const promotora of promotoras) {
+        const key = `${promotora.id}_${w}`;
+        if (mode === 'hybrid' && settlementsMap.get(key)?.isClosed) continue;
+
+        const computed = computePromotoraWeekMetrics({
+          promotoraId: promotora.id,
+          promotoraName: promotora.name,
+          targetWeekStr: w,
+          loans: [],
+          loanPlans,
+          promotoraLoans: loansByProm.get(promotora.id) || [],
+          loanPlansMap,
+          nowRef,
+          config,
+        });
+        computedByKey[key] = computed;
+      }
+    }
+
+    return {
+      success: true,
+      computedByKey,
+      settlements: settlementsList,
+    };
+  } catch (err: any) {
+    console.error('Error computing Resumen metrics on server:', err);
+    return { success: false, message: err?.message || 'Error al calcular métricas en servidor.' };
+  }
+}
+
+/**
+ * Fetches loans and client names ONLY for a single promotora when opening the detail modal in Resumen.
+ */
+export async function getResumenPromotoraLoansAction({
+  promotoraId,
+}: {
+  promotoraId: string;
+}): Promise<{
+  success: boolean;
+  loans?: Loan[];
+  clientNamesById?: Record<string, string>;
+  message?: string;
+}> {
+  try {
+    if (!promotoraId) return { success: true, loans: [], clientNamesById: {} };
+
+    const loansSnap = await getDocs(
+      query(collection(db, 'loans'), where('promotoraId', '==', promotoraId))
+    );
+    const loans = loansSnap.docs.map((d) => ({ id: d.id, ...d.data() } as Loan));
+
+    const clientIds = Array.from(new Set(loans.map((l) => l.clientId).filter(Boolean)));
+    const clientNamesById: Record<string, string> = {};
+
+    for (let i = 0; i < clientIds.length; i += FIRESTORE_IN_LIMIT) {
+      const chunk = clientIds.slice(i, i + FIRESTORE_IN_LIMIT);
+      const clientSnap = await getDocs(
+        query(collection(db, 'clients'), where(documentId(), 'in', chunk))
+      );
+      clientSnap.docs.forEach((d) => {
+        const data = d.data() as Client;
+        clientNamesById[d.id] = data?.name || 'Cliente';
+      });
+    }
+
+    return {
+      success: true,
+      loans,
+      clientNamesById,
+    };
+  } catch (err: any) {
+    console.error('Error fetching promotora detail loans for Resumen:', err);
+    return { success: false, message: err?.message || 'Error al cargar préstamos del grupo.' };
   }
 }
 
@@ -68,14 +239,15 @@ export async function syncResumenWeekAction({
     const nowIso = new Date().toISOString();
     const prevWeekStr = getPreviousSaturdayStr(weekDate);
 
-    const [plazasSnap, localidadesSnap, promotorasSnap, loansSnap, plansSnap, config, closureSnap] = await Promise.all([
+    const [plazasSnap, localidadesSnap, promotorasSnap, loansSnap, plansSnap, config, closureSnap, settlementsMap] = await Promise.all([
       getDocs(collection(db, 'plazas')),
       getDocs(collection(db, 'localidades')),
       getDocs(collection(db, 'promotoras')),
       getDocs(collection(db, 'loans')),
       getDocs(collection(db, 'loanPlans')),
       getAppConfig(),
-      getDoc(doc(db, 'weeklyClosures', weekDate))
+      getDoc(doc(db, 'weeklyClosures', weekDate)),
+      fetchSettlementsByWeeks([prevWeekStr, weekDate]),
     ]);
 
     const plazas = plazasSnap.docs.map(d => ({ id: d.id, ...d.data() } as Plaza));
@@ -83,6 +255,9 @@ export async function syncResumenWeekAction({
     const promotoras = promotorasSnap.docs.map(d => ({ id: d.id, ...d.data() } as Promotora));
     const loans = loansSnap.docs.map(d => ({ id: d.id, ...d.data() } as Loan));
     const loanPlans = plansSnap.docs.map(d => ({ id: d.id, ...d.data() } as LoanPlan));
+    const loansByProm = groupLoansByPromotora(loans);
+    const loanPlansMap = indexLoanPlans(loanPlans);
+    const nowRef = getMexicoNow();
     const closureData = closureSnap.exists() ? (closureSnap.data() as WeeklyClosure) : null;
 
     const precapturasSnap = await getDocs(query(collection(db, 'precapturas'), where('weekDate', '==', weekDate)));
@@ -92,27 +267,13 @@ export async function syncResumenWeekAction({
       precapturasByPlaza[data.plazaId] = { ...data, id: d.id };
     });
 
-    const prevSettlementsMap: Record<string, PromotoraSettlement> = {};
-    const curSettlementsMap: Record<string, PromotoraSettlement> = {};
-
-    await Promise.all(promotoras.map(async (p) => {
-      const prevDocSnap = await getDoc(doc(db, 'promotoraSettlements', `${p.id}_${prevWeekStr}`));
-      if (prevDocSnap.exists()) {
-        prevSettlementsMap[p.id] = prevDocSnap.data() as PromotoraSettlement;
-      }
-      const curDocSnap = await getDoc(doc(db, 'promotoraSettlements', `${p.id}_${weekDate}`));
-      if (curDocSnap.exists()) {
-        curSettlementsMap[p.id] = curDocSnap.data() as PromotoraSettlement;
-      }
-    }));
-
     const batchOperations: Array<(batch: ReturnType<typeof writeBatch>) => void> = [];
     const precapturaUpdates: Record<string, Record<string, any>> = {};
     const plazaClosures: Record<string, PlazaClosureSummary> = { ...(closureData?.plazaClosures || {}) };
 
     plazas.forEach(plaza => {
-      const plazaLocIds = localidades.filter(l => l.plazaId === plaza.id).map(l => l.id);
-      const pPromotoras = promotoras.filter(p => plazaLocIds.includes(p.localidadId));
+      const plazaLocIds = new Set(localidades.filter(l => l.plazaId === plaza.id).map(l => l.id));
+      const pPromotoras = promotoras.filter(p => plazaLocIds.has(p.localidadId));
       const precaptura = precapturasByPlaza[plaza.id];
 
       let sumDebe = 0;
@@ -133,8 +294,8 @@ export async function syncResumenWeekAction({
           supervision: undefined,
         } : undefined;
 
-        const prevSettlement = prevSettlementsMap[pId];
-        const curSettlement = curSettlementsMap[pId];
+        const prevSettlement = settlementsMap.get(`${pId}_${prevWeekStr}`);
+        const curSettlement = settlementsMap.get(`${pId}_${weekDate}`);
         const sanitizedCurSettlement = curSettlement ? {
           ...curSettlement,
           venta: undefined,
@@ -146,8 +307,11 @@ export async function syncResumenWeekAction({
           promotoraId: pId,
           promotoraName: promotora.name,
           targetWeekStr: weekDate,
-          loans,
+          loans: [],
           loanPlans,
+          promotoraLoans: loansByProm.get(pId) || [],
+          loanPlansMap,
+          nowRef,
           config,
           prevSettlement,
           precapturaRow,

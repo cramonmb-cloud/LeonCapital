@@ -1,5 +1,37 @@
 import type { Loan, LoanPlan, AppConfig, PromotoraSettlement, PrecapturaRow } from '@/lib/types';
-import { getSaturdayOfWeek, parseLocalDate, getLoanAbonoSalienteForWeek, getLoanSemanaExtraPaidAmountForWeek, getPaymentCollectionDate, calculateLoanAdelantoEntranteForWeek, calculateLoanRecuperadoForWeek } from '@/lib/utils';
+import { getSaturdayOfWeek, getMexicoNow, parseLocalDate, getLoanAbonoSalienteForWeek, getLoanSemanaExtraPaidAmountForWeek, getPaymentCollectionDate, calculateLoanAdelantoEntranteForWeek, calculateLoanRecuperadoForWeek } from '@/lib/utils';
+
+const MIN_LOAN_START_MS = new Date(2026, 2, 1, 0, 0, 0, 0).getTime(); // 2026-03-01 local
+
+/**
+ * Groups loans once by promotoraId (filtering >= 2026-03-01) so multi-promotora loops run in O(L) instead of O(P * L).
+ */
+export function groupLoansByPromotora(loans: Loan[]): Map<string, Loan[]> {
+  const map = new Map<string, Loan[]>();
+  for (let i = 0; i < loans.length; i++) {
+    const loan = loans[i];
+    if (!loan?.promotoraId) continue;
+    if (parseLocalDate(loan.startDate).getTime() < MIN_LOAN_START_MS) continue;
+    let list = map.get(loan.promotoraId);
+    if (!list) {
+      list = [];
+      map.set(loan.promotoraId, list);
+    }
+    list.push(loan);
+  }
+  return map;
+}
+
+/**
+ * Indexes loan plans once by ID for O(1) lookup.
+ */
+export function indexLoanPlans(loanPlans: LoanPlan[]): Map<string, LoanPlan> {
+  const map = new Map<string, LoanPlan>();
+  for (let i = 0; i < loanPlans.length; i++) {
+    map.set(loanPlans[i].id, loanPlans[i]);
+  }
+  return map;
+}
 
 /**
  * Returns previous Saturday date string (YYYY-MM-DD)
@@ -17,6 +49,9 @@ export interface ComputeMetricsParams {
   targetWeekStr: string;
   loans: Loan[];
   loanPlans: LoanPlan[];
+  promotoraLoans?: Loan[];
+  loanPlansMap?: Map<string, LoanPlan>;
+  nowRef?: Date;
   config?: AppConfig | null;
   prevSettlement?: PromotoraSettlement | null;
   precapturaRow?: Partial<PrecapturaRow> | null;
@@ -32,6 +67,9 @@ export function computePromotoraWeekMetrics({
   targetWeekStr,
   loans,
   loanPlans,
+  promotoraLoans,
+  loanPlansMap,
+  nowRef,
   config,
   prevSettlement,
   precapturaRow,
@@ -39,11 +77,15 @@ export function computePromotoraWeekMetrics({
 }: ComputeMetricsParams): PromotoraSettlement {
   const targetDate = parseLocalDate(targetWeekStr);
   const weekTime = getSaturdayOfWeek(targetDate).getTime();
+  const effectiveNow = nowRef || getMexicoNow();
+  const planLookup = loanPlansMap || indexLoanPlans(loanPlans);
 
-  const pLoans = loans.filter(l => 
-    l.promotoraId === promotoraId && 
-    parseLocalDate(l.startDate) >= new Date('2026-03-01T00:00:00')
-  );
+  const pLoans = promotoraLoans
+    ? promotoraLoans
+    : loans.filter(l =>
+        l.promotoraId === promotoraId &&
+        parseLocalDate(l.startDate).getTime() >= MIN_LOAN_START_MS
+      );
 
   let realDebeEntregar = 0;
   let realAdelSal = 0;
@@ -51,10 +93,17 @@ export function computePromotoraWeekMetrics({
   let realEfectivo = 0;
   let realRecuperado = 0;
   let realAdelEnt = 0;
+  let realSemExt = 0;
+  let realVenta = 0;
 
-  pLoans.forEach(loan => {
-    const plan = loanPlans.find(lp => lp.id === loan.loanPlanId);
-    if (!plan) return;
+  for (let i = 0; i < pLoans.length; i++) {
+    const loan = pLoans[i];
+    if (getSaturdayOfWeek(parseLocalDate(loan.startDate)).getTime() === weekTime) {
+      realVenta += Number(loan.amount) || 0;
+    }
+
+    const plan = planLookup.get(loan.loanPlanId);
+    if (!plan) continue;
 
     const breakdown = getLoanAbonoSalienteForWeek(loan, plan, targetDate, config);
     const targetWeekNumber = breakdown.targetWeekNumber;
@@ -65,26 +114,24 @@ export function computePromotoraWeekMetrics({
       realAdelSal += breakdown.abonoSaliente;
     }
 
-    const paymentsInWeek = (loan.payments || []).filter(p => {
-      if (p.isReverted) return false;
+    const payments = loan.payments || [];
+    let hasManualPayment = false;
+    let manualPaid = 0;
 
-      const pCollectionDate = getPaymentCollectionDate(p);
-      const regTime = pCollectionDate ? getSaturdayOfWeek(pCollectionDate).getTime() : 0;
+    if (expectedForLoan > 0) {
+      for (let j = 0; j < payments.length; j++) {
+        const p = payments[j];
+        if (p.isReverted || p.paymentType === 'assumed') continue;
+        if (p.isAdvance || p.paymentType === 'adelanto_entrante') continue;
+        const pCollectionDate = getPaymentCollectionDate(p);
+        const regTime = pCollectionDate ? getSaturdayOfWeek(pCollectionDate).getTime() : 0;
+        if (regTime !== weekTime) continue;
+        if (p.weekNumber && p.weekNumber > 0 && p.weekNumber !== targetWeekNumber) continue;
 
-      // El abono debe haberse recaudado físicamente en la semana operativa evaluada
-      if (regTime !== weekTime) {
-        return false;
+        hasManualPayment = true;
+        manualPaid += p.amount;
       }
-
-      if (p.isAdvance || p.paymentType === 'adelanto_entrante') {
-        return false;
-      }
-
-      if (p.weekNumber && p.weekNumber > 0) {
-        return p.weekNumber === targetWeekNumber;
-      }
-      return true;
-    });
+    }
 
     // Regla de Negocio CrediControl:
     // Solo se registra Falla si se capturó MANUALMENTE un abono parcial o en $0.
@@ -95,12 +142,7 @@ export function computePromotoraWeekMetrics({
     let loanRecuperado = 0;
 
     if (expectedForLoan > 0) {
-      const hasManualPayment = paymentsInWeek.length > 0 && paymentsInWeek.some(p => p.paymentType !== 'assumed');
-
       if (hasManualPayment) {
-        const manualPayments = paymentsInWeek.filter(p => p.paymentType !== 'assumed');
-        const manualPaid = manualPayments.reduce((sum, p) => sum + p.amount, 0);
-
         if (manualPaid < expectedForLoan) {
           loanFalla = expectedForLoan - manualPaid;
           loanEfectivo = manualPaid;
@@ -127,21 +169,12 @@ export function computePromotoraWeekMetrics({
 
     // Adelantos entrantes
     realAdelEnt += calculateLoanAdelantoEntranteForWeek(loan, targetDate, targetWeekNumber);
-  });
 
-  // Extra week calculation
-  let realSemExt = 0;
-  pLoans.forEach(loan => {
+    // Semana extra cobrada
     if (loan.status !== 'Overdue' && loan.status !== 'Paid Off' && loan.status !== 'Pagado desde CV') {
-      const plan = loanPlans.find(lp => lp.id === loan.loanPlanId);
-      realSemExt += getLoanSemanaExtraPaidAmountForWeek(loan, plan, targetWeekStr, config);
+      realSemExt += getLoanSemanaExtraPaidAmountForWeek(loan, plan, targetDate, config, effectiveNow);
     }
-  });
-
-  // Ventas de la semana
-  const realVenta = pLoans
-    .filter(l => getSaturdayOfWeek(parseLocalDate(l.startDate)).getTime() === weekTime)
-    .reduce((sum, l) => sum + l.amount, 0);
+  }
 
   const prevDebt = prevSettlement ? (Number(prevSettlement.deuda) || 0) : 0;
   const abonoSemanal = realDebeEntregar;

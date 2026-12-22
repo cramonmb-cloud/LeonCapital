@@ -1,6 +1,13 @@
-import { getClients, getLoanPlans, getPlazas, getLocalidades, getPromotoras, getAppConfig } from '@/lib/firestore-data';
+import {
+  getCachedAppConfig,
+  getCachedLoanPlans,
+  getCachedLocalidades,
+  getCachedPlazas,
+  getCachedPromotoras,
+  getCachedWeeklyClosures,
+} from '@/lib/server-cache';
 import { db } from '@/lib/firebase';
-import { collection, getDocs, query, limit, orderBy } from 'firebase/firestore';
+import { collection, getDocs } from 'firebase/firestore';
 import { ResumenClientPage } from '@/components/resumen-client-page';
 import type { PromotoraSettlement, WeeklyClosure } from '@/lib/types';
 
@@ -10,28 +17,23 @@ export const metadata = {
 };
 
 export default async function ResumenPage() {
-  const [clients, loanPlans, plazas, localidades, promotoras, appConfig, settlementsSnap, closuresSnap] = await Promise.all([
-    getClients(),
-    getLoanPlans(),
-    getPlazas(),
-    getLocalidades(),
-    getPromotoras(),
-    getAppConfig(),
+  const [loanPlans, plazas, localidades, promotoras, appConfig, settlementsSnap, closures] = await Promise.all([
+    getCachedLoanPlans(),
+    getCachedPlazas(),
+    getCachedLocalidades(),
+    getCachedPromotoras(),
+    getCachedAppConfig(),
     getDocs(collection(db, 'promotoraSettlements')).catch(() => null),
-    getDocs(collection(db, 'weeklyClosures')).catch(() => null),
+    getCachedWeeklyClosures().catch(() => [] as WeeklyClosure[]),
   ]);
 
   const settlements: PromotoraSettlement[] = settlementsSnap
     ? settlementsSnap.docs.map(d => ({ id: d.id, ...d.data() } as PromotoraSettlement))
     : [];
 
-  const closures: WeeklyClosure[] = closuresSnap
-    ? closuresSnap.docs.map(d => ({ id: d.id, ...d.data() } as WeeklyClosure))
-    : [];
-
   return (
     <ResumenClientPage
-      initialClients={clients}
+      initialClients={[]}
       initialLoanPlans={loanPlans}
       initialPlazas={plazas}
       initialLocalidades={localidades}

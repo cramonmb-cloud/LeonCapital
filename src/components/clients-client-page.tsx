@@ -1,6 +1,6 @@
 'use client';
 
-import { useState, useMemo, useEffect } from 'react';
+import { useState, useMemo, useEffect, useDeferredValue } from 'react';
 import { 
   ChevronLeft, ChevronRight, ChevronsLeft, ChevronsRight, 
   Search, ArrowUpAZ, ArrowDownZA, MapPin, Users 
@@ -44,13 +44,23 @@ export function ClientsClientPage({
   initialPersonal = [],
 }: ClientsClientPageProps) {
   const [searchTerm, setSearchTerm] = useState('');
+  const deferredSearchTerm = useDeferredValue(searchTerm);
   const [currentPage, setCurrentPage] = useState(1);
   const [pageSize, setPageSize] = useState<number | 'all'>(20);
   const [sortOrder, setSortOrder] = useState<'asc' | 'desc'>('asc');
 
-  const { data } = useRealtimeData(undefined, {
-    enabledCollections: ['clients', 'loans', 'localidades', 'promotoras', 'personal'],
-  });
+  const { data } = useRealtimeData(
+    {
+      clients: initialClients,
+      loans: initialLoans,
+      localidades: initialLocalidades,
+      promotoras: initialPromotoras,
+      personal: initialPersonal,
+    },
+    {
+      enabledCollections: ['clients', 'loans', 'localidades', 'promotoras', 'personal'],
+    }
+  );
 
   const clients = data?.clients ?? initialClients;
   const loans = data?.loans ?? initialLoans;
@@ -58,37 +68,40 @@ export function ClientsClientPage({
   const promotoras = data?.promotoras ?? initialPromotoras;
   const personal = data?.personal ?? initialPersonal;
 
-  // Mapa optimizado con la Localidad y Promotora del último préstamo activo de cada cliente
-  const clientLastActiveMap = useMemo(() => {
+  // Conteo de préstamos y mapas de catálogos indexados en O(L + P)
+  const { clientLastActiveMap, loanCountByClient } = useMemo(() => {
     const map = new Map<
       string,
       { localidadName: string; promotoraName: string; personalName?: string }
     >();
+    const counts = new Map<string, number>();
 
-    // Agrupar préstamos activos por cliente
-    const activeLoansByClient = new Map<string, Loan[]>();
-    loans.forEach((loan) => {
+    const promById = new Map<string, Promotora>();
+    for (const p of promotoras) promById.set(p.id, p);
+    const locById = new Map<string, Localidad>();
+    for (const l of localidades) locById.set(l.id, l);
+    const personalById = new Map<string, Personal>();
+    for (const per of personal) personalById.set(per.id, per);
+
+    // En una sola pasada determinamos conteo total y préstamo activo más reciente por cliente
+    const newestActiveByClient = new Map<string, { loan: Loan; time: number }>();
+    for (const loan of loans) {
+      counts.set(loan.clientId, (counts.get(loan.clientId) || 0) + 1);
       if (loan.status === 'Active' || loan.status === 'Overdue') {
-        const list = activeLoansByClient.get(loan.clientId) || [];
-        list.push(loan);
-        activeLoansByClient.set(loan.clientId, list);
+        const time = loan.startDate ? parseLocalDate(loan.startDate).getTime() : 0;
+        const currentNewest = newestActiveByClient.get(loan.clientId);
+        if (!currentNewest || time > currentNewest.time) {
+          newestActiveByClient.set(loan.clientId, { loan, time });
+        }
       }
-    });
+    }
 
-    activeLoansByClient.forEach((clientLoans, clientId) => {
-      // Ordenar por fecha de inicio descendente (el más reciente primero)
-      clientLoans.sort((a, b) => {
-        const timeA = a.startDate ? parseLocalDate(a.startDate).getTime() : 0;
-        const timeB = b.startDate ? parseLocalDate(b.startDate).getTime() : 0;
-        return timeB - timeA;
-      });
-
-      const newest = clientLoans[0];
-      if (newest?.promotoraId) {
-        const prom = promotoras.find((p) => p.id === newest.promotoraId);
+    newestActiveByClient.forEach(({ loan: newest }, clientId) => {
+      if (newest.promotoraId) {
+        const prom = promById.get(newest.promotoraId);
         if (prom) {
-          const loc = localidades.find((l) => l.id === prom.localidadId);
-          const pers = personal.find((per) => per.id === prom.personalId);
+          const loc = locById.get(prom.localidadId);
+          const pers = prom.personalId ? personalById.get(prom.personalId) : undefined;
           map.set(clientId, {
             localidadName: loc ? loc.name : '—',
             promotoraName: prom.name,
@@ -98,13 +111,13 @@ export function ClientsClientPage({
       }
     });
 
-    return map;
+    return { clientLastActiveMap: map, loanCountByClient: counts };
   }, [loans, promotoras, localidades, personal]);
 
   const filteredClients = useMemo(() => {
     let list = clients;
-    if (searchTerm) {
-      const term = searchTerm.toLowerCase().trim();
+    if (deferredSearchTerm) {
+      const term = deferredSearchTerm.toLowerCase().trim();
       list = clients.filter((client) => {
         const activeInfo = clientLastActiveMap.get(client.id);
         return (
@@ -124,7 +137,7 @@ export function ClientsClientPage({
       const comp = nameA.localeCompare(nameB, 'es', { sensitivity: 'base' });
       return sortOrder === 'asc' ? comp : -comp;
     });
-  }, [searchTerm, clients, sortOrder, clientLastActiveMap]);
+  }, [deferredSearchTerm, clients, sortOrder, clientLastActiveMap]);
 
   const totalItems = filteredClients.length;
   const totalPages = pageSize === 'all' ? 1 : Math.max(1, Math.ceil(totalItems / (pageSize as number)));
@@ -139,10 +152,10 @@ export function ClientsClientPage({
   // Reset to page 1 when search, page size, or sorting changes
   useEffect(() => {
     setCurrentPage(1);
-  }, [searchTerm, pageSize, sortOrder]);
+  }, [deferredSearchTerm, pageSize, sortOrder]);
 
   const getClientLoanCount = (clientId: string) => {
-    return loans.filter((loan) => loan.clientId === clientId).length;
+    return loanCountByClient.get(clientId) || 0;
   };
 
   const toggleSortOrder = () => {

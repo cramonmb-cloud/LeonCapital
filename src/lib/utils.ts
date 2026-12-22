@@ -5,47 +5,139 @@ export function cn(...inputs: ClassValue[]) {
   return twMerge(clsx(inputs))
 }
 
+const MEXICO_YMD_FORMATTER = new Intl.DateTimeFormat('en-CA', {
+  timeZone: 'America/Mexico_City',
+  year: 'numeric',
+  month: '2-digit',
+  day: '2-digit',
+});
+
+const MEXICO_NOW_FORMATTER = new Intl.DateTimeFormat('en-US', {
+  timeZone: 'America/Mexico_City',
+  year: 'numeric',
+  month: 'numeric',
+  day: 'numeric',
+  hour: 'numeric',
+  minute: 'numeric',
+  second: 'numeric',
+  hour12: false,
+});
+
+const MAX_DATE_CACHE_SIZE = 10000;
+const mexicoYmdByMsCache = new Map<number, [number, number, number]>();
+const saturdayMsByStringCache = new Map<string, number>();
+const saturdayMsByInputMsCache = new Map<number, number>();
+const YMD_PREFIX_REGEX = /^(\d{4})-(\d{2})-(\d{2})/;
+
+function getMexicoYMDFromDate(d: Date): [number, number, number] {
+  const ms = d.getTime();
+  // Si fue guardada como medianoche UTC (ej. 2026-07-04T00:00:00.000Z en Timestamps de Firestore)
+  // los primeros 10 caracteres representan la fecha original sin sesgo horario
+  if (ms % 86400000 === 0) {
+    return [d.getUTCFullYear(), d.getUTCMonth() + 1, d.getUTCDate()];
+  }
+
+  const cached = mexicoYmdByMsCache.get(ms);
+  if (cached) return cached;
+
+  const mexicoString = MEXICO_YMD_FORMATTER.format(d);
+  const year = parseInt(mexicoString.slice(0, 4), 10);
+  const month = parseInt(mexicoString.slice(5, 7), 10);
+  const day = parseInt(mexicoString.slice(8, 10), 10);
+  const tuple: [number, number, number] = [year, month, day];
+  if (mexicoYmdByMsCache.size >= MAX_DATE_CACHE_SIZE) {
+    mexicoYmdByMsCache.clear();
+  }
+  mexicoYmdByMsCache.set(ms, tuple);
+  return tuple;
+}
+
+function getInputMs(dateInput: any): number | null {
+  if (typeof dateInput?.toDate === 'function') {
+    return dateInput.toDate().getTime();
+  }
+  if (dateInput?.seconds !== undefined && typeof dateInput.seconds === 'number') {
+    return dateInput.seconds * 1000;
+  }
+  if (dateInput instanceof Date) {
+    return dateInput.getTime();
+  }
+  const parsed = new Date(dateInput);
+  return parsed.getTime();
+}
+
 /**
  * Parsea una fecha en formato string, Date o Timestamp garantizando que no se desfase por zona horaria.
  */
 export function parseLocalDate(dateInput: any): Date {
   if (!dateInput) return getMexicoNow();
-  
-  let d: Date;
-  if (typeof dateInput?.toDate === 'function') {
-    d = dateInput.toDate();
-  } else if (dateInput?.seconds !== undefined && typeof dateInput.seconds === 'number') {
-    d = new Date(dateInput.seconds * 1000);
-  } else if (dateInput instanceof Date) {
-    d = dateInput;
-  } else if (typeof dateInput === 'string') {
-    const match = dateInput.match(/^(\d{4})-(\d{2})-(\d{2})/);
+
+  if (typeof dateInput === 'string') {
+    const match = dateInput.match(YMD_PREFIX_REGEX);
     if (match) {
       const year = parseInt(match[1], 10);
       const month = parseInt(match[2], 10) - 1;
       const day = parseInt(match[3], 10);
       return new Date(year, month, day, 12, 0, 0, 0);
     }
-    d = new Date(dateInput);
-  } else {
-    d = new Date(dateInput);
   }
 
-  if (!isNaN(d.getTime())) {
-    const iso = d.toISOString();
-    // Si fue guardada como medianoche UTC (ej. 2026-07-04T00:00:00.000Z en Timestamps de Firestore)
-    // los primeros 10 caracteres representan la fecha original sin sesgo horario
-    if (iso.endsWith('T00:00:00.000Z') || iso.endsWith('T00:00:00Z')) {
-      const [y, m, day] = iso.slice(0, 10).split('-').map(Number);
-      return new Date(y, m - 1, day, 12, 0, 0, 0);
-    }
-
-    const mexicoString = d.toLocaleDateString('en-CA', { timeZone: 'America/Mexico_City' });
-    const [year, month, day] = mexicoString.split('-').map(Number);
+  const ms = getInputMs(dateInput);
+  if (ms !== null && !isNaN(ms)) {
+    const [year, month, day] = getMexicoYMDFromDate(new Date(ms));
     return new Date(year, month - 1, day, 12, 0, 0, 0);
   }
 
   return new Date();
+}
+
+function getSaturdayTimestamp(dateInput: any = new Date()): number {
+  if (!dateInput) {
+    return computeSaturdayTimestampFromParsed(getMexicoNow());
+  }
+
+  if (typeof dateInput === 'string') {
+    const cached = saturdayMsByStringCache.get(dateInput);
+    if (cached !== undefined) return cached;
+    const parsed = parseLocalDate(dateInput);
+    const satMs = computeSaturdayTimestampFromParsed(parsed);
+    if (saturdayMsByStringCache.size >= MAX_DATE_CACHE_SIZE) {
+      saturdayMsByStringCache.clear();
+    }
+    saturdayMsByStringCache.set(dateInput, satMs);
+    return satMs;
+  }
+
+  const ms = getInputMs(dateInput);
+  if (ms !== null && !isNaN(ms)) {
+    const cached = saturdayMsByInputMsCache.get(ms);
+    if (cached !== undefined) return cached;
+    const [py, pm, pd] = getMexicoYMDFromDate(new Date(ms));
+    const parsed = new Date(py, pm - 1, pd, 12, 0, 0, 0);
+    const satMs = computeSaturdayTimestampFromParsed(parsed);
+    if (saturdayMsByInputMsCache.size >= MAX_DATE_CACHE_SIZE) {
+      saturdayMsByInputMsCache.clear();
+    }
+    saturdayMsByInputMsCache.set(ms, satMs);
+    return satMs;
+  }
+
+  return computeSaturdayTimestampFromParsed(parseLocalDate(dateInput));
+}
+
+function computeSaturdayTimestampFromParsed(parsed: Date): number {
+  // 1. Obtener la fecha en formato YYYY-MM-DD en la zona horaria de México
+  const mexicoString = MEXICO_YMD_FORMATTER.format(parsed);
+  const year = parseInt(mexicoString.slice(0, 4), 10);
+  const month = parseInt(mexicoString.slice(5, 7), 10);
+  const day = parseInt(mexicoString.slice(8, 10), 10);
+
+  // 2. Lógica: Sábado es el día 0 de la nueva semana operativa
+  // Sun(0) -> -1, Mon(1) -> -2, ..., Fri(5) -> -6, Sat(6) -> -0
+  const dayOfWeek = new Date(Date.UTC(year, month - 1, day)).getUTCDay();
+  const diff = (dayOfWeek + 1) % 7;
+
+  return new Date(year, month - 1, day - diff, 0, 0, 0, 0).getTime();
 }
 
 /**
@@ -54,21 +146,7 @@ export function parseLocalDate(dateInput: any): Date {
  * La semana cambia a las 00:00 del sábado (hora CDMX).
  */
 export function getSaturdayOfWeek(dateInput: any = new Date()): Date {
-  const parsed = parseLocalDate(dateInput);
-  // 1. Obtener la fecha en formato YYYY-MM-DD en la zona horaria de México
-  const mexicoString = parsed.toLocaleDateString('en-CA', { timeZone: 'America/Mexico_City' });
-  const [year, month, day] = mexicoString.split('-').map(Number);
-  
-  // 2. Crear fecha a mediodía para cálculo seguro de día de semana
-  const d = new Date(year, month - 1, day, 12, 0, 0, 0);
-  
-  // 3. Lógica: Sábado es el día 0 de la nueva semana operativa
-  // Sun(0) -> -1, Mon(1) -> -2, ..., Fri(5) -> -6, Sat(6) -> -0
-  const dayOfWeek = d.getDay(); 
-  const diff = (dayOfWeek + 1) % 7;
-  
-  const saturday = new Date(year, month - 1, day - diff, 0, 0, 0, 0);
-  return saturday;
+  return new Date(getSaturdayTimestamp(dateInput));
 }
 
 /**
@@ -78,10 +156,9 @@ export function getSaturdayOfWeek(dateInput: any = new Date()): Date {
  * La Semana 1 (S1) corresponde al primer sábado de abono (+7 días del sábado de registro).
  */
 export function getCurrentLoanWeekNumber(startDateInput: any, referenceDate: Date = getMexicoNow()): number {
-  const startSat = getSaturdayOfWeek(startDateInput);
-  const currentSat = getSaturdayOfWeek(referenceDate);
-  const diffMs = currentSat.getTime() - startSat.getTime();
-  const diffWeeks = Math.round(diffMs / (1000 * 3600 * 24 * 7));
+  const startSatMs = getSaturdayTimestamp(startDateInput);
+  const currentSatMs = getSaturdayTimestamp(referenceDate);
+  const diffWeeks = Math.round((currentSatMs - startSatMs) / 604800000);
   return Math.max(0, diffWeeks);
 }
 
@@ -90,29 +167,20 @@ export function getCurrentLoanWeekNumber(startDateInput: any, referenceDate: Dat
  * para cálculos consistentes en el servidor y cliente.
  */
 export function getMexicoNow(): Date {
-  const options: Intl.DateTimeFormatOptions = {
-    timeZone: 'America/Mexico_City',
-    year: 'numeric',
-    month: 'numeric',
-    day: 'numeric',
-    hour: 'numeric',
-    minute: 'numeric',
-    second: 'numeric',
-    hour12: false
-  };
-  const formatter = new Intl.DateTimeFormat('en-US', options);
-  const parts = formatter.formatToParts(new Date());
-  
+  const parts = MEXICO_NOW_FORMATTER.formatToParts(new Date());
+
   const map: any = {};
-  parts.forEach(p => map[p.type] = p.value);
-  
+  for (let i = 0; i < parts.length; i++) {
+    map[parts[i].type] = parts[i].value;
+  }
+
   return new Date(
-    parseInt(map.year),
-    parseInt(map.month) - 1,
-    parseInt(map.day),
-    parseInt(map.hour),
-    parseInt(map.minute),
-    parseInt(map.second)
+    parseInt(map.year, 10),
+    parseInt(map.month, 10) - 1,
+    parseInt(map.day, 10),
+    parseInt(map.hour, 10),
+    parseInt(map.minute, 10),
+    parseInt(map.second, 10)
   );
 }
 
@@ -290,16 +358,21 @@ export function doesLoanHavePenalty(
   const payments = loan.payments || [];
   let missedCount = 0;
 
-  for (let i = 1; i <= baseTerm; i++) {
-    const p = payments.find(pay => pay.weekNumber === i);
-    if (p && !p.isReverted) {
+  const firstByWeek = new Map<number, any>();
+  for (let idx = 0; idx < payments.length; idx++) {
+    const pay = payments[idx];
+    const wk = pay?.weekNumber;
+    if (typeof wk === 'number' && wk >= 1 && wk <= baseTerm && !firstByWeek.has(wk)) {
+      firstByWeek.set(wk, pay);
+    }
+  }
+
+  for (const p of firstByWeek.values()) {
+    if (!p.isReverted && p.paymentType !== 'assumed') {
       const pAmount = (p.amount === null || p.amount === undefined || isNaN(p.amount)) ? 0 : p.amount;
-      if (p.paymentType !== 'assumed') {
-        if (pAmount < weeklyPayment && p.isAccumulated) {
-          missedCount++;
-        } else if ((p.isRecovered || p.paymentType === 'recovered') && p.isAccumulated) {
-          missedCount++;
-        }
+      if (p.isAccumulated && (pAmount < weeklyPayment || p.isRecovered || p.paymentType === 'recovered')) {
+        missedCount++;
+        if (missedCount >= threshold) return true;
       }
     }
     // Si no hay pago (p es undefined o isReverted), está PENDIENTE, NO cuenta como fallo acumulado
@@ -555,7 +628,8 @@ export function getLoanSemanaExtraPaidAmountForWeek(
   loan: { startDate: any; amount?: number; loanPlanId: string; payments?: any[]; hasPenalty?: boolean; status?: string; extraWeekWaived?: boolean },
   loanPlan: { termInWeeks: number; weeklyPaymentRate?: number } | undefined,
   targetWeekSaturdayDate: Date | string,
-  config?: { extraWeekMissedThreshold?: number } | null
+  config?: { extraWeekMissedThreshold?: number } | null,
+  referenceNow?: Date
 ): number {
   if (!loanPlan || !loan.startDate || !loan.payments || loan.payments.length === 0) return 0;
   if (loan.status === 'Overdue' || loan.status === 'Paid Off' || loan.status === 'Pagado desde CV') return 0;
@@ -592,7 +666,7 @@ export function getLoanSemanaExtraPaidAmountForWeek(
   }
 
   // Verificar que el préstamo no esté vencido actualmente en el sistema (según la fecha de hoy)
-  const currentLoanWeek = getCurrentLoanWeekNumber(loan.startDate, getMexicoNow());
+  const currentLoanWeek = getCurrentLoanWeekNumber(loan.startDate, referenceNow ?? getMexicoNow());
   if (currentLoanWeek > totalTerm) {
     return 0;
   }
@@ -604,8 +678,8 @@ export function getLoanSemanaExtraPaidAmountForWeek(
   loan.payments.forEach(p => {
     if (p.isReverted) return;
 
-    // Solo pagos de semana extra (weekNumber >= extraWeekNumber)
-    const isExtraWeekPayment = typeof p.weekNumber === 'number' && p.weekNumber >= extraWeekNumber;
+    // Solo pagos de semana extra (weekNumber >= extraWeekNumber, excluyendo el identificador de excedente consolidado 999)
+    const isExtraWeekPayment = typeof p.weekNumber === 'number' && p.weekNumber >= extraWeekNumber && p.weekNumber !== 999;
     if (!isExtraWeekPayment) return;
 
     const pAmount = typeof p.amount === 'number' ? p.amount : 0;

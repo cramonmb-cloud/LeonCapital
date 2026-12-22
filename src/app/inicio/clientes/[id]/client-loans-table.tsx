@@ -1,7 +1,8 @@
 'use client';
 
 import { useState, useMemo } from 'react';
-import type { Loan, LoanPlan, AppUser, Plaza, Localidad, Promotora } from '@/lib/types';
+import { useRouter } from 'next/navigation';
+import type { Loan, LoanPlan, Plaza, Localidad, Promotora } from '@/lib/types';
 import { useAuth } from '@/hooks/use-auth';
 import {
   Table,
@@ -23,7 +24,7 @@ import {
     DialogTitle,
 } from '@/components/ui/dialog';
 import { ScrollArea } from '@/components/ui/scroll-area';
-import { cn, getSaturdayOfWeek, getCurrentLoanWeekNumber, getExtraWeekThreshold, doesLoanHavePenalty } from '@/lib/utils';
+import { cn, getSaturdayOfWeek, getMexicoNow, getCurrentLoanWeekNumber, getExtraWeekThreshold, doesLoanHavePenalty } from '@/lib/utils';
 import { ManualPaymentAdjustmentDialog, type PaymentAdjustmentTag } from '@/components/manual-payment-adjustment-dialog';
 import { RemoveExtraWeekDialog } from '@/components/remove-extra-week-dialog';
 import type { AppConfig } from '@/lib/types';
@@ -32,15 +33,16 @@ import type { AppConfig } from '@/lib/types';
 interface ClientLoansTableProps {
   clientLoans: Loan[];
   loanPlans: LoanPlan[];
-  allLoans: Loan[];
-  users: AppUser[];
+  oldestLoanStartDate?: string;
+  allLoans?: Loan[];
   plazas: Plaza[];
   localidades: Localidad[];
   promotoras: Promotora[];
   appConfig?: AppConfig | null;
 }
 
-export function ClientLoansTable({ clientLoans, loanPlans, allLoans, users, plazas, localidades, promotoras, appConfig }: ClientLoansTableProps) {
+export function ClientLoansTable({ clientLoans, loanPlans, oldestLoanStartDate, allLoans = [], plazas, localidades, promotoras, appConfig }: ClientLoansTableProps) {
+  const router = useRouter();
   const { appUser } = useAuth();
   const [selectedLoan, setSelectedLoan] = useState<Loan | null>(null);
   const [isEditDialogOpen, setIsEditDialogOpen] = useState(false);
@@ -77,11 +79,22 @@ export function ClientLoansTable({ clientLoans, loanPlans, allLoans, users, plaz
     });
   }, [clientLoans]);
 
-  const allLoanWeeks = useMemo(() => 
-    Array.from(
+  const allLoanWeeks = useMemo(() => {
+    if (oldestLoanStartDate) {
+      const startSat = getSaturdayOfWeek(oldestLoanStartDate);
+      const currentSat = getSaturdayOfWeek(getMexicoNow());
+      const weeks: string[] = [];
+      let cur = new Date(currentSat.getTime());
+      while (cur.getTime() >= startSat.getTime()) {
+        weeks.push(cur.toISOString());
+        cur = new Date(cur.getTime() - 7 * 24 * 3600 * 1000);
+      }
+      return weeks;
+    }
+    return Array.from(
       new Set(allLoans.map(loan => getSaturdayOfWeek(new Date(loan.startDate || 0)).toISOString()))
-    ).sort((a, b) => new Date(b || 0).getTime() - new Date(a || 0).getTime())
-  , [allLoans]);
+    ).sort((a, b) => new Date(b || 0).getTime() - new Date(a || 0).getTime());
+  }, [oldestLoanStartDate, allLoans]);
 
   const getPlanName = (planId: string) => {
     return loanPlans.find(p => p.id === planId)?.name || 'N/A';
@@ -472,8 +485,7 @@ export function ClientLoansTable({ clientLoans, loanPlans, allLoans, users, plaz
           currentTag={adjustData.tag}
           appConfig={appConfig}
           onSuccess={() => {
-              // No es ideal, pero fuerza el refresco de los datos tras el ajuste manual
-              if (typeof window !== 'undefined') window.location.reload();
+              router.refresh();
           }}
         />
       )}
@@ -484,7 +496,7 @@ export function ClientLoansTable({ clientLoans, loanPlans, allLoans, users, plaz
           onOpenChange={setIsRemoveExtraWeekOpen}
           loan={loanForDetails}
           onSuccess={() => {
-            if (typeof window !== 'undefined') window.location.reload();
+            router.refresh();
           }}
         />
       )}

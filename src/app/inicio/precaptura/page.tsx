@@ -1,20 +1,26 @@
-import { getClients, getLoanPlans, getPlazas, getLocalidades, getPromotoras, getAppConfig, getWeeklyClosures } from '@/lib/firestore-data';
+import {
+  getCachedAppConfig,
+  getCachedLoanPlans,
+  getCachedLocalidades,
+  getCachedPlazas,
+  getCachedPromotoras,
+  getCachedWeeklyClosures,
+} from '@/lib/server-cache';
 import { PrecapturaClientPage } from '@/components/precaptura-client-page';
 
 export default async function PrecapturaPage() {
-  const [clients, loanPlans, plazas, localidades, promotoras, appConfig, closures] = await Promise.all([
-    getClients(),
-    getLoanPlans(),
-    getPlazas(),
-    getLocalidades(),
-    getPromotoras(),
-    getAppConfig(),
-    getWeeklyClosures(),
+  const [loanPlans, plazas, localidades, promotoras, appConfig, closures] = await Promise.all([
+    getCachedLoanPlans(),
+    getCachedPlazas(),
+    getCachedLocalidades(),
+    getCachedPromotoras(),
+    getCachedAppConfig(),
+    getCachedWeeklyClosures(),
   ]);
 
   return (
     <PrecapturaClientPage
-      initialClients={clients}
+      initialClients={[]}
       initialLoanPlans={loanPlans}
       initialPlazas={plazas}
       initialLocalidades={localidades}

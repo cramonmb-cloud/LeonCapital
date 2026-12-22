@@ -47,7 +47,13 @@ import type { Client, Loan, LoanPlan, Promotora, Plaza, Localidad, WeeklyClosure
 import { PlusCircle, Loader2, AlertTriangle, BadgeDollarSign, Calendar, CheckCircle2, X, Check, User, ShieldCheck } from 'lucide-react';
 import { useToast } from '@/hooks/use-toast';
 import { createLoanAction, payOffLoanAction } from '@/app/inicio/actions';
-import { useRouter } from 'next/navigation';
+
+const MEXICO_DATE_FORMATTER = new Intl.DateTimeFormat('en-CA', {
+  timeZone: 'America/Mexico_City',
+  year: 'numeric',
+  month: '2-digit',
+  day: '2-digit',
+});
 import { Textarea } from '@/components/ui/textarea';
 import { Card, CardContent } from '@/components/ui/card';
 import { IdScanner } from './id-scanner';
@@ -188,7 +194,6 @@ export function CreateLoanDialog({ clients, loanPlans, loans, plazas, localidade
   const [selectedLocalidad, setSelectedLocalidad] = useState(initialSelection?.localidadId || '');
 
   const { toast } = useToast();
-  const router = useRouter();
   const { appUser, user } = useAuth();
   const registeringUsername = (appUser?.username || user?.displayName || user?.email?.split('@')[0] || 'Usuario').trim();
   const { data: realtimeData } = useRealtimeData(
@@ -305,12 +310,7 @@ export function CreateLoanDialog({ clients, loanPlans, loans, plazas, localidade
     if (!currentPromId) return [];
 
     const mexicoNow = getMexicoNow();
-    const todayMexicoStr = new Intl.DateTimeFormat('en-CA', {
-      timeZone: 'America/Mexico_City',
-      year: 'numeric',
-      month: '2-digit',
-      day: '2-digit',
-    }).format(mexicoNow);
+    const todayMexicoStr = MEXICO_DATE_FORMATTER.format(mexicoNow);
     const currentSaturdayIso = activePlazaWeekDate.toISOString();
 
     const clientMap = new Map(clients.map(c => [c.id, c.name]));
@@ -330,12 +330,7 @@ export function CreateLoanDialog({ clients, loanPlans, loans, plazas, localidade
       // 1. Creado hoy o en las últimas 48 horas
       if (l.createdAt) {
         try {
-          const loanCreatedDate = new Intl.DateTimeFormat('en-CA', {
-            timeZone: 'America/Mexico_City',
-            year: 'numeric',
-            month: '2-digit',
-            day: '2-digit',
-          }).format(new Date(l.createdAt));
+          const loanCreatedDate = MEXICO_DATE_FORMATTER.format(new Date(l.createdAt));
           if (loanCreatedDate === todayMexicoStr) return true;
 
           const createdTime = new Date(l.createdAt).getTime();
@@ -729,9 +724,9 @@ export function CreateLoanDialog({ clients, loanPlans, loans, plazas, localidade
     
     const trimmed = rawVal.trim();
     if (trimmed.length >= 2) {
-      const matches = registeredGuarantors.filter(g => 
-        g.name.includes(trimmed)
-      );
+      const matches = registeredGuarantors
+        .filter(g => g.name.includes(trimmed))
+        .slice(0, 15);
       setMatchingGuarantors(matches);
     } else {
       setMatchingGuarantors([]);
@@ -787,31 +782,37 @@ export function CreateLoanDialog({ clients, loanPlans, loans, plazas, localidade
     
     const parsedInput = parseEndorsement(guarantorNameInput);
     const searchName = (parsedInput.name || guarantorNameInput).trim().toUpperCase();
-    const activeBackings: { clientName: string; plaza: string; localidad: string; promotora: string }[] = [];
-    
-    clients.forEach(client => {
-      if (selectedClient && client.id === selectedClient.id) return;
-      
-      if (client.endorsement) {
-        const parsed = parseEndorsement(client.endorsement);
-        if (parsed.name === searchName) {
-          const activeLoans = loans.filter(l => l.clientId === client.id && (l.status === 'Active' || l.status === 'Overdue'));
-          
-          if (activeLoans.length > 0) {
-            const promotora = promotoras.find(p => p.id === activeLoans[0].promotoraId);
-            const localidad = promotora ? localidades.find(loc => loc.id === promotora.localidadId) : null;
-            const plaza = localidad ? plazas.find(pl => pl.id === localidad.plazaId) : null;
-            
-            activeBackings.push({
-              clientName: client.name,
-              promotora: promotora?.name || '—',
-              localidad: localidad?.name || '—',
-              plaza: plaza?.name || '—'
-            });
-          }
-        }
-      }
+    const candidateClients = clients.filter(client => {
+      if (selectedClient && client.id === selectedClient.id) return false;
+      if (!client.endorsement) return false;
+      return parseEndorsement(client.endorsement).name === searchName;
     });
+    if (candidateClients.length === 0) return [];
+
+    const candidateIds = new Set(candidateClients.map(c => c.id));
+    const activeLoanByClientId = new Map<string, Loan>();
+    for (const l of loans) {
+      if (candidateIds.has(l.clientId) && (l.status === 'Active' || l.status === 'Overdue') && !activeLoanByClientId.has(l.clientId)) {
+        activeLoanByClientId.set(l.clientId, l);
+      }
+    }
+
+    const activeBackings: { clientName: string; plaza: string; localidad: string; promotora: string }[] = [];
+    for (const client of candidateClients) {
+      const firstActive = activeLoanByClientId.get(client.id);
+      if (firstActive) {
+        const promotora = promotoras.find(p => p.id === firstActive.promotoraId);
+        const localidad = promotora ? localidades.find(loc => loc.id === promotora.localidadId) : null;
+        const plaza = localidad ? plazas.find(pl => pl.id === localidad.plazaId) : null;
+        
+        activeBackings.push({
+          clientName: client.name,
+          promotora: promotora?.name || '—',
+          localidad: localidad?.name || '—',
+          plaza: plaza?.name || '—'
+        });
+      }
+    }
     
     return activeBackings;
   };
@@ -835,9 +836,9 @@ export function CreateLoanDialog({ clients, loanPlans, loans, plazas, localidade
         setActiveLoanDetails(null);
 
         if (trimmedName.length >= 2) {
-          const matches = clients.filter((client) =>
-            client.name.trim().toUpperCase().includes(trimmedName)
-          );
+          const matches = clients
+            .filter((client) => client.name.trim().toUpperCase().includes(trimmedName))
+            .slice(0, 15);
           setMatchingClients(matches);
         } else {
           setMatchingClients([]);
@@ -957,12 +958,7 @@ export function CreateLoanDialog({ clients, loanPlans, loans, plazas, localidade
                 const plan = loanPlans.find(p => p.id === values.loanPlanId);
                 const weeklyPayment = plan ? (Number(values.amount) / 1000) * plan.weeklyPaymentRate : 0;
                 const ratePerThousand = plan ? plan.weeklyPaymentRate : 0;
-                const todayMexicoStr = new Intl.DateTimeFormat('en-CA', {
-                  timeZone: 'America/Mexico_City',
-                  year: 'numeric',
-                  month: '2-digit',
-                  day: '2-digit',
-                }).format(new Date());
+                const todayMexicoStr = MEXICO_DATE_FORMATTER.format(new Date());
 
                 const newLoanId = (result as any).loanId || `local-${Date.now()}-${Math.random().toString(36).substring(2, 7)}`;
 
@@ -987,7 +983,6 @@ export function CreateLoanDialog({ clients, loanPlans, loans, plazas, localidade
                     description: `El préstamo para ${values.clientName} ha sido registrado. Puedes continuar capturando el siguiente cliente.`,
                 });
                 
-                router.refresh();
                 setShowIncompleteModal(false);
                 setFormValues(null);
                 // NO cerramos la ventana: volvemos al paso 1 para capturar al siguiente cliente

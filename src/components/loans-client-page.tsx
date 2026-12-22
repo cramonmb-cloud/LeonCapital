@@ -1,7 +1,7 @@
 'use client';
 
 import { useState, useEffect, useMemo } from 'react';
-import { MoreHorizontal, CheckCircle2, XCircle, Circle, AlertCircle, FileDown, Loader2, CalendarCog, BadgeDollarSign, Filter, ChevronDown, ChevronUp, RotateCcw, Search, Coins, ArrowUpRight, Check, History, ShieldAlert, UserCog, CalendarX2, Unlock, Building2, User } from 'lucide-react';
+import { MoreHorizontal, CheckCircle2, XCircle, Circle, AlertCircle, FileDown, Loader2, Calendar, CalendarCog, BadgeDollarSign, Filter, ChevronDown, ChevronUp, RotateCcw, Search, Coins, ArrowUpRight, Check, History, ShieldAlert, UserCog, CalendarX2, Unlock, Building2, User } from 'lucide-react';
 import { Button } from '@/components/ui/button';
 import {
   Card,
@@ -78,9 +78,9 @@ import {
   getMaxActiveOperationalWeekAcrossPlazas,
   getWeekSaturdayDate,
 } from '@/lib/closure-utils';
-import jsPDF from 'jspdf';
-import 'jspdf-autotable';
+import type jsPDF from 'jspdf';
 import type { UserOptions } from 'jspdf-autotable';
+import { loadJsPDF } from '@/lib/export-utils';
 import { useAuth } from '@/hooks/use-auth';
 import { useToast } from '@/hooks/use-toast';
 import { accumulateAssumedPaymentsAction, changeLoansDateAction, changeLoansPromotoraAction, payOffLoanAction, revertPaymentsForWeekAction, applyCarteraVencidaAbonoAction } from '@/app/inicio/actions';
@@ -1012,7 +1012,7 @@ export function LoansClientPage({ initialClients, initialLoanPlans, initialPlaza
                 gestor: overdueGestores[loanId]
               }));
 
-            const result = await accumulateAssumedPaymentsAction(loanIds, appUser?.id, undefined, overdueList);
+            const result = await accumulateAssumedPaymentsAction(loanIds, appUser?.id, activePlazaWeekStr || undefined, overdueList);
             if (result && result.success) {
                 setOverdueAbonos({});
                 toast({
@@ -1103,7 +1103,6 @@ export function LoansClientPage({ initialClients, initialLoanPlans, initialPlaza
                     description: `Se formalizaron los pagos hasta el ${formatDate(selectedCutoffWeek)}. ${result.message}`,
                 });
                 setAccumulateAllDialogOpen(false);
-                router.refresh();
             } else {
                 throw new Error(result?.message || 'Ocurrió un error inesperado al acumular pagos.');
             }
@@ -1258,10 +1257,11 @@ export function LoansClientPage({ initialClients, initialLoanPlans, initialPlaza
         return false;
     };
 
-    const handleExportPDF = () => {
+    const handleExportPDF = async () => {
         if (filteredLoans.length === 0 || !selectedWeek) return;
 
-        const doc = new jsPDF({ orientation: 'landscape', unit: 'pt', format: 'letter' }) as jsPDFWithAutoTable;
+        const JsPDFCtor = await loadJsPDF();
+        const doc = new JsPDFCtor({ orientation: 'landscape', unit: 'pt', format: 'letter' }) as jsPDFWithAutoTable;
         const pageWidth = doc.internal.pageSize.getWidth();
         const topMargin = 60;
         const margin = 30;
@@ -1729,8 +1729,9 @@ export function LoansClientPage({ initialClients, initialLoanPlans, initialPlaza
                     </SelectContent>
                 </Select>
                 {selectedPlaza && (
-                  <Badge variant="outline" className="h-10 px-2.5 text-[11px] font-bold border-blue-200 bg-blue-50 text-blue-800 dark:bg-blue-950/40 dark:border-blue-800 dark:text-blue-200 shrink-0">
-                    Semana activa: {formatWeekLabelDMY(activePlazaWeekStr)}
+                  <Badge variant="outline" className="h-10 px-3.5 text-xs font-extrabold border-0 bg-blue-600 text-white shadow-md rounded-xl shrink-0 gap-1.5 dark:bg-blue-600 dark:text-white">
+                    <Calendar className="h-4 w-4 shrink-0" />
+                    <span>Semana activa: {formatWeekLabelDMY(activePlazaWeekStr)}</span>
                   </Badge>
                 )}
                 <div className="w-full md:w-auto">
@@ -2299,11 +2300,16 @@ export function LoansClientPage({ initialClients, initialLoanPlans, initialPlaza
                     <Button 
                         onClick={handleAccumulatePayments} 
                         disabled={(!hasAssumedPayments && totalEnteredOverdueAbonos === 0) || isAccumulating}
+                        title={activePlazaWeekStr ? `Acumular pagos pendientes hasta la semana del ${formatDate(activePlazaWeekStr)}` : undefined}
                     >
                         {isAccumulating ? (
                             <Loader2 className="mr-2 h-4 w-4 animate-spin" />
                         ) : null}
-                        {isAccumulating ? 'Acumulando...' : 'Acumular Pagos de la Semana'}
+                        {isAccumulating
+                            ? 'Acumulando...'
+                            : activePlazaWeekStr
+                                ? `Acumular Pagos de ${formatDate(activePlazaWeekStr)}`
+                                : 'Acumular Pagos de la Semana'}
                     </Button>
                 </CardFooter>
             )}
@@ -2875,7 +2881,7 @@ export function LoansClientPage({ initialClients, initialLoanPlans, initialPlaza
             clientName={getClientName(loanToRemoveExtraWeek.clientId)}
             onSuccess={() => {
                 setLoanToRemoveExtraWeek(null);
-                if (typeof window !== 'undefined') window.location.reload();
+                router.refresh();
             }}
         />
     )}

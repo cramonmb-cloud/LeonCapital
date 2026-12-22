@@ -1,6 +1,7 @@
 'use client';
 
 import { useState, useMemo, useEffect } from 'react';
+import { useRouter } from 'next/navigation';
 import { Card, CardContent } from '@/components/ui/card';
 import { Badge } from '@/components/ui/badge';
 import { Button } from '@/components/ui/button';
@@ -57,6 +58,7 @@ export function OverdueCard({
     appConfig,
     viewMode = 'card'
 }: OverdueCardProps) {
+    const router = useRouter();
     const { client, loan, loanPlan, hierarchy } = details;
     const [paymentDialogOpen, setPaymentDialogOpen] = useState(false);
     const [detailModalOpen, setDetailModalOpen] = useState(false);
@@ -840,7 +842,7 @@ export function OverdueCard({
                 initialAmount={isOverduePortfolio ? metrics.baseArrears : metrics.totalDue}
                 expectedAmount={isOverduePortfolio ? metrics.baseArrears : metrics.totalDue}
                 onPaymentRegistered={() => {
-                    if (typeof window !== 'undefined') window.location.reload();
+                    router.refresh();
                 }}
             />
 
@@ -855,7 +857,7 @@ export function OverdueCard({
                     clientName={client.name}
                     appConfig={appConfig}
                     onSuccess={() => {
-                        if (typeof window !== 'undefined') window.location.reload();
+                        router.refresh();
                     }}
                 />
             )}

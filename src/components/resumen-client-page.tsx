@@ -1,6 +1,6 @@
 'use client';
 
-import { useState, useMemo, useEffect } from 'react';
+import { useState, useMemo, useEffect, useCallback, useDeferredValue } from 'react';
 import { Card, CardContent, CardHeader, CardTitle } from '@/components/ui/card';
 import { Button } from '@/components/ui/button';
 import { Input } from '@/components/ui/input';
@@ -26,11 +26,19 @@ import {
   toWeekStr,
 } from '@/lib/closure-utils';
 import type { Client, LoanPlan, Loan, Plaza, Localidad, Promotora, AppConfig, PromotoraSettlement, WeeklyClosure } from '@/lib/types';
-import { computePromotoraWeekMetrics } from '@/lib/settlement-calculator';
-import { syncResumenWeekAction, syncResumenWeeksRangeAction, syncSinglePromotoraInResumenAction } from '@/app/inicio/resumen/actions';
-import jsPDF from 'jspdf';
-import 'jspdf-autotable';
+import { collection, query, where } from 'firebase/firestore';
+import { db } from '@/lib/firebase';
+import { computePromotoraWeekMetrics, indexLoanPlans } from '@/lib/settlement-calculator';
+import {
+  syncResumenWeekAction,
+  syncResumenWeeksRangeAction,
+  syncSinglePromotoraInResumenAction,
+  getResumenComputedWeeksAction,
+  getResumenPromotoraLoansAction,
+} from '@/app/inicio/resumen/actions';
+import type jsPDF from 'jspdf';
 import type { UserOptions } from 'jspdf-autotable';
+import { loadJsPDF } from '@/lib/export-utils';
 
 interface jsPDFWithAutoTable extends jsPDF {
   autoTable: (options: UserOptions) => jsPDF;
@@ -97,23 +105,26 @@ export function ResumenClientPage({
   const { toast } = useToast();
   const { appUser } = useAuth();
   const { data: realtime } = useRealtimeData({
-    clients: initialClients,
     loanPlans: initialLoanPlans,
     plazas: initialPlazas,
     localidades: initialLocalidades,
     promotoras: initialPromotoras,
     promotoraSettlements: initialSettlements,
     weeklyClosures: initialClosures,
+    config: initialConfig || null,
+  }, {
+    enabledCollections: ['weeklyClosures', 'config'],
   });
 
-  // Combine SSR with realtime
-  const loans = realtime?.loans?.length ? realtime.loans : [];
-  const clients = realtime?.clients?.length ? realtime.clients : initialClients;
+  // Catalogs & closures stay lightweight without subscribing to 4,444 loans or 2,351 clients
   const loanPlans = realtime?.loanPlans?.length ? realtime.loanPlans : initialLoanPlans;
   const plazas = realtime?.plazas?.length ? realtime.plazas : initialPlazas;
   const localidades = realtime?.localidades?.length ? realtime.localidades : initialLocalidades;
   const promotoras = realtime?.promotoras?.length ? realtime.promotoras : initialPromotoras;
-  const savedSettlements = realtime?.promotoraSettlements?.length ? realtime.promotoraSettlements : initialSettlements;
+  const [liveSettlements, setLiveSettlements] = useState<PromotoraSettlement[] | null>(null);
+  const [computedByKey, setComputedByKey] = useState<Record<string, PromotoraSettlement>>({});
+  const [isLoadingComputed, setIsLoadingComputed] = useState<boolean>(false);
+  const savedSettlements = liveSettlements ?? initialSettlements;
   const weeklyClosures = realtime?.weeklyClosures?.length ? realtime.weeklyClosures : initialClosures;
   const config = realtime?.config || initialConfig;
   const closureStartWeek = useMemo(() => getClosureStartWeek(config), [config]);
@@ -159,8 +170,15 @@ export function ResumenClientPage({
 
   // Filters
   const [searchTerm, setSearchTerm] = useState<string>('');
+  const deferredSearchTerm = useDeferredValue(searchTerm);
   const [sortBy, setSortBy] = useState<'promotora' | 'plaza' | 'venta' | 'debe' | 'falla' | 'total'>('plaza');
   const [sortOrder, setSortOrder] = useState<'asc' | 'desc'>('asc');
+
+  // Detail Modal State
+  const [detailPromotora, setDetailPromotora] = useState<ResumenRow | null>(null);
+  const [detailLoans, setDetailLoans] = useState<Loan[]>([]);
+  const [detailClientNames, setDetailClientNames] = useState<Record<string, string>>({});
+  const [isLoadingDetailLoans, setIsLoadingDetailLoans] = useState<boolean>(false);
 
   useEffect(() => {
     if (allAvailableWeeks.length === 0) return;
@@ -175,9 +193,6 @@ export function ResumenClientPage({
       setStartWeek(validStrs[Math.min(3, validStrs.length - 1)]);
     }
   }, [allAvailableWeeks, selectedWeek, startWeek, endWeek]);
-
-  // Detail Modal State
-  const [detailPromotora, setDetailPromotora] = useState<ResumenRow | null>(null);
 
   // Determine active weeks in current selection
   const activeWeeks = useMemo(() => {
@@ -219,18 +234,66 @@ export function ResumenClientPage({
     return map;
   }, [savedSettlements]);
 
-  // Loans by promotora
-  const loansByPromotora = useMemo(() => {
-    const map = new Map<string, Loan[]>();
-    loans.forEach((loan: Loan) => {
-      if (!loan.promotoraId) return;
-      if (parseLocalDate(loan.startDate) < new Date('2026-03-01T00:00:00')) return;
-      const list = map.get(loan.promotoraId) || [];
-      list.push(loan);
-      map.set(loan.promotoraId, list);
-    });
-    return map;
-  }, [loans]);
+  const refreshResumenFromServer = useCallback(async (targetWeeks: string[], targetMode: 'hybrid' | 'live') => {
+    if (targetWeeks.length === 0) return;
+    setIsLoadingComputed(true);
+    try {
+      const res = await getResumenComputedWeeksAction({
+        weekDates: targetWeeks,
+        mode: targetMode,
+      });
+      if (res.success) {
+        if (res.computedByKey) {
+          setComputedByKey((prev) => ({ ...prev, ...res.computedByKey }));
+        }
+        if (res.settlements) {
+          setLiveSettlements((prev) => {
+            const merged = new Map<string, PromotoraSettlement>();
+            (prev ?? initialSettlements).forEach((s) => merged.set(s.id, s));
+            res.settlements!.forEach((s) => merged.set(s.id, s));
+            return Array.from(merged.values());
+          });
+        }
+      }
+    } catch (err) {
+      console.error('Error refreshing Resumen metrics:', err);
+    } finally {
+      setIsLoadingComputed(false);
+    }
+  }, [initialSettlements]);
+
+  // Fetch lightweight server-computed metrics when active weeks or calcMode changes
+  useEffect(() => {
+    if (activeWeeks.length === 0) return;
+    void refreshResumenFromServer(activeWeeks, calcMode);
+  }, [activeWeeks, calcMode, refreshResumenFromServer]);
+
+  // Lazy-fetch ONLY the selected promotora's loans + client names when Detail Modal opens
+  useEffect(() => {
+    if (!detailPromotora) {
+      setDetailLoans([]);
+      setDetailClientNames({});
+      return;
+    }
+    let cancelled = false;
+    setIsLoadingDetailLoans(true);
+    getResumenPromotoraLoansAction({ promotoraId: detailPromotora.promotoraId })
+      .then((res) => {
+        if (cancelled) return;
+        if (res.success) {
+          setDetailLoans(res.loans || []);
+          setDetailClientNames(res.clientNamesById || {});
+        }
+      })
+      .finally(() => {
+        if (!cancelled) setIsLoadingDetailLoans(false);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [detailPromotora]);
+
+  const loanPlansMap = useMemo(() => indexLoanPlans(loanPlans), [loanPlans]);
 
   // Compute summary rows for all promotoras
   const rows: ResumenRow[] = useMemo(() => {
@@ -259,8 +322,6 @@ export function ResumenClientPage({
       let closedCount = 0;
       let savedCount = 0;
 
-      const pLoans = loansByPromotora.get(pId) || [];
-
       activeWeeks.forEach(w => {
         const docId = `${pId}_${w}`;
         const saved = calcMode === 'live' ? null : settlementLookup.get(docId);
@@ -283,17 +344,9 @@ export function ResumenClientPage({
           let effectiveSemExt = Number(saved.semExt) || 0;
 
           // Si el registro guardado no está cerrado y tiene valores en 0 o desactualizados
-          // frente a los préstamos reales capturados, recalcular dinámicamente:
-          if (!saved.isClosed) {
-            const computed = computePromotoraWeekMetrics({
-              promotoraId: pId,
-              promotoraName: promotora.name,
-              targetWeekStr: w,
-              loans: pLoans,
-              loanPlans,
-              config,
-            });
-
+          // frente a los préstamos reales capturados, recalcular dinámicamente desde el servidor:
+          const computed = computedByKey[docId];
+          if (!saved.isClosed && computed) {
             if (effectiveVenta === 0 && computed.venta > 0) {
               effectiveVenta = computed.venta;
             }
@@ -341,13 +394,15 @@ export function ResumenClientPage({
           sumAdelSal += effectiveAdelSal;
           sumSemExt += effectiveSemExt;
         } else {
-          // Dynamic calculation
-          const computed = computePromotoraWeekMetrics({
+          // Server-computed dynamic metrics (or zeroed fallback while loading)
+          const computed = computedByKey[docId] || computePromotoraWeekMetrics({
             promotoraId: pId,
             promotoraName: promotora.name,
             targetWeekStr: w,
-            loans: pLoans,
+            loans: [],
             loanPlans,
+            promotoraLoans: [],
+            loanPlansMap,
             config,
           });
 
@@ -400,7 +455,7 @@ export function ResumenClientPage({
         totalWeeksEvaluated: activeWeeks.length,
       };
     });
-  }, [activeWeeks, promotoras, locMap, plazaMap, loansByPromotora, loanPlans, config, settlementLookup, calcMode]);
+  }, [activeWeeks, promotoras, locMap, plazaMap, computedByKey, loanPlans, loanPlansMap, config, settlementLookup, calcMode]);
 
   // Filtered and sorted rows
   const filteredRows = useMemo(() => {
@@ -410,8 +465,8 @@ export function ResumenClientPage({
       result = result.filter(r => r.plazaId === selectedPlaza);
     }
 
-    if (searchTerm.trim()) {
-      const q = searchTerm.toLowerCase().trim();
+    if (deferredSearchTerm.trim()) {
+      const q = deferredSearchTerm.toLowerCase().trim();
       result = result.filter(r => 
         r.promotoraName.toLowerCase().includes(q) ||
         r.localidadName.toLowerCase().includes(q) ||
@@ -444,7 +499,7 @@ export function ResumenClientPage({
       if (valA > valB) return sortOrder === 'asc' ? 1 : -1;
       return 0;
     });
-  }, [rows, selectedPlaza, searchTerm, sortBy, sortOrder]);
+  }, [rows, selectedPlaza, deferredSearchTerm, sortBy, sortOrder]);
 
   // Overall KPI sums
   const totals = useMemo(() => {
@@ -509,6 +564,7 @@ export function ResumenClientPage({
       }
 
       if (res.success) {
+        await refreshResumenFromServer(activeWeeks, calcMode);
         toast({
           title: 'Sincronización Completada',
           description: res.message,
@@ -545,6 +601,7 @@ export function ResumenClientPage({
       });
 
       if (res.success) {
+        await refreshResumenFromServer(activeWeeks, calcMode);
         toast({
           title: 'Grupo Sincronizado',
           description: promotoraName ? `${promotoraName}: ${res.message}` : res.message,
@@ -628,14 +685,15 @@ export function ResumenClientPage({
   };
 
   // Export to PDF (Diseño Profesional en Tinta Negra para Impresión Oficial)
-  const handleExportPDF = () => {
+  const handleExportPDF = async () => {
     if (filteredRows.length === 0) {
       toast({ title: 'Sin datos', description: 'No hay filas para imprimir.', variant: 'destructive' });
       return;
     }
 
     try {
-      const doc = new jsPDF({
+      const JsPDFCtor = await loadJsPDF();
+      const doc = new JsPDFCtor({
         orientation: 'landscape',
         unit: 'pt',
         format: 'letter'
@@ -982,11 +1040,14 @@ export function ResumenClientPage({
     }
   };
 
-  // Loans detail for modal
+  // Loans detail for modal (loaded on-demand for only the inspected promotora)
   const modalDetailLoans = useMemo(() => {
     if (!detailPromotora) return [];
-    return loansByPromotora.get(detailPromotora.promotoraId) || [];
-  }, [detailPromotora, loansByPromotora]);
+    return detailLoans.filter((loan) => {
+      if (!loan.startDate) return true;
+      return parseLocalDate(loan.startDate) >= new Date('2026-03-01T00:00:00');
+    });
+  }, [detailPromotora, detailLoans]);
 
   return (
     <div className="space-y-4 pb-12">
@@ -1638,7 +1699,16 @@ export function ResumenClientPage({
                   </TableRow>
                 </TableHeader>
                 <TableBody>
-                  {modalDetailLoans.length === 0 ? (
+                  {isLoadingDetailLoans ? (
+                    <TableRow>
+                      <TableCell colSpan={5} className="text-center py-6 text-slate-500">
+                        <span className="inline-flex items-center gap-2 text-xs font-medium">
+                          <Loader2 className="w-4 h-4 animate-spin text-blue-600" />
+                          Cargando préstamos del grupo...
+                        </span>
+                      </TableCell>
+                    </TableRow>
+                  ) : modalDetailLoans.length === 0 ? (
                     <TableRow>
                       <TableCell colSpan={5} className="text-center py-4 text-slate-500">
                         No hay préstamos registrados para esta promotora.
@@ -1646,12 +1716,12 @@ export function ResumenClientPage({
                     </TableRow>
                   ) : (
                     modalDetailLoans.slice(0, 50).map((loan: Loan) => {
-                      const client = clients.find((c: Client) => c.id === loan.clientId);
+                      const clientName = detailClientNames[loan.clientId] || 'Cliente';
                       const paymentsCount = (loan.payments || []).filter(p => !p.isReverted).length;
                       return (
                         <TableRow key={loan.id} className="border-b">
                           <TableCell className="py-1.5 px-2 font-semibold text-slate-900 dark:text-zinc-100">
-                            {client ? client.name : 'Cliente'}
+                            {clientName}
                           </TableCell>
                           <TableCell className="py-1.5 px-2 text-slate-600 dark:text-zinc-400">
                             {loan.startDate ? parseLocalDate(loan.startDate).toLocaleDateString('es-MX') : '—'}
