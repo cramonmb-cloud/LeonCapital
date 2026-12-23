@@ -70,7 +70,7 @@ import type { Client, Loan, LoanPlan, Payment, Plaza, Localidad, Promotora, AppU
 import { RegisterPaymentDialog } from './register-payment-dialog';
 import { RemoveExtraWeekDialog } from './remove-extra-week-dialog';
 import { useRouter } from 'next/navigation';
-import { cn, getSaturdayOfWeek, getMexicoNow, getCurrentLoanWeekNumber, parseLocalDate, getExtraWeekThreshold, doesLoanHavePenalty, getPaymentCollectionDate } from '@/lib/utils';
+import { cn, getSaturdayOfWeek, getMexicoNow, getCurrentLoanWeekNumber, parseLocalDate, getExtraWeekThreshold, doesLoanHavePenalty, getPaymentCollectionDate, calculateLoanAdelantoEntranteForWeek } from '@/lib/utils';
 import {
   formatWeekLabelDMY,
   getActiveOperationalWeekForPlaza,
@@ -526,10 +526,37 @@ export function LoansClientPage({ initialClients, initialLoanPlans, initialPlaza
       nowRef: activePlazaWeekDate,
       config: data?.config || initialConfig,
     });
+    // Solo en este modal de Resumen dentro de Préstamos: incluir los pagos de Semana 1+
+    // registrados en préstamos colocados en la semana activa (guardados como 'regular'
+    // aunque su primer vencimiento sea la semana siguiente), sin incluir la cuota de la
+    // semana actual de créditos ya en curso y sin afectar Debes ni Resumen Operativo.
+    const weekSatTime = getSaturdayOfWeek(activePlazaWeekDate).getTime();
+    let adelEnt = metrics.adelEnt || 0;
+    for (const loan of promLoans) {
+      const loanSatTime = getSaturdayOfWeek(parseLocalDate(loan.startDate)).getTime();
+      if (loanSatTime !== weekSatTime) continue;
+
+      const alreadyCounted = calculateLoanAdelantoEntranteForWeek(loan, activePlazaWeekDate);
+      const startWeekPaid = (loan.payments || []).reduce((sum, p) => {
+        if (p.isReverted || p.paymentType === 'assumed' || p.isRecovered || p.paymentType === 'recovered') {
+          return sum;
+        }
+        if (p.registeredWeekDate && getSaturdayOfWeek(parseLocalDate(p.registeredWeekDate)).getTime() !== weekSatTime) {
+          return sum;
+        }
+        const amt = Number(p.amount) || 0;
+        return amt > 0 ? sum + amt : sum;
+      }, 0);
+
+      if (startWeekPaid > alreadyCounted) {
+        adelEnt += startWeekPaid - alreadyCounted;
+      }
+    }
+
     return {
       venta: metrics.venta || 0,
       falla: metrics.falla || 0,
-      adelEnt: metrics.adelEnt || 0,
+      adelEnt,
       recuperado: metrics.recuperado || 0,
     };
   }, [
