@@ -372,7 +372,9 @@ export async function registerPaymentAction(loanId: string, paymentStartDate: Da
 
             const loanStartDate = parseFirestoreDate(loan.startDate);
             const loanStartSat = getSaturdayOfWeek(loanStartDate);
-            const currentLoanWeek = Math.max(1, getCurrentLoanWeekNumber(loanStartDate, activeWeekDate));
+            // Preservar semana 0 para préstamos colocados en la semana activa:
+            // cualquier pago en S1+ durante la semana de colocación ES un adelanto entrante.
+            const currentLoanWeek = Math.max(0, getCurrentLoanWeekNumber(loanStartDate, activeWeekDate));
             const baseTerm = loanPlan.termInWeeks;
 
             // Reemplazar o añadir el pago con distribución o procesar eliminación
@@ -425,7 +427,7 @@ export async function registerPaymentAction(loanId: string, paymentStartDate: Da
                 });
 
                 // 1. Cubrir la semana en curso (startingWeekNumber)
-                const isStartAdvance = startingWeekNumber > currentLoanWeek;
+                const isStartAdvance = startingWeekNumber > currentLoanWeek && amountPaid > 0;
                 const existingStartP = currentPayments.find(p => p.weekNumber === startingWeekNumber);
                 const isRecoveredStart = Boolean(
                     existingStartP?.isRecovered || 
