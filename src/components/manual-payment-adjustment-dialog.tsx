@@ -29,6 +29,7 @@ import { manualAdjustPaymentAction } from '@/app/inicio/actions';
 import { useAuth } from '@/hooks/use-auth';
 import { Alert, AlertDescription, AlertTitle } from './ui/alert';
 import { getExtraWeekThreshold, cn } from '@/lib/utils';
+import { addWeeksToWeekStr, formatWeekLabelDMY, toWeekStr } from '@/lib/closure-utils';
 import { RemoveExtraWeekDialog } from './remove-extra-week-dialog';
 
 const formSchema = z.object({
@@ -42,6 +43,7 @@ const formSchema = z.object({
     }, {
       message: 'El monto debe ser un número positivo o "0000000".'
     }),
+  registeredWeekDate: z.string().optional(),
   password: z.string().min(1, 'La contraseña de autorización es obligatoria.'),
 });
 
@@ -94,11 +96,21 @@ export function ManualPaymentAdjustmentDialog({
     return 'pagado';
   };
 
+  const dueWeekStr = addWeeksToWeekStr(toWeekStr(loan.startDate), weekNumber);
+  const getDefaultAdvanceWeekDate = () => {
+    const p = loan.payments?.find(pay => pay.weekNumber === weekNumber && !pay.isReverted);
+    if (p?.registeredWeekDate && p.registeredWeekDate < dueWeekStr) {
+      return toWeekStr(p.registeredWeekDate);
+    }
+    return addWeeksToWeekStr(dueWeekStr, -1);
+  };
+
   const form = useForm<AdjustmentFormValues>({
     resolver: zodResolver(formSchema),
     defaultValues: {
       tag: getInitialTag(),
       amountPaid: currentAmount !== null && currentAmount !== undefined ? currentAmount.toString() : '0',
+      registeredWeekDate: getDefaultAdvanceWeekDate(),
       password: '',
     },
   });
@@ -111,6 +123,7 @@ export function ManualPaymentAdjustmentDialog({
       form.reset({
         tag: initialTag,
         amountPaid: currentAmount !== null && currentAmount !== undefined ? currentAmount.toString() : '0',
+        registeredWeekDate: getDefaultAdvanceWeekDate(),
         password: '',
       });
     }
@@ -122,6 +135,9 @@ export function ManualPaymentAdjustmentDialog({
       form.setValue('amountPaid', '0');
     } else if (form.getValues('amountPaid') === '0' && currentAmount > 0) {
       form.setValue('amountPaid', currentAmount.toString());
+    }
+    if (tag === 'adelanto' && !form.getValues('registeredWeekDate')) {
+      form.setValue('registeredWeekDate', getDefaultAdvanceWeekDate());
     }
   };
 
@@ -135,13 +151,17 @@ export function ManualPaymentAdjustmentDialog({
     try {
       const isDeletion = values.tag === 'limpiar' || values.amountPaid === '0000000';
       const numericAmount = isDeletion ? -1 : parseFloat(values.amountPaid);
+      const selectedRegWeek = values.tag === 'adelanto' && values.registeredWeekDate
+        ? toWeekStr(values.registeredWeekDate)
+        : undefined;
 
       const result = await manualAdjustPaymentAction(
         loan.id, 
         weekNumber, 
         values.tag, 
         numericAmount, 
-        appUser?.id
+        appUser?.id,
+        selectedRegWeek
       );
 
       if (result.success) {
@@ -155,7 +175,9 @@ export function ManualPaymentAdjustmentDialog({
             ? `Se ha limpiado el abono de la semana ${weekNumber}, dejándolo disponible como nuevo para registro posterior.`
             : isDeletion
               ? `Se ha eliminado el abono de la semana ${weekNumber} y restablecido su estado.`
-              : `El abono de la semana ${weekNumber} ha sido procesado como ${values.tag.toUpperCase()} por ${new Intl.NumberFormat('es-MX', { style: 'currency', currency: 'MXN' }).format(Math.max(0, numericAmount))}.`,
+              : (values.tag === 'adelanto' && numericAmount === 0)
+                ? `El abono de la semana ${weekNumber} ha sido marcado como ADELANTO por la cuota semanal${selectedRegWeek ? ` (ingresado el ${formatWeekLabelDMY(selectedRegWeek)})` : ''}.`
+                : `El abono de la semana ${weekNumber} ha sido procesado como ${values.tag.toUpperCase()} por ${new Intl.NumberFormat('es-MX', { style: 'currency', currency: 'MXN' }).format(Math.max(0, numericAmount))}${selectedRegWeek ? ` (ingresado el ${formatWeekLabelDMY(selectedRegWeek)})` : ''}.`,
         });
         onOpenChange(false);
         if (onSuccess) onSuccess();
@@ -332,6 +354,32 @@ export function ManualPaymentAdjustmentDialog({
                 )}
               />
 
+              {selectedTag === 'adelanto' && (
+                <FormField
+                  control={form.control}
+                  name="registeredWeekDate"
+                  render={({ field }) => (
+                    <FormItem>
+                      <FormLabel className="font-bold text-xs uppercase text-blue-700 dark:text-blue-300">
+                        Semana en que ingresó el adelanto
+                      </FormLabel>
+                      <FormControl>
+                        <Input
+                          type="date"
+                          {...field}
+                          max={addWeeksToWeekStr(dueWeekStr, -1)}
+                          className="h-10 border-2 border-blue-200 dark:border-blue-800 focus:ring-blue-500 font-semibold"
+                        />
+                      </FormControl>
+                      <p className="text-[10px] text-blue-700 dark:text-blue-300 mt-1">
+                        Debe ser anterior a la cuota ({formatWeekLabelDMY(dueWeekStr)}). Aparecerá como <strong>Adelanto Entrante</strong> en esa semana y <strong>Adelanto Saliente</strong> en {formatWeekLabelDMY(dueWeekStr)}.
+                      </p>
+                      <FormMessage />
+                    </FormItem>
+                  )}
+                />
+              )}
+
               <FormField
                 control={form.control}
                 name="password"
@@ -372,7 +420,7 @@ export function ManualPaymentAdjustmentDialog({
               <AlertCircle className="h-4 w-4 text-amber-600" />
               <AlertTitle className="text-amber-800 dark:text-amber-200 font-bold text-xs">Aviso de Semana Extra</AlertTitle>
               <AlertDescription className="text-[10px] text-amber-700 dark:text-amber-300">
-                Si el préstamo ya alcanzó el umbral de {getExtraWeekThreshold(appConfig)} fallo(s), la semana extra se mantendrá como penalización. Si se marca como Adelanto, impactará como abono saliente en Debe.
+                Si el préstamo ya alcanzó el umbral de {getExtraWeekThreshold(appConfig)} fallo(s), la semana extra se mantendrá como penalización. Si se marca como Adelanto, impactará como Adelanto Entrante en la semana en que ingresó y como Adelanto Saliente en la semana de la cuota en Debe.
               </AlertDescription>
             </Alert>
 

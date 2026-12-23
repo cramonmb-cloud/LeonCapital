@@ -95,7 +95,7 @@ export async function buildWeeklySheetDesign2Doc(
     promotoraName,
     ejecutivoName = '',
     supervisorName = '',
-    businessName = 'LEÓN CAPITAL',
+    businessName = 'CREDICONTROL',
     totalAmount,
     latestVencimientoDate,
     loansWithPenalty,
@@ -474,7 +474,7 @@ export async function buildWeeklySheetDesign2Doc(
   const totalPages = doc.getNumberOfPages();
   const footerLineY = pageHeight - 36;
   const footerTextY = pageHeight - 24;
-  const footerLabel = `© ${new Date().getFullYear()} ${businessName.trim().toUpperCase() || 'LEÓN CAPITAL'}`;
+  const footerLabel = `© ${new Date().getFullYear()} ${businessName.trim().toUpperCase() || 'CREDICONTROL'}`;
 
   for (let p = 1; p <= totalPages; p++) {
     doc.setPage(p);

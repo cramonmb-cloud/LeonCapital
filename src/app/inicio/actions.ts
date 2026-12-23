@@ -14,6 +14,8 @@ import {
     resolveActiveWeekForPromotoraServer,
 } from '@/lib/closure-server';
 import {
+    addWeeksToWeekStr,
+    formatDateToYMD,
     formatWeekLabelDMY,
     getActiveOperationalWeekForPlaza,
     getWeekSaturdayDate,
@@ -427,12 +429,27 @@ export async function registerPaymentAction(loanId: string, paymentStartDate: Da
                 });
 
                 // 1. Cubrir la semana en curso (startingWeekNumber)
-                const isStartAdvance = startingWeekNumber > currentLoanWeek && amountPaid > 0;
                 const existingStartP = currentPayments.find(p => p.weekNumber === startingWeekNumber);
-                const isRecoveredStart = Boolean(
+                const startWeekSatStr = addWeeksToWeekStr(formatDateToYMD(loanStartSat), startingWeekNumber);
+                const existingStartWasEarlierAdvance = Boolean(
+                    existingStartP &&
+                    !existingStartP.isReverted &&
+                    (
+                        existingStartP.isAdvance ||
+                        existingStartP.paymentType === 'adelanto_entrante' ||
+                        (existingStartP.registeredWeekDate && existingStartP.registeredWeekDate < startWeekSatStr)
+                    )
+                );
+                const isStartAdvance = amountPaid > 0 && (startingWeekNumber > currentLoanWeek || existingStartWasEarlierAdvance);
+                const isRecoveredStart = !isStartAdvance && Boolean(
                     existingStartP?.isRecovered || 
                     (existingStartP && existingStartP.amount < weeklyPayment && existingStartP.paymentType !== 'assumed' && !existingStartP.isReverted)
                 );
+                const startRegisteredWeekDate = isStartAdvance
+                    ? ((existingStartP?.registeredWeekDate && existingStartP.registeredWeekDate < startWeekSatStr)
+                        ? existingStartP.registeredWeekDate
+                        : paymentWeekDateStr)
+                    : (isRecoveredStart ? paymentWeekDateStr : undefined);
                 const neededStart = weeklyPayment;
 
                 if (remaining <= neededStart) {
@@ -442,7 +459,7 @@ export async function registerPaymentAction(loanId: string, paymentStartDate: Da
                         isAdvance: isStartAdvance,
                         isAccumulated: true,
                         paymentType: isStartAdvance ? 'adelanto_entrante' : isRecoveredStart ? 'recovered' : 'regular',
-                        registeredWeekDate: isStartAdvance ? paymentWeekDateStr : existingStartP?.registeredWeekDate
+                        registeredWeekDate: startRegisteredWeekDate
                     });
                     remaining = 0;
                 } else {
@@ -452,7 +469,7 @@ export async function registerPaymentAction(loanId: string, paymentStartDate: Da
                         isAdvance: isStartAdvance,
                         isAccumulated: true,
                         paymentType: isStartAdvance ? 'adelanto_entrante' : isRecoveredStart ? 'recovered' : 'regular',
-                        registeredWeekDate: isStartAdvance ? paymentWeekDateStr : existingStartP?.registeredWeekDate
+                        registeredWeekDate: startRegisteredWeekDate
                     });
                     remaining -= neededStart;
 
@@ -654,12 +671,20 @@ export async function registerPaymentAction(loanId: string, paymentStartDate: Da
             });
         }
 
+        if (targetPromotoraId && activeWeekInfo.activeWeekStr) {
+            await syncPromotoraSettlementsFromWeek(targetPromotoraId, activeWeekInfo.activeWeekStr);
+        }
+
         revalidatePath('/inicio/prestamos');
         revalidatePath('/inicio/pendientes');
         revalidatePath('/inicio/cartera-vencida');
         revalidatePath('/inicio/clientes');
         revalidatePath(`/inicio/clientes/${loanId}`);
         revalidatePath('/inicio/bitacora');
+        revalidatePath('/inicio/debes');
+        revalidatePath('/inicio/resumen');
+        revalidatePath('/inicio/cierre-semanal');
+        revalidatePath('/inicio/precaptura');
         
         return { success: true, message: amountPaid < 0 ? 'Pago eliminado con éxito.' : 'Pago registrado con éxito.' };
 
@@ -674,11 +699,13 @@ export async function manualAdjustPaymentAction(
     weekNumber: number, 
     tag: 'pagado' | 'recuperado' | 'asumido' | 'falla' | 'adelanto' | 'limpiar', 
     amountPaid: number, 
-    userId?: string
+    userId?: string,
+    registeredWeekDate?: string
 ) {
     try {
         let adjustedPromotoraId: string | undefined;
         let targetWeekDateStr: string | undefined;
+        let earliestAffectedWeekStr: string | undefined;
         const activeWeekInfo = await resolveActiveWeekForLoanId(loanId);
         const activeWeekStr = activeWeekInfo.activeWeekStr;
         const activeWeekDate = activeWeekInfo.activeWeekDate;
@@ -715,11 +742,12 @@ export async function manualAdjustPaymentAction(
             // Calcular el sábado de corte exacto para este weekNumber del préstamo
             const loanStartDate = parseFirestoreDate(loan.startDate);
             const loanStartSat = getSaturdayOfWeek(loanStartDate);
-            const targetSat = new Date(loanStartSat.getTime() + (weekNumber * 7 * 24 * 3600 * 1000));
-            targetWeekDateStr = targetSat.toISOString().split('T')[0];
-            const targetSatIso = targetSat.toISOString();
+            targetWeekDateStr = addWeeksToWeekStr(formatDateToYMD(loanStartSat), Number(weekNumber));
+            const targetSatIso = `${targetWeekDateStr}T00:00:00.000Z`;
+            const existingP = currentPayments.find(p => Number(p.weekNumber) === Number(weekNumber));
 
             let allPayments: Payment[] = [];
+            let newRegisteredWeekDate: string | undefined;
 
             if (tag === 'limpiar' || amountPaid < 0) {
                 // Modo eliminación / limpiar: quitar el abono de esa semana por completo
@@ -741,6 +769,10 @@ export async function manualAdjustPaymentAction(
                         paymentType: 'regular'
                     };
                 } else if (tag === 'recuperado') {
+                    const recWeekDate = (registeredWeekDate && /^\d{4}-\d{2}-\d{2}$/.test(registeredWeekDate))
+                        ? toWeekStr(registeredWeekDate)
+                        : paymentWeekDateStr;
+                    newRegisteredWeekDate = recWeekDate;
                     newPayment = {
                         date: targetSatIso,
                         amount: amountPaid > 0 ? amountPaid : weeklyPayment,
@@ -749,7 +781,8 @@ export async function manualAdjustPaymentAction(
                         isReverted: false,
                         isAdvance: false,
                         isAccumulated: true,
-                        paymentType: 'recovered'
+                        paymentType: 'recovered',
+                        registeredWeekDate: recWeekDate
                     };
                 } else if (tag === 'asumido') {
                     newPayment = {
@@ -763,6 +796,20 @@ export async function manualAdjustPaymentAction(
                         paymentType: 'assumed'
                     };
                 } else if (tag === 'adelanto') {
+                    const explicitRegDate = (registeredWeekDate && /^\d{4}-\d{2}-\d{2}$/.test(registeredWeekDate))
+                        ? toWeekStr(registeredWeekDate)
+                        : undefined;
+                    if (explicitRegDate && explicitRegDate >= targetWeekDateStr) {
+                        throw new Error(`La semana de ingreso del adelanto (${formatWeekLabelDMY(explicitRegDate)}) debe ser anterior a la semana de la cuota (${formatWeekLabelDMY(targetWeekDateStr)}).`);
+                    }
+                    const resolvedRegDate = explicitRegDate
+                        || (existingP?.registeredWeekDate && existingP.registeredWeekDate < targetWeekDateStr
+                            ? toWeekStr(existingP.registeredWeekDate)
+                            : undefined)
+                        || (paymentWeekDateStr < targetWeekDateStr
+                            ? paymentWeekDateStr
+                            : getPreviousSaturdayStr(targetWeekDateStr));
+                    newRegisteredWeekDate = resolvedRegDate;
                     newPayment = {
                         date: targetSatIso,
                         amount: amountPaid > 0 ? amountPaid : weeklyPayment,
@@ -772,7 +819,7 @@ export async function manualAdjustPaymentAction(
                         isAdvance: true,
                         isAccumulated: true,
                         paymentType: 'adelanto_entrante',
-                        registeredWeekDate: paymentWeekDateStr
+                        registeredWeekDate: resolvedRegDate
                     };
                 } else {
                     // 'pagado'
@@ -791,7 +838,16 @@ export async function manualAdjustPaymentAction(
                 allPayments = [...otherPayments, newPayment].sort((a, b) => Number(a.weekNumber) - Number(b.weekNumber));
             }
 
-            const currentLoanWeek = Math.max(1, getCurrentLoanWeekNumber(loanStartDate, activeWeekDate));
+            earliestAffectedWeekStr = [
+                targetWeekDateStr,
+                activeWeekStr,
+                existingP?.registeredWeekDate ? toWeekStr(existingP.registeredWeekDate) : undefined,
+                newRegisteredWeekDate,
+            ]
+                .filter((w): w is string => Boolean(w))
+                .sort()[0];
+
+            const currentLoanWeek = Math.max(0, getCurrentLoanWeekNumber(loanStartDate, activeWeekDate));
 
             const originalTotalPaid = (loan.payments || []).reduce((acc, p) => acc + p.amount, 0);
             const newTotalPaid = allPayments.reduce((acc, p) => acc + p.amount, 0);
@@ -843,9 +899,10 @@ export async function manualAdjustPaymentAction(
             }));
         });
 
-        // Sincronizar automáticamente la liquidación de la promotora en Firestore
-        if (adjustedPromotoraId && targetWeekDateStr) {
-            await syncPromotoraSettlementsFromWeek(adjustedPromotoraId, targetWeekDateStr);
+        // Sincronizar automáticamente la liquidación de la promotora en Firestore desde la semana más temprana afectada
+        const syncStartWeek = earliestAffectedWeekStr || targetWeekDateStr;
+        if (adjustedPromotoraId && syncStartWeek) {
+            await syncPromotoraSettlementsFromWeek(adjustedPromotoraId, syncStartWeek, { forceRefreshMetrics: true });
         }
 
         revalidatePath('/inicio/clientes');
@@ -1056,7 +1113,11 @@ export async function restoreExtraWeekPenaltyAction(
  * Sincroniza y recalcula automáticamente la liquidación de una promotora
  * a partir de una semana específica hacia adelante en promotoraSettlements, precapturas y weeklyClosures.
  */
-export async function syncPromotoraSettlementsFromWeek(promotoraId: string, fromWeekDateStr: string) {
+export async function syncPromotoraSettlementsFromWeek(
+    promotoraId: string,
+    fromWeekDateStr: string,
+    options?: { forceRefreshMetrics?: boolean }
+) {
     try {
         if (!promotoraId || !fromWeekDateStr) return;
 
@@ -1156,8 +1217,35 @@ export async function syncPromotoraSettlementsFromWeek(promotoraId: string, from
             }
 
             const rawPrecapturaRow = precapturaData?.rows?.[promotoraId];
-            // Sanitizar precapturaRow para no forzar la falla vieja guardada
-            const precapturaRow = rawPrecapturaRow ? { ...rawPrecapturaRow, falla: undefined } : undefined;
+            // Sanitizar precapturaRow para que los campos derivados de préstamos siempre se recalculen en vivo
+            const precapturaRow = rawPrecapturaRow
+                ? {
+                    ...rawPrecapturaRow,
+                    falla: undefined,
+                    debeEntregar: undefined,
+                    adelantosEntrantes: undefined,
+                    adelantosSalientes: undefined,
+                    recuperado: undefined,
+                    totalEntregar: undefined,
+                    diferencia: undefined,
+                }
+                : undefined;
+
+            const savedSettlementForCalc = options?.forceRefreshMetrics
+                ? {
+                    ...curS,
+                    isClosed: false,
+                    debeEntregar: undefined,
+                    falla: undefined,
+                    adelEnt: undefined,
+                    adelSal: undefined,
+                    recuperado: undefined,
+                    efectivo: undefined,
+                    total: undefined,
+                    diferencia: undefined,
+                    deuda: undefined,
+                }
+                : curS;
 
             const computed = computePromotoraWeekMetrics({
                 promotoraId,
@@ -1168,7 +1256,7 @@ export async function syncPromotoraSettlementsFromWeek(promotoraId: string, from
                 config,
                 prevSettlement: currentPrevSettlement,
                 precapturaRow,
-                savedSettlement: curS,
+                savedSettlement: savedSettlementForCalc,
             });
 
             const updatedSettlement: PromotoraSettlement = {
@@ -1186,6 +1274,10 @@ export async function syncPromotoraSettlementsFromWeek(promotoraId: string, from
             if (precapturaRef && precapturaData && rawPrecapturaRow) {
                 const updatedRow = {
                     ...rawPrecapturaRow,
+                    debeEntregar: computed.debeEntregar,
+                    adelantosEntrantes: computed.adelEnt,
+                    adelantosSalientes: computed.adelSal,
+                    recuperado: computed.recuperado,
                     falla: computed.falla,
                     efectivo: computed.efectivo,
                     totalEntregar: computed.total,
@@ -1290,6 +1382,7 @@ export async function syncPromotoraSettlementsFromWeek(promotoraId: string, from
 export async function payOffLoanAction(loanId: string, userId?: string) {
     try {
         const activeWeekInfo = await resolveActiveWeekForLoanId(loanId);
+        let targetPromotoraId: string | undefined;
         const result = await runTransaction(db, async (transaction) => {
             const loanRef = doc(db, "loans", loanId);
             const loanDoc = await transaction.get(loanRef);
@@ -1303,6 +1396,7 @@ export async function payOffLoanAction(loanId: string, userId?: string) {
             }
 
             const loan = loanDoc.data() as Loan;
+            targetPromotoraId = loan.promotoraId;
             const client = await getClient(loan.clientId);
             const loanPlan = await getLoanPlan(loan.loanPlanId);
             
@@ -1312,7 +1406,7 @@ export async function payOffLoanAction(loanId: string, userId?: string) {
 
             const weeklyPayment = (loan.amount / 1000) * loanPlan.weeklyPaymentRate;
             const loanStartDate = parseFirestoreDate(loan.startDate);
-            const currentLoanWeek = Math.max(1, getCurrentLoanWeekNumber(loanStartDate, activeWeekInfo.activeWeekDate));
+            const currentLoanWeek = Math.max(0, getCurrentLoanWeekNumber(loanStartDate, activeWeekInfo.activeWeekDate));
             
             const baseTerm = loanPlan.termInWeeks;
             const isExpired = currentLoanWeek > baseTerm;
@@ -1352,7 +1446,7 @@ export async function payOffLoanAction(loanId: string, userId?: string) {
                     const payAmount = Math.min(needed, remainingToDistribute);
                     remainingToDistribute -= payAmount;
                     const existingP = existingIndex >= 0 ? newPayments[existingIndex] : null;
-                    const isAdv = existingP ? Boolean(existingP.isAdvance || existingP.paymentType === 'adelanto_entrante' || w >= currentLoanWeek) : (w >= currentLoanWeek);
+                    const isAdv = existingP ? Boolean(existingP.isAdvance || existingP.paymentType === 'adelanto_entrante' || w > currentLoanWeek) : (w > currentLoanWeek);
                     if (existingIndex >= 0) {
                         const updatedP: Payment = {
                             ...existingP!,
@@ -1424,12 +1518,20 @@ export async function payOffLoanAction(loanId: string, userId?: string) {
             return { success: true, message: "Préstamo liquidado con éxito." };
         });
 
+        if (targetPromotoraId && activeWeekInfo.activeWeekStr) {
+            await syncPromotoraSettlementsFromWeek(targetPromotoraId, activeWeekInfo.activeWeekStr);
+        }
+
         revalidatePath('/inicio/prestamos');
         revalidatePath('/inicio/pendientes');
         revalidatePath('/inicio/cartera-vencida');
         revalidatePath('/inicio/clientes');
         revalidatePath(`/inicio/clientes/${loanId}`);
         revalidatePath('/inicio/bitacora');
+        revalidatePath('/inicio/debes');
+        revalidatePath('/inicio/resumen');
+        revalidatePath('/inicio/cierre-semanal');
+        revalidatePath('/inicio/precaptura');
 
         return result;
 
@@ -1536,13 +1638,20 @@ export async function accumulateAssumedPaymentsAction(
                     
                     const currentPayments = loan.payments || [];
                     let hasChanges = false;
+                    const loanStartWeekStr = formatDateToYMD(loanStartSat);
                     const newPayments = currentPayments.map(p => {
+                        if (p.isReverted) return p;
+                        const isAssumedOrRecovered = Boolean(
+                            p.paymentType === 'assumed' ||
+                            p.paymentType === 'recovered' ||
+                            p.isRecovered
+                        );
                         const weekSatMs = loanStartSat.getTime() + (p.weekNumber * 7 * 24 * 3600 * 1000);
                         const pCollectionDate = getPaymentCollectionDate(p);
                         const regTime = pCollectionDate ? getSaturdayOfWeek(pCollectionDate).getTime() : weekSatMs;
-                        const isAdv = Boolean(p.isAdvance || p.paymentType === 'adelanto_entrante' || regTime < weekSatMs);
+                        const isAdv = !isAssumedOrRecovered && Boolean(p.isAdvance || p.paymentType === 'adelanto_entrante' || regTime < weekSatMs);
 
-                        if (p.weekNumber <= currentWeekToFill && !p.isAccumulated && !p.isReverted) {
+                        if (p.weekNumber <= currentWeekToFill && !p.isAccumulated) {
                             hasChanges = true;
                             return { 
                                 ...p, 
@@ -1564,10 +1673,11 @@ export async function accumulateAssumedPaymentsAction(
 
                     for (let w = 1; w <= currentWeekToFill; w++) {
                         const existingIndex = newPayments.findIndex(p => p.weekNumber === w);
+                        const assumedDueDateIso = `${addWeeksToWeekStr(loanStartWeekStr, w)}T00:00:00.000Z`;
                         if (existingIndex >= 0) {
                             if (newPayments[existingIndex].isReverted) {
                                 newPayments[existingIndex] = {
-                                    date: new Date().toISOString(),
+                                    date: assumedDueDateIso,
                                     amount: weeklyPayment,
                                     weekNumber: w,
                                     isAccumulated: true,
@@ -1589,7 +1699,7 @@ export async function accumulateAssumedPaymentsAction(
                             }
                         } else {
                             newPayments.push({
-                                date: new Date().toISOString(),
+                                date: assumedDueDateIso,
                                 amount: weeklyPayment,
                                 weekNumber: w,
                                 isAccumulated: true,
@@ -1617,7 +1727,7 @@ export async function accumulateAssumedPaymentsAction(
                     
                     const totalTerm = baseTerm + (hasPenalty ? 1 : 0);
                     const totalExpected = totalTerm * weeklyPayment;
-                    const newTotalPaid = newPayments.reduce((acc, p) => acc + p.amount, 0);
+                    const newTotalPaid = newPayments.reduce((acc, p) => acc + (p.isReverted ? 0 : p.amount), 0);
                     const balance = Math.max(0, totalExpected - newTotalPaid);
 
                     const isExpired = realCurrentLoanWeek > baseTerm + 1;
@@ -1732,7 +1842,7 @@ export async function accumulateAssumedPaymentsAction(
                                 updatedPayments.push({
                                     date: new Date().toISOString(),
                                     amount: toPay,
-                                    weekNumber: penaltyLoopCount === 1 ? nextW : -1,
+                                    weekNumber: penaltyLoopCount === 1 ? nextW : OVERFLOW_WEEK_NUMBER,
                                     isRecovered: true,
                                     isAccumulated: true,
                                     paymentType: 'recovered',

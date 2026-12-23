@@ -703,12 +703,14 @@ export function ResumenClientPage({
       const pageHeight = doc.internal.pageSize.getHeight();
       const marginX = 28;
 
+      const businessName = (config?.appName?.trim() || 'CREDICONTROL').toUpperCase();
+
       // Metadata del documento
       const fileId = `Resumen_Operativo_${selectedPlazaName.replace(/\s+/g, '_')}_${timeMode === 'single' ? selectedWeek : `${startWeek}_${endWeek}`}`;
       doc.setProperties({
         title: fileId,
         subject: 'Resumen Operativo',
-        author: 'León Capital',
+        author: businessName,
         creator: 'CrediControl ERP'
       });
 
@@ -724,9 +726,9 @@ export function ResumenClientPage({
       doc.setTextColor(0, 0, 0);
       doc.setFont('helvetica', 'bold');
       doc.setFontSize(14.5);
-      doc.text('LEÓN CAPITAL', marginX, 37);
+      doc.text(businessName, marginX, 37);
 
-      const brandWidth = doc.getTextWidth('LEÓN CAPITAL');
+      const brandWidth = doc.getTextWidth(businessName);
       doc.setFont('helvetica', 'normal');
       doc.setFontSize(10.5);
       doc.setTextColor(50, 50, 50);
@@ -1011,11 +1013,12 @@ export function ResumenClientPage({
         doc.setFont('helvetica', 'bold');
         doc.setFontSize(6.5);
         doc.setTextColor(40, 40, 40);
-        doc.text('LEÓN CAPITAL', marginX, pageHeight - 12);
+        doc.text(businessName, marginX, pageHeight - 12);
+        const footerBrandWidth = doc.getTextWidth(businessName);
 
         doc.setFont('helvetica', 'normal');
         doc.setTextColor(110, 110, 110);
-        doc.text('  •  SISTEMA ERP  •  RESUMEN OPERATIVO', marginX + 46, pageHeight - 12);
+        doc.text('  •  SISTEMA ERP  •  RESUMEN OPERATIVO', marginX + footerBrandWidth, pageHeight - 12);
 
         // Leyenda central
         doc.setFont('helvetica', 'normal');

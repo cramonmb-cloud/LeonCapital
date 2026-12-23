@@ -37,7 +37,7 @@ import {
   groupLoansByPromotora,
   indexLoanPlans,
 } from '@/lib/settlement-calculator';
-import { getAppConfig } from '@/lib/firestore-data';
+import { getAppConfig, getOldestLoan } from '@/lib/firestore-data';
 import { getExtraWeekThreshold, getMexicoNow, getSaturdayOfWeek } from '@/lib/utils';
 import { fetchClosureContext } from '@/lib/closure-server';
 import {
@@ -245,6 +245,12 @@ function sanitizeLivePrecapturaRow(rawPrecapturaRow?: Partial<PrecapturaRow> | n
   return {
     ...rawPrecapturaRow,
     falla: undefined,
+    debeEntregar: undefined,
+    adelantosEntrantes: undefined,
+    adelantosSalientes: undefined,
+    recuperado: undefined,
+    totalEntregar: undefined,
+    diferencia: undefined,
     venta:
       rawPrecapturaRow.venta !== undefined && Number(rawPrecapturaRow.venta) > 0
         ? rawPrecapturaRow.venta
@@ -256,7 +262,16 @@ function sanitizeLiveSavedSettlement(curSettlement?: PromotoraSettlement | null)
   if (!curSettlement) return undefined;
   return {
     ...curSettlement,
+    isClosed: false,
+    debeEntregar: undefined,
     falla: undefined,
+    adelEnt: undefined,
+    adelSal: undefined,
+    recuperado: undefined,
+    efectivo: undefined,
+    total: undefined,
+    diferencia: undefined,
+    deuda: undefined,
     venta:
       curSettlement.venta !== undefined && Number(curSettlement.venta) > 0
         ? curSettlement.venta
@@ -269,6 +284,10 @@ function collectPrecapturaRowFields(
   promotoraId: string,
   settlement: PromotoraSettlement
 ) {
+  updates[`rows.${promotoraId}.debeEntregar`] = settlement.debeEntregar;
+  updates[`rows.${promotoraId}.adelantosEntrantes`] = settlement.adelEnt;
+  updates[`rows.${promotoraId}.adelantosSalientes`] = settlement.adelSal;
+  updates[`rows.${promotoraId}.recuperado`] = settlement.recuperado;
   updates[`rows.${promotoraId}.falla`] = settlement.falla;
   updates[`rows.${promotoraId}.efectivo`] = settlement.efectivo;
   updates[`rows.${promotoraId}.totalEntregar`] = settlement.total;
@@ -619,9 +638,9 @@ export async function executePlazaClosureAction({
 
     for (const promotora of plazaPromotoras) {
       const pId = promotora.id;
-      const precapturaRow = precapturaData?.rows?.[pId];
+      const precapturaRow = sanitizeLivePrecapturaRow(precapturaData?.rows?.[pId]);
       const prevSettlement = settlementsMap.get(`${pId}_${prevWeekStr}`);
-      const curSettlement = settlementsMap.get(`${pId}_${normalizedWeekDate}`);
+      const curSettlement = sanitizeLiveSavedSettlement(settlementsMap.get(`${pId}_${normalizedWeekDate}`));
 
       const settlement = computePromotoraWeekMetrics({
         promotoraId: pId,
@@ -801,38 +820,6 @@ export async function executeGlobalClosureAction({
     const loansByProm = groupLoansByPromotora(loans);
     const loanPlansMap = indexLoanPlans(loanPlans);
     const nowRef = getMexicoNow();
-    const targetCutoffSat = getWeekSaturdayDate(normalizedWeekDate);
-
-    const existingGlobalClosure =
-      closureCtx.closures.find(
-        (c) => toWeekStr(c.weekDate || c.id) === normalizedWeekDate
-      ) || null;
-    const plazasWithPendingAcc: string[] = [];
-    for (const plaza of plazas) {
-      if (isPlazaClosedInClosure(existingGlobalClosure, plaza.id)) continue;
-      const plazaLocIds = new Set(
-        localidades.filter((l) => l.plazaId === plaza.id).map((l) => l.id)
-      );
-      const pPromIds = new Set(
-        promotoras.filter((p) => plazaLocIds.has(p.localidadId)).map((p) => p.id)
-      );
-      const pLoans = loans.filter((l) => l.promotoraId && pPromIds.has(l.promotoraId));
-      const pendingAcc = summarizePlazaPendingAccumulation(
-        pLoans,
-        loanPlansMap,
-        targetCutoffSat,
-        config
-      );
-      if (pendingAcc.pendingLoansCount > 0) {
-        plazasWithPendingAcc.push(`${plaza.name} (${pendingAcc.pendingLoansCount})`);
-      }
-    }
-    if (plazasWithPendingAcc.length > 0) {
-      return {
-        success: false,
-        message: `No se puede cerrar globalmente la semana ${formatWeekLabelDMY(normalizedWeekDate)} porque hay plazas con pagos pendientes por acumular: ${plazasWithPendingAcc.join(', ')}. Acumula primero los pagos hasta esa fecha.`,
-      };
-    }
 
     const precapturasByPlaza = new Map<string, Precaptura>();
     precapturasById.forEach((p) => {
@@ -857,9 +844,9 @@ export async function executeGlobalClosureAction({
 
       for (const promotora of pPromotoras) {
         const pId = promotora.id;
-        const precapturaRow = precaptura?.rows?.[pId];
+        const precapturaRow = sanitizeLivePrecapturaRow(precaptura?.rows?.[pId]);
         const prevSettlement = settlementsMap.get(`${pId}_${prevWeekStr}`);
-        const curSettlement = settlementsMap.get(`${pId}_${normalizedWeekDate}`);
+        const curSettlement = sanitizeLiveSavedSettlement(settlementsMap.get(`${pId}_${normalizedWeekDate}`));
 
         const settlement = computePromotoraWeekMetrics({
           promotoraId: pId,
@@ -1167,38 +1154,6 @@ export async function reopenGlobalClosureAction({
     const loansByProm = groupLoansByPromotora(loans);
     const loanPlansMap = indexLoanPlans(loanPlans);
     const nowRef = getMexicoNow();
-    const targetCutoffSat = getWeekSaturdayDate(normalizedWeekDate);
-
-    const existingGlobalClosure =
-      closureCtx.closures.find(
-        (c) => toWeekStr(c.weekDate || c.id) === normalizedWeekDate
-      ) || null;
-    const plazasWithPendingAcc: string[] = [];
-    for (const plaza of plazas) {
-      if (isPlazaClosedInClosure(existingGlobalClosure, plaza.id)) continue;
-      const plazaLocIds = new Set(
-        localidades.filter((l) => l.plazaId === plaza.id).map((l) => l.id)
-      );
-      const pPromIds = new Set(
-        promotoras.filter((p) => plazaLocIds.has(p.localidadId)).map((p) => p.id)
-      );
-      const pLoans = loans.filter((l) => l.promotoraId && pPromIds.has(l.promotoraId));
-      const pendingAcc = summarizePlazaPendingAccumulation(
-        pLoans,
-        loanPlansMap,
-        targetCutoffSat,
-        config
-      );
-      if (pendingAcc.pendingLoansCount > 0) {
-        plazasWithPendingAcc.push(`${plaza.name} (${pendingAcc.pendingLoansCount})`);
-      }
-    }
-    if (plazasWithPendingAcc.length > 0) {
-      return {
-        success: false,
-        message: `No se puede cerrar globalmente la semana ${formatWeekLabelDMY(normalizedWeekDate)} porque hay plazas con pagos pendientes por acumular: ${plazasWithPendingAcc.join(', ')}. Acumula primero los pagos hasta esa fecha.`,
-      };
-    }
 
     const precapturasByPlaza = new Map<string, Precaptura>();
     precapturasById.forEach((p) => {
@@ -1676,6 +1631,14 @@ export async function closeHistoricalPlazaWeekAction({
       };
     }
 
+    const oldestLoan = await getOldestLoan();
+    if (!oldestLoan || normalizedWeekDate < toWeekStr(oldestLoan.startDate)) {
+      return {
+        success: false,
+        message: `No existen préstamos en o antes de la semana ${formatWeekLabelDMY(normalizedWeekDate)}. No se puede cerrar una semana vacía previa al inicio de operaciones.`,
+      };
+    }
+
     const existingClosure =
       closureCtx.closures.find(
         (c) => toWeekStr(c.weekDate || c.id) === normalizedWeekDate
@@ -1846,8 +1809,20 @@ export async function closeHistoricalWeeksBatchAction({
   try {
     const closureCtx = await fetchClosureContext();
     const anchorWeek = closureCtx.closureStartWeek;
+    const oldestLoan = await getOldestLoan();
+    if (!oldestLoan) {
+      return {
+        success: false,
+        message: 'No existen préstamos registrados para cerrar semanas históricas.',
+      };
+    }
+    const oldestWeekStr = toWeekStr(oldestLoan.startDate);
     const targetWeeks = Array.from(
-      new Set((weekDates || []).map((w) => toWeekStr(w)).filter((w) => w < anchorWeek))
+      new Set(
+        (weekDates || [])
+          .map((w) => toWeekStr(w))
+          .filter((w) => w < anchorWeek && w >= oldestWeekStr)
+      )
     ).sort();
 
     if (targetWeeks.length === 0) {

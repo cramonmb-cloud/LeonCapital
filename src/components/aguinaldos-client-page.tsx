@@ -147,7 +147,7 @@ export function AguinaldosClientPage({
 
   // Business name from AppConfig (Ajustes -> Nombre del Negocio)
   const businessName = useMemo(() => {
-    return (config?.appName?.trim() || initialConfig?.appName?.trim() || 'LEÓN CAPITAL').toUpperCase();
+    return (config?.appName?.trim() || initialConfig?.appName?.trim() || 'CREDICONTROL').toUpperCase();
   }, [config?.appName, initialConfig?.appName]);
 
   // Manual refresh handler

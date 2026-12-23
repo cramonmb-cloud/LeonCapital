@@ -2,6 +2,7 @@ import {
   getCachedAppConfig,
   getCachedLoanPlans,
   getCachedLocalidades,
+  getCachedOldestLoan,
   getCachedPlazas,
   getCachedPromotoras,
 } from '@/lib/server-cache';
@@ -14,13 +15,14 @@ export const metadata = {
 };
 
 export default async function CierreSemanalPage() {
-  const [loanPlans, plazas, localidades, promotoras, appConfig, closures] = await Promise.all([
+  const [loanPlans, plazas, localidades, promotoras, appConfig, closures, oldestLoan] = await Promise.all([
     getCachedLoanPlans(),
     getCachedPlazas(),
     getCachedLocalidades(),
     getCachedPromotoras(),
     getCachedAppConfig(),
     getWeeklyClosuresListAction(),
+    getCachedOldestLoan(),
   ]);
 
   return (
@@ -31,6 +33,7 @@ export default async function CierreSemanalPage() {
       initialPromotoras={promotoras}
       initialConfig={appConfig}
       initialClosures={closures}
+      oldestLoanStartDate={oldestLoan?.startDate}
     />
   );
 }

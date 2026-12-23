@@ -351,8 +351,8 @@ export function GastosClientPage({
   const [isImportModalOpen, setIsImportModalOpen] = useState(false);
 
   const businessName = useMemo(() => {
-    return (initialConfig?.appName?.trim() || 'LEÓN CAPITAL').toUpperCase();
-  }, [initialConfig?.appName]);
+    return (liveConfig?.appName?.trim() || initialConfig?.appName?.trim() || 'CREDICONTROL').toUpperCase();
+  }, [liveConfig?.appName, initialConfig?.appName]);
 
   const handleExportPDF = async () => {
     if (filteredGastos.length === 0) {

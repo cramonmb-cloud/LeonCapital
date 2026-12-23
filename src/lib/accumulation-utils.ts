@@ -1,4 +1,5 @@
 import type { AppConfig, Loan, LoanPlan } from '@/lib/types';
+import { addWeeksToWeekStr, formatDateToYMD } from '@/lib/closure-utils';
 import {
   doesLoanHavePenalty,
   getCurrentLoanWeekNumber,
@@ -178,13 +179,20 @@ export function computeLoanAccumulationUpdate({
 
   const currentPayments = loan.payments || [];
   let hasChanges = false;
+  const loanStartWeekStr = formatDateToYMD(loanStartSat);
   const newPayments = currentPayments.map((p) => {
+    if (p.isReverted) return p;
+    const isAssumedOrRecovered = Boolean(
+      p.paymentType === 'assumed' ||
+      p.paymentType === 'recovered' ||
+      p.isRecovered
+    );
     const weekSatMs = loanStartSat.getTime() + p.weekNumber * 7 * 24 * 3600 * 1000;
     const pCollectionDate = getPaymentCollectionDate(p);
     const regTime = pCollectionDate ? getSaturdayOfWeek(pCollectionDate).getTime() : weekSatMs;
-    const isAdv = Boolean(p.isAdvance || p.paymentType === 'adelanto_entrante' || regTime < weekSatMs);
+    const isAdv = !isAssumedOrRecovered && Boolean(p.isAdvance || p.paymentType === 'adelanto_entrante' || regTime < weekSatMs);
 
-    if (p.weekNumber <= currentWeekToFill && !p.isAccumulated && !p.isReverted) {
+    if (p.weekNumber <= currentWeekToFill && !p.isAccumulated) {
       hasChanges = true;
       return {
         ...p,
@@ -193,7 +201,7 @@ export function computeLoanAccumulationUpdate({
         paymentType: isAdv ? ('adelanto_entrante' as const) : (p.paymentType || ('regular' as const)),
       };
     }
-    if (isAdv && !p.isReverted && (!p.isAdvance || p.paymentType !== 'adelanto_entrante')) {
+    if (isAdv && (!p.isAdvance || p.paymentType !== 'adelanto_entrante')) {
       hasChanges = true;
       return {
         ...p,
@@ -211,8 +219,9 @@ export function computeLoanAccumulationUpdate({
   for (let w = 1; w <= currentWeekToFill; w++) {
     const activeIndex = newPayments.findIndex((p) => p.weekNumber === w && !p.isReverted);
     if (activeIndex < 0) {
+      const assumedDueDateIso = `${addWeeksToWeekStr(loanStartWeekStr, w)}T00:00:00.000Z`;
       const assumedPayment = {
-        date: nowIso,
+        date: assumedDueDateIso,
         amount: weeklyPayment,
         weekNumber: w,
         isAccumulated: true,

@@ -52,6 +52,7 @@ import {
   type PlazaWeekSummaryData,
 } from '@/app/inicio/cierre-semanal/actions';
 import {
+  HISTORICAL_CLOSURE_SCAN_START_WEEK,
   addWeeksToWeekStr,
   getActiveOperationalWeekForPlaza,
   getClosureStartWeek,
@@ -71,6 +72,7 @@ interface CierreSemanalClientPageProps {
   initialLoanPlans: LoanPlan[];
   initialConfig: AppConfig | null;
   initialClosures: WeeklyClosure[];
+  oldestLoanStartDate?: string;
 }
 
 interface BatchProgressState {
@@ -89,6 +91,7 @@ export function CierreSemanalClientPage({
   initialLoanPlans,
   initialConfig,
   initialClosures,
+  oldestLoanStartDate,
 }: CierreSemanalClientPageProps) {
   const { appUser } = useAuth();
   const { toast } = useToast();
@@ -124,7 +127,7 @@ export function CierreSemanalClientPage({
     [realtime?.weeklyClosures, initialClosures]
   );
   const appName = useMemo(() => {
-    return (realtime?.config?.appName || initialConfig?.appName || 'León Capital').toUpperCase();
+    return (realtime?.config?.appName || initialConfig?.appName || '').trim().toUpperCase();
   }, [realtime?.config?.appName, initialConfig?.appName]);
 
   const closureStartWeek = useMemo(() => {
@@ -239,10 +242,19 @@ export function CierreSemanalClientPage({
 
   // Sequential closure validations
   const pendingHistoricalWeeks = useMemo(() => {
-    return listPendingHistoricalWeeksBeforeStart(weeklyClosures, allPlazaIds, closureStartWeek).sort(
-      (a, b) => a.weekDate.localeCompare(b.weekDate)
-    );
-  }, [weeklyClosures, allPlazaIds, closureStartWeek]);
+    if (!oldestLoanStartDate) return [];
+    const oldestWeek = toWeekStr(oldestLoanStartDate);
+    const scanFromWeek =
+      oldestWeek > HISTORICAL_CLOSURE_SCAN_START_WEEK
+        ? oldestWeek
+        : HISTORICAL_CLOSURE_SCAN_START_WEEK;
+    return listPendingHistoricalWeeksBeforeStart(
+      weeklyClosures,
+      allPlazaIds,
+      closureStartWeek,
+      scanFromWeek
+    ).sort((a, b) => a.weekDate.localeCompare(b.weekDate));
+  }, [weeklyClosures, allPlazaIds, closureStartWeek, oldestLoanStartDate]);
 
   const openPrevGlobal = useMemo(() => {
     return getPreviousOpenWeeksGlobal(selectedWeek, weeklyClosures, allPlazaIds, closureStartWeek);
@@ -1043,7 +1055,7 @@ export function CierreSemanalClientPage({
             <div className="space-y-2">
               <div className="flex items-center gap-3">
                 <span className="text-xs font-semibold uppercase tracking-wider text-neutral-500">
-                  ESTADO GLOBAL DE {appName}
+                  {appName ? `ESTADO GLOBAL DE ${appName}` : 'ESTADO GLOBAL'}
                 </span>
                 {isGlobalClosed || companyStats.allPlazasClosed ? (
                   <Badge className="bg-emerald-700 text-white hover:bg-emerald-700 gap-1 font-semibold px-2.5 py-0.5">

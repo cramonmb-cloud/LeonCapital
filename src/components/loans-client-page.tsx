@@ -526,37 +526,10 @@ export function LoansClientPage({ initialClients, initialLoanPlans, initialPlaza
       nowRef: activePlazaWeekDate,
       config: data?.config || initialConfig,
     });
-    // Solo en este modal de Resumen dentro de Préstamos: incluir los pagos de Semana 1+
-    // registrados en préstamos colocados en la semana activa (guardados como 'regular'
-    // aunque su primer vencimiento sea la semana siguiente), sin incluir la cuota de la
-    // semana actual de créditos ya en curso y sin afectar Debes ni Resumen Operativo.
-    const weekSatTime = getSaturdayOfWeek(activePlazaWeekDate).getTime();
-    let adelEnt = metrics.adelEnt || 0;
-    for (const loan of promLoans) {
-      const loanSatTime = getSaturdayOfWeek(parseLocalDate(loan.startDate)).getTime();
-      if (loanSatTime !== weekSatTime) continue;
-
-      const alreadyCounted = calculateLoanAdelantoEntranteForWeek(loan, activePlazaWeekDate);
-      const startWeekPaid = (loan.payments || []).reduce((sum, p) => {
-        if (p.isReverted || p.paymentType === 'assumed' || p.isRecovered || p.paymentType === 'recovered') {
-          return sum;
-        }
-        if (p.registeredWeekDate && getSaturdayOfWeek(parseLocalDate(p.registeredWeekDate)).getTime() !== weekSatTime) {
-          return sum;
-        }
-        const amt = Number(p.amount) || 0;
-        return amt > 0 ? sum + amt : sum;
-      }, 0);
-
-      if (startWeekPaid > alreadyCounted) {
-        adelEnt += startWeekPaid - alreadyCounted;
-      }
-    }
-
     return {
       venta: metrics.venta || 0,
       falla: metrics.falla || 0,
-      adelEnt,
+      adelEnt: metrics.adelEnt || 0,
       recuperado: metrics.recuperado || 0,
     };
   }, [
@@ -1362,7 +1335,7 @@ export function LoansClientPage({ initialClients, initialLoanPlans, initialPlaza
             const ejecutivoName = assigned
                 ? `${assigned.nombre} ${assigned.apellidoPaterno} ${assigned.apellidoMaterno || ''}`.trim().toUpperCase()
                 : '';
-            const businessName = (data?.config?.appName || initialConfig?.appName || 'LEÓN CAPITAL').trim().toUpperCase();
+            const businessName = (data?.config?.appName || initialConfig?.appName || 'CREDICONTROL').trim().toUpperCase();
 
             await generateWeeklySheetDesign2PDF({
                 loans: filteredLoans,

@@ -271,7 +271,7 @@ export function BorradorDebeModal({
 
       const printDateStr = new Date().toLocaleDateString('es-MX', { day: '2-digit', month: '2-digit', year: 'numeric' });
       const weekDateFormatted = formatDateMX(activeWeek);
-      const executiveName = (appUser?.username || user?.displayName || user?.email || 'LEON CAPITAL').toUpperCase();
+      const executiveName = (appUser?.username || user?.displayName || user?.email || '').toUpperCase();
 
       const drawInstitutionalHeader = (
         title: string,

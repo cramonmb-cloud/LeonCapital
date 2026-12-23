@@ -1,4 +1,5 @@
 import type { Loan, LoanPlan, AppConfig, PromotoraSettlement, PrecapturaRow } from '@/lib/types';
+import { addWeeksToWeekStr } from '@/lib/closure-utils';
 import { getSaturdayOfWeek, getMexicoNow, parseLocalDate, getLoanAbonoSalienteForWeek, getLoanSemanaExtraPaidAmountForWeek, getPaymentCollectionDate, calculateLoanAdelantoEntranteForWeek, calculateLoanRecuperadoForWeek } from '@/lib/utils';
 
 const MIN_LOAN_START_MS = new Date(2026, 2, 1, 0, 0, 0, 0).getTime(); // 2026-03-01 local
@@ -37,10 +38,7 @@ export function indexLoanPlans(loanPlans: LoanPlan[]): Map<string, LoanPlan> {
  * Returns previous Saturday date string (YYYY-MM-DD)
  */
 export function getPreviousSaturdayStr(weekDateStr: string): string {
-  const d = parseLocalDate(weekDateStr);
-  const prevSat = new Date(d);
-  prevSat.setDate(prevSat.getDate() - 7);
-  return getSaturdayOfWeek(prevSat).toISOString().split('T')[0];
+  return addWeeksToWeekStr(weekDateStr, -1);
 }
 
 export interface ComputeMetricsParams {

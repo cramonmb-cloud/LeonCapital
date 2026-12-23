@@ -16,12 +16,15 @@ export const CACHE_TAG_METADATA = 'metadata';
 export const CACHE_TAG_CLIENTS = 'clients';
 export const CACHE_TAG_CLOSURES = 'weeklyClosures';
 
+const CACHE_PROJECT_SCOPE = process.env.NEXT_PUBLIC_FIREBASE_PROJECT_ID || 'default';
+
 function withSafeCache<T>(
   fn: () => Promise<T>,
   keyParts: string[],
   options: { revalidate: number; tags: string[] }
 ): () => Promise<T> {
-  const cachedFn = unstable_cache(fn, keyParts, options);
+  const scopedKeys = [CACHE_PROJECT_SCOPE, ...keyParts];
+  const cachedFn = unstable_cache(fn, scopedKeys, options);
   return async () => {
     try {
       return await cachedFn();

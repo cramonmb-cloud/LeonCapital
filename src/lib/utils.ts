@@ -498,7 +498,7 @@ export function calculateLoanAdelantoEntranteForWeek(
 
   let adelEnt = 0;
   (loan.payments || []).forEach(p => {
-    if (p.isReverted) return;
+    if (p.isReverted || p.paymentType === 'assumed') return;
 
     const pCollectionDate = getPaymentCollectionDate(p);
     const pSatTime = pCollectionDate ? getSaturdayOfWeek(pCollectionDate).getTime() : 0;
@@ -576,8 +576,10 @@ export function getLoanAbonoSalienteForWeek(
     const collectionSatTime = collectionDate ? getSaturdayOfWeek(collectionDate).getTime() : targetSaturdayTime;
 
     // Un pago es Abono Saliente para la semana consultada si ingresó en una semana operativa estrictamente anterior
-    // o si fue etiquetado/marcado explícitamente como adelanto (isAdvance || paymentType === 'adelanto_entrante')
-    if (p.isAdvance || p.paymentType === 'adelanto_entrante' || collectionSatTime < targetSaturdayTime) {
+    // o si fue etiquetado/marcado explícitamente como adelanto (isAdvance || paymentType === 'adelanto_entrante').
+    // Los abonos asumidos tempranos nunca deben considerarse adelantos salientes.
+    const isEarlyCollection = p.paymentType !== 'assumed' && collectionSatTime < targetSaturdayTime;
+    if (p.isAdvance || p.paymentType === 'adelanto_entrante' || isEarlyCollection) {
       abonoSaliente += p.amount;
     } else if (
       collectionSatTime === targetSaturdayTime &&
