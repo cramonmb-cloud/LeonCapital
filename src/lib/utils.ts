@@ -523,11 +523,24 @@ export function calculateLoanAdelantoEntranteForWeek(
  * previamente como un adelanto (Adelanto Entrante en una semana anterior).
  * Si el préstamo tiene penalización de semana extra, su plazo efectivo se extiende a baseTerm + 1.
  */
+export function shouldRoundWeeklyQuota(config?: { roundWeeklyQuota?: boolean } | null): boolean {
+  return config?.roundWeeklyQuota ?? true;
+}
+
+export function calculateWeeklyQuota(
+  amount: number | undefined,
+  weeklyPaymentRate: number | undefined,
+  config?: { roundWeeklyQuota?: boolean } | null
+): number {
+  const exact = ((Number(amount) || 0) / 1000) * (Number(weeklyPaymentRate) || 0);
+  return shouldRoundWeeklyQuota(config) ? Math.round(exact) : Math.round(exact * 100) / 100;
+}
+
 export function getLoanAbonoSalienteForWeek(
   loan: { startDate: any; amount: number; loanPlanId: string; payments?: any[]; hasPenalty?: boolean; status?: string; extraWeekWaived?: boolean },
   loanPlan: { termInWeeks: number; weeklyPaymentRate: number } | undefined,
   targetWeekSaturdayDate: Date | string,
-  config?: { extraWeekMissedThreshold?: number } | null
+  config?: { extraWeekMissedThreshold?: number; roundWeeklyQuota?: boolean } | null
 ): LoanWeeklyDebeBreakdown {
   if (!loanPlan) {
     return { expectedQuota: 0, abonoSaliente: 0, netDebe: 0, isActive: false, targetWeekNumber: 0 };
@@ -555,7 +568,7 @@ export function getLoanAbonoSalienteForWeek(
     return { expectedQuota: 0, abonoSaliente: 0, netDebe: 0, isActive: false, targetWeekNumber: 0 };
   }
 
-  const weeklyQuota = Math.round((loan.amount / 1000) * (loanPlan.weeklyPaymentRate || 0));
+  const weeklyQuota = calculateWeeklyQuota(loan.amount, loanPlan.weeklyPaymentRate, config);
 
   // Buscar pagos registrados para este número de semana que hayan ingresado como adelantos previamente
   let abonoSaliente = 0;
@@ -603,7 +616,9 @@ export function getLoanAbonoSalienteForWeek(
   // su netDebe a entregar es 0; si sí tuvo cobro regular en la semana actual (junto con adelantos que lo liquidaron),
   // conserva su cuota pendiente para Debe Entregar / Efectivo de esta semana.
   const expectedQuota = weeklyQuota;
-  const netDebe = (isLiquidated && !hasInWeekRegularPayment) ? 0 : Math.max(0, weeklyQuota - abonoSaliente);
+  const netDebe = (isLiquidated && !hasInWeekRegularPayment)
+    ? 0
+    : Math.round(Math.max(0, weeklyQuota - abonoSaliente) * 100) / 100;
 
   return {
     expectedQuota,
@@ -630,7 +645,7 @@ export function getLoanSemanaExtraPaidAmountForWeek(
   loan: { startDate: any; amount?: number; loanPlanId: string; payments?: any[]; hasPenalty?: boolean; status?: string; extraWeekWaived?: boolean },
   loanPlan: { termInWeeks: number; weeklyPaymentRate?: number } | undefined,
   targetWeekSaturdayDate: Date | string,
-  config?: { extraWeekMissedThreshold?: number } | null,
+  config?: { extraWeekMissedThreshold?: number; roundWeeklyQuota?: boolean } | null,
   referenceNow?: Date
 ): number {
   if (!loanPlan || !loan.startDate || !loan.payments || loan.payments.length === 0) return 0;
@@ -647,7 +662,7 @@ export function getLoanSemanaExtraPaidAmountForWeek(
   if (targetSaturdayTime < loanStartSatTime) return 0;
 
   const baseTerm = loanPlan.termInWeeks;
-  const weeklyQuota = Math.round(((loan.amount || 0) / 1000) * (loanPlan.weeklyPaymentRate || 0));
+  const weeklyQuota = calculateWeeklyQuota(loan.amount, loanPlan.weeklyPaymentRate, config);
   const threshold = getExtraWeekThreshold(config);
   const hasPenalty = doesLoanHavePenalty(loan, baseTerm, weeklyQuota, threshold, targetDate);
   const totalTerm = baseTerm + (hasPenalty ? 1 : 0);
@@ -713,7 +728,7 @@ export function isLoanInSemanaExtraForWeek(
   loan: { startDate: any; amount: number; loanPlanId: string; payments?: any[]; hasPenalty?: boolean; status?: string; extraWeekWaived?: boolean },
   loanPlan: { termInWeeks: number; weeklyPaymentRate: number } | undefined,
   targetWeekSaturdayDate: Date | string,
-  config?: { extraWeekMissedThreshold?: number } | null
+  config?: { extraWeekMissedThreshold?: number; roundWeeklyQuota?: boolean } | null
 ): boolean {
   return getLoanSemanaExtraPaidAmountForWeek(loan, loanPlan, targetWeekSaturdayDate, config) > 0;
 }
@@ -727,7 +742,7 @@ export function calculatePromotoraWeeklyDebeAndAbonosSalientes(
   targetWeekSaturdayDate: Date | string,
   loans: Array<{ promotoraId?: string; startDate: any; amount: number; loanPlanId: string; payments?: any[]; hasPenalty?: boolean; status?: string; extraWeekWaived?: boolean }>,
   loanPlans: Array<{ id: string; termInWeeks: number; weeklyPaymentRate: number }>,
-  config?: { extraWeekMissedThreshold?: number } | null
+  config?: { extraWeekMissedThreshold?: number; roundWeeklyQuota?: boolean } | null
 ): { totalExpectedQuota: number; totalAbonosSalientes: number; totalDebeEntregar: number; totalSemExt: number; totalAbonosEntrantes: number } {
   const pLoans = loans.filter(l => l.promotoraId === promotoraId);
   let totalExpectedQuota = 0;
@@ -741,7 +756,7 @@ export function calculatePromotoraWeeklyDebeAndAbonosSalientes(
     totalAbonosEntrantes += calculateLoanAdelantoEntranteForWeek(loan, targetWeekSaturdayDate);
 
     const plan = loanPlans.find(lp => lp.id === loan.loanPlanId);
-    const breakdown = getLoanAbonoSalienteForWeek(loan, plan, targetWeekSaturdayDate);
+    const breakdown = getLoanAbonoSalienteForWeek(loan, plan, targetWeekSaturdayDate, config);
     if (breakdown.isActive) {
       totalExpectedQuota += breakdown.expectedQuota;
       totalAbonosSalientes += breakdown.abonoSaliente;

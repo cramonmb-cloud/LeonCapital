@@ -388,11 +388,41 @@ export async function saveAppNameAction(appName: string) {
     }
 }
 
-export async function saveWeeklySheetDesignAction(design: 'design1' | 'design2') {
+export async function saveWeeklySheetDesignAction(
+    design: 'design1' | 'design2',
+    options?: { showLogo?: boolean; logoUrl?: string }
+) {
     try {
         const normalizedDesign = design === 'design2' ? 'design2' : 'design1';
+        const payload: Partial<AppConfig> = { weeklySheetDesign: normalizedDesign };
+
+        if (options?.showLogo !== undefined) {
+            payload.weeklySheetShowLogo = Boolean(options.showLogo);
+        }
+
+        if (options?.logoUrl !== undefined) {
+            const trimmed = options.logoUrl.trim();
+            if (
+                trimmed &&
+                !/^data:image\/(png|jpeg|jpg|webp);base64,/i.test(trimmed) &&
+                !/^https?:\/\//i.test(trimmed)
+            ) {
+                return {
+                    success: false,
+                    message: 'Formato de logotipo no válido. Sube una imagen PNG, JPG o WebP, o usa una URL http(s).',
+                };
+            }
+            if (trimmed.length > 450_000) {
+                return {
+                    success: false,
+                    message: 'La imagen del logotipo es demasiado grande. Intenta con una imagen más ligera.',
+                };
+            }
+            payload.weeklySheetLogoUrl = trimmed;
+        }
+
         const configRef = doc(db, 'config', 'main');
-        await setDoc(configRef, { weeklySheetDesign: normalizedDesign }, { merge: true });
+        await setDoc(configRef, payload, { merge: true });
         revalidateTag(CACHE_TAG_METADATA);
         revalidatePath('/inicio/ajustes');
         revalidatePath('/inicio/prestamos');
@@ -421,21 +451,32 @@ export async function saveGuarantorLimitAction(limit: number, authCode: string) 
     }
 }
 
-export async function saveExtraWeekThresholdAction(threshold: number) {
+export async function saveExtraWeekThresholdAction(threshold: number, roundWeeklyQuota?: boolean) {
     try {
         const val = Number(threshold);
         if (isNaN(val) || val < 1) {
             return { success: false, message: 'El umbral de fallos debe ser un número entero mayor o igual a 1.' };
         }
+        const payload: Partial<AppConfig> = {
+            extraWeekMissedThreshold: Math.floor(val),
+        };
+        if (roundWeeklyQuota !== undefined) {
+            payload.roundWeeklyQuota = Boolean(roundWeeklyQuota);
+        }
         const configRef = doc(db, 'config', 'main');
-        await setDoc(configRef, { 
-            extraWeekMissedThreshold: Math.floor(val)
-        }, { merge: true });
+        await setDoc(configRef, payload, { merge: true });
         revalidateTag(CACHE_TAG_METADATA);
         revalidatePath('/inicio/ajustes');
+        revalidatePath('/inicio/debes');
+        revalidatePath('/inicio/resumen');
+        revalidatePath('/inicio/cierre-semanal');
+        revalidatePath('/inicio/precaptura');
+        const roundMsg = roundWeeklyQuota === undefined
+            ? ''
+            : (roundWeeklyQuota ? ' Cuota semanal redondeada al entero.' : ' Cuota semanal con centavos exactos (sin redondeo).');
         return { 
             success: true, 
-            message: `Regla actualizada: La semana extra se habilitará a partir de ${Math.floor(val)} fallo${Math.floor(val) === 1 ? '' : 's'}.` 
+            message: `Regla actualizada: La semana extra se habilitará a partir de ${Math.floor(val)} fallo${Math.floor(val) === 1 ? '' : 's'}.${roundMsg}` 
         };
     } catch (error: any) {
         return { success: false, message: `Error al guardar la regla de semana extra: ${error.message}` };

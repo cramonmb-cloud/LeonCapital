@@ -41,6 +41,7 @@ import {
 } from '@/components/ui/select';
 import { Input } from '@/components/ui/input';
 import { Textarea } from '@/components/ui/textarea';
+import { Switch } from '@/components/ui/switch';
 import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
 import { Trash2, Loader2, Image as ImageIcon, Pencil, History, ShieldAlert, Building2, MessageSquare, Sparkles, RefreshCcw, AlertTriangle, AlertCircle, CalendarClock, Download, Upload, FileJson, User, UserCheck, MapPin, Route, Building, ChevronUp, ChevronDown, Key, Printer, Users } from "lucide-react";
 import { ImageUploadButton } from "./image-upload-button";
@@ -287,9 +288,20 @@ export function SettingsClientPage({ initialConfig, mode = 'system' }: SettingsC
     const [maxGuarantorClientsState, setMaxGuarantorClientsState] = useState<number | string>('');
     const [guarantorAuthCodeState, setGuarantorAuthCodeState] = useState<string>('');
     const [extraWeekThresholdState, setExtraWeekThresholdState] = useState<number | string>(initialConfig?.extraWeekMissedThreshold ?? 2);
+    const [roundWeeklyQuotaState, setRoundWeeklyQuotaState] = useState<boolean>(
+        initialConfig?.roundWeeklyQuota ?? true
+    );
     const [weeklySheetDesignState, setWeeklySheetDesignState] = useState<'design1' | 'design2'>(
         initialConfig?.weeklySheetDesign === 'design2' ? 'design2' : 'design1'
     );
+    const [weeklySheetShowLogoState, setWeeklySheetShowLogoState] = useState<boolean>(
+        Boolean(initialConfig?.weeklySheetShowLogo)
+    );
+    const [weeklySheetLogoUrlState, setWeeklySheetLogoUrlState] = useState<string>(
+        initialConfig?.weeklySheetLogoUrl || ''
+    );
+    const [isProcessingPdfLogo, setIsProcessingPdfLogo] = useState(false);
+    const pdfLogoInputRef = useRef<HTMLInputElement>(null);
 
     useEffect(() => {
         setImprentaUrlState(initialConfig?.imprentaIframeUrl || 'https://ais-dev-gigbsa3huhlib2awffzpiu-361305856613.us-west2.run.app/?portal=token-xivg8-5268');
@@ -298,8 +310,17 @@ export function SettingsClientPage({ initialConfig, mode = 'system' }: SettingsC
         if (initialConfig?.extraWeekMissedThreshold !== undefined) {
             setExtraWeekThresholdState(initialConfig.extraWeekMissedThreshold);
         }
+        if (initialConfig?.roundWeeklyQuota !== undefined) {
+            setRoundWeeklyQuotaState(Boolean(initialConfig.roundWeeklyQuota));
+        }
         if (initialConfig?.weeklySheetDesign) {
             setWeeklySheetDesignState(initialConfig.weeklySheetDesign === 'design2' ? 'design2' : 'design1');
+        }
+        if (initialConfig?.weeklySheetShowLogo !== undefined) {
+            setWeeklySheetShowLogoState(Boolean(initialConfig.weeklySheetShowLogo));
+        }
+        if (initialConfig?.weeklySheetLogoUrl !== undefined) {
+            setWeeklySheetLogoUrlState(initialConfig.weeklySheetLogoUrl || '');
         }
     }, [initialConfig]);
 
@@ -307,15 +328,113 @@ export function SettingsClientPage({ initialConfig, mode = 'system' }: SettingsC
         if (systemData?.config?.extraWeekMissedThreshold !== undefined) {
             setExtraWeekThresholdState(systemData.config.extraWeekMissedThreshold);
         }
+        if (systemData?.config?.roundWeeklyQuota !== undefined) {
+            setRoundWeeklyQuotaState(Boolean(systemData.config.roundWeeklyQuota));
+        }
         if (systemData?.config?.weeklySheetDesign) {
             setWeeklySheetDesignState(systemData.config.weeklySheetDesign === 'design2' ? 'design2' : 'design1');
         }
-    }, [systemData?.config?.extraWeekMissedThreshold, systemData?.config?.weeklySheetDesign]);
+        if (systemData?.config?.weeklySheetShowLogo !== undefined) {
+            setWeeklySheetShowLogoState(Boolean(systemData.config.weeklySheetShowLogo));
+        }
+        if (systemData?.config?.weeklySheetLogoUrl !== undefined) {
+            setWeeklySheetLogoUrlState(systemData.config.weeklySheetLogoUrl || '');
+        }
+    }, [
+        systemData?.config?.extraWeekMissedThreshold,
+        systemData?.config?.roundWeeklyQuota,
+        systemData?.config?.weeklySheetDesign,
+        systemData?.config?.weeklySheetShowLogo,
+        systemData?.config?.weeklySheetLogoUrl,
+    ]);
+
+    const handlePdfLogoFileChange = async (e: React.ChangeEvent<HTMLInputElement>) => {
+        const file = e.target.files?.[0];
+        if (!file) return;
+        if (!/^image\/(png|jpeg|jpg|webp)$/i.test(file.type)) {
+            toast({
+                variant: 'destructive',
+                title: 'Archivo no admitido',
+                description: 'Sube una imagen PNG, JPG o WebP para el logotipo del PDF.',
+            });
+            e.target.value = '';
+            return;
+        }
+
+        setIsProcessingPdfLogo(true);
+        try {
+            const dataUrl = await new Promise<string>((resolve, reject) => {
+                const reader = new FileReader();
+                reader.onerror = () => reject(new Error('No se pudo leer la imagen seleccionada.'));
+                reader.onload = () => {
+                    const img = new Image();
+                    img.onerror = () => reject(new Error('No se pudo procesar la imagen.'));
+                    img.onload = () => {
+                        const maxW = 480;
+                        const maxH = 240;
+                        const scale = Math.min(1, maxW / (img.naturalWidth || 1), maxH / (img.naturalHeight || 1));
+                        const canvas = document.createElement('canvas');
+                        canvas.width = Math.max(1, Math.round((img.naturalWidth || 1) * scale));
+                        canvas.height = Math.max(1, Math.round((img.naturalHeight || 1) * scale));
+                        const ctx = canvas.getContext('2d');
+                        if (!ctx) {
+                            reject(new Error('No se pudo inicializar el procesador de imagen.'));
+                            return;
+                        }
+                        ctx.drawImage(img, 0, 0, canvas.width, canvas.height);
+
+                        const pngUrl = canvas.toDataURL('image/png');
+                        if (pngUrl.length <= 350_000) {
+                            resolve(pngUrl);
+                            return;
+                        }
+
+                        // Fallback to JPEG if PNG exceeds safe size
+                        const jpegCanvas = document.createElement('canvas');
+                        jpegCanvas.width = canvas.width;
+                        jpegCanvas.height = canvas.height;
+                        const jCtx = jpegCanvas.getContext('2d');
+                        if (jCtx) {
+                            jCtx.fillStyle = '#ffffff';
+                            jCtx.fillRect(0, 0, jpegCanvas.width, jpegCanvas.height);
+                            jCtx.drawImage(canvas, 0, 0);
+                            const jpegUrl = jpegCanvas.toDataURL('image/jpeg', 0.88);
+                            if (jpegUrl.length <= 420_000) {
+                                resolve(jpegUrl);
+                                return;
+                            }
+                        }
+                        reject(new Error('La imagen sigue siendo demasiado pesada. Usa una imagen más pequeña.'));
+                    };
+                    img.src = reader.result as string;
+                };
+                reader.readAsDataURL(file);
+            });
+
+            setWeeklySheetLogoUrlState(dataUrl);
+            toast({
+                title: 'Logotipo cargado',
+                description: 'Haz clic en "Guardar Diseño de Hoja" para aplicar los cambios en los PDF.',
+            });
+        } catch (err: any) {
+            toast({
+                variant: 'destructive',
+                title: 'Error al cargar logotipo',
+                description: err.message || 'No se pudo procesar la imagen.',
+            });
+        } finally {
+            setIsProcessingPdfLogo(false);
+            e.target.value = '';
+        }
+    };
 
     const onSaveWeeklySheetDesign = async () => {
         setIsSaving(true);
         try {
-            const result = await saveWeeklySheetDesignAction(weeklySheetDesignState);
+            const result = await saveWeeklySheetDesignAction(weeklySheetDesignState, {
+                showLogo: weeklySheetShowLogoState,
+                logoUrl: weeklySheetLogoUrlState,
+            });
             if (result.success) {
                 toast({ title: 'Diseño Actualizado', description: result.message });
                 router.refresh();
@@ -334,7 +453,7 @@ export function SettingsClientPage({ initialConfig, mode = 'system' }: SettingsC
             if (!val || val < 1) {
                 throw new Error('El número de fallos debe ser un número entero mayor o igual a 1.');
             }
-            const result = await saveExtraWeekThresholdAction(val);
+            const result = await saveExtraWeekThresholdAction(val, roundWeeklyQuotaState);
             if (result.success) {
                 toast({ title: 'Configuración Guardada', description: result.message });
                 router.refresh();
@@ -1101,8 +1220,88 @@ export function SettingsClientPage({ initialConfig, mode = 'system' }: SettingsC
                                     </button>
                                 </div>
 
+                                <div className="pt-4 border-t space-y-4">
+                                    <div className="flex items-center justify-between gap-4">
+                                        <div className="space-y-0.5">
+                                            <label htmlFor="weekly-sheet-show-logo" className="text-sm font-bold block cursor-pointer">
+                                                Mostrar logotipo en las hojas semanales (PDF)
+                                            </label>
+                                            <p className="text-xs text-muted-foreground">
+                                                Aplica tanto para Diseño 1 (Horizontal) como para Diseño 2 (Vertical).
+                                            </p>
+                                        </div>
+                                        <Switch
+                                            id="weekly-sheet-show-logo"
+                                            checked={weeklySheetShowLogoState}
+                                            onCheckedChange={setWeeklySheetShowLogoState}
+                                        />
+                                    </div>
+
+                                    <div className={cn(
+                                        "rounded-xl border border-dashed p-4 flex flex-col sm:flex-row sm:items-center gap-4 transition-opacity",
+                                        weeklySheetShowLogoState ? "bg-muted/30 border-primary/30" : "bg-muted/10 opacity-75"
+                                    )}>
+                                        <div className="h-16 w-32 rounded-lg border bg-white flex items-center justify-center overflow-hidden shrink-0">
+                                            {weeklySheetLogoUrlState ? (
+                                                <img
+                                                    src={weeklySheetLogoUrlState}
+                                                    alt="Vista previa logotipo PDF"
+                                                    className="max-h-full max-w-full object-contain p-1"
+                                                />
+                                            ) : (
+                                                <span className="text-[10px] text-muted-foreground font-medium text-center px-2">
+                                                    Sin logotipo
+                                                </span>
+                                            )}
+                                        </div>
+
+                                        <div className="flex-1 space-y-2 min-w-0">
+                                            <input
+                                                ref={pdfLogoInputRef}
+                                                type="file"
+                                                accept="image/png,image/jpeg,image/webp"
+                                                onChange={handlePdfLogoFileChange}
+                                                className="hidden"
+                                            />
+                                            <div className="flex flex-wrap items-center gap-2">
+                                                <Button
+                                                    type="button"
+                                                    variant="outline"
+                                                    size="sm"
+                                                    disabled={isProcessingPdfLogo || isSaving}
+                                                    onClick={() => pdfLogoInputRef.current?.click()}
+                                                    className="h-9 gap-1.5 text-xs font-bold"
+                                                >
+                                                    {isProcessingPdfLogo ? (
+                                                        <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                                                    ) : (
+                                                        <Upload className="h-3.5 w-3.5" />
+                                                    )}
+                                                    {weeklySheetLogoUrlState ? 'Cambiar logotipo' : 'Subir logotipo'}
+                                                </Button>
+                                                {weeklySheetLogoUrlState && (
+                                                    <Button
+                                                        type="button"
+                                                        variant="ghost"
+                                                        size="sm"
+                                                        disabled={isProcessingPdfLogo || isSaving}
+                                                        onClick={() => setWeeklySheetLogoUrlState('')}
+                                                        className="h-9 gap-1.5 text-xs font-semibold text-destructive hover:text-destructive"
+                                                    >
+                                                        <Trash2 className="h-3.5 w-3.5" />
+                                                        Quitar
+                                                    </Button>
+                                                )}
+                                            </div>
+                                            <p className="text-[11px] text-muted-foreground leading-snug">
+                                                Logotipo exclusivo para los PDF de hoja semanal (PNG, JPG o WebP). Se guarda optimizado directamente para evitar errores de carga en la exportación.
+                                            </p>
+                                        </div>
+                                    </div>
+                                </div>
+
                                 <div className="flex justify-end pt-4 border-t">
-                                    <Button onClick={onSaveWeeklySheetDesign} disabled={isSaving} className="bg-primary hover:bg-primary/95 font-bold h-10 px-6 rounded-lg">
+                                    <Button onClick={onSaveWeeklySheetDesign} disabled={isSaving || isProcessingPdfLogo} className="bg-primary hover:bg-primary/95 font-bold h-10 px-6 rounded-lg">
                                         {isSaving ? <Loader2 className="mr-2 h-4 w-4 animate-spin" /> : <Printer className="mr-2 h-4 w-4" />}
                                         Guardar Diseño de Hoja
                                     </Button>
@@ -1150,6 +1349,23 @@ export function SettingsClientPage({ initialConfig, mode = 'system' }: SettingsC
                                         </p>
                                     </div>
                                 </div>
+
+                                <div className="pt-4 border-t flex items-center justify-between gap-4">
+                                    <div className="space-y-0.5">
+                                        <label htmlFor="round-weekly-quota" className="text-sm font-bold block cursor-pointer">
+                                            Redondear cuota semanal al entero en Debe
+                                        </label>
+                                        <p className="text-xs text-muted-foreground">
+                                            Activado: redondea cuotas con centavos al peso más cercano (ej. $437.50 → $438). Desactivado: usa centavos exactos ($437.50) para evitar diferencias de $0.50.
+                                        </p>
+                                    </div>
+                                    <Switch
+                                        id="round-weekly-quota"
+                                        checked={roundWeeklyQuotaState}
+                                        onCheckedChange={setRoundWeeklyQuotaState}
+                                    />
+                                </div>
+
                                 <div className="flex justify-end pt-4 border-t">
                                     <Button onClick={onSaveExtraWeekThreshold} disabled={isSaving} className="bg-primary hover:bg-primary/95 font-bold h-10 px-6 rounded-lg">
                                         {isSaving ? <Loader2 className="mr-2 h-4 w-4 animate-spin" /> : <Pencil className="mr-2 h-4 w-4" />}

@@ -19,6 +19,89 @@ export interface WeekStatusResult {
   isAccumulated?: boolean;
 }
 
+export interface PdfLogoData {
+  dataUrl: string;
+  format: 'PNG' | 'JPEG';
+  aspectRatio: number;
+}
+
+export async function loadPdfLogoData(logoUrl?: string): Promise<PdfLogoData | null> {
+  if (!logoUrl || typeof window === 'undefined') return null;
+  const trimmed = logoUrl.trim();
+  if (!trimmed) return null;
+
+  return new Promise((resolve) => {
+    const img = new Image();
+    if (/^https?:\/\//i.test(trimmed)) {
+      img.crossOrigin = 'anonymous';
+    }
+    img.onload = () => {
+      try {
+        const natW = img.naturalWidth || 1;
+        const natH = img.naturalHeight || 1;
+        const aspectRatio = natW / natH;
+
+        const isPngDataUrl = /^data:image\/png;base64,/i.test(trimmed);
+        const isJpegDataUrl = /^data:image\/jpe?g;base64,/i.test(trimmed);
+        if (isPngDataUrl) {
+          resolve({ dataUrl: trimmed, format: 'PNG', aspectRatio });
+          return;
+        }
+        if (isJpegDataUrl) {
+          resolve({ dataUrl: trimmed, format: 'JPEG', aspectRatio });
+          return;
+        }
+
+        const maxW = 480;
+        const maxH = 240;
+        const scale = Math.min(1, maxW / natW, maxH / natH);
+        const canvas = document.createElement('canvas');
+        canvas.width = Math.max(1, Math.round(natW * scale));
+        canvas.height = Math.max(1, Math.round(natH * scale));
+        const ctx = canvas.getContext('2d');
+        if (!ctx) {
+          resolve(null);
+          return;
+        }
+        ctx.drawImage(img, 0, 0, canvas.width, canvas.height);
+        resolve({ dataUrl: canvas.toDataURL('image/png'), format: 'PNG', aspectRatio });
+      } catch {
+        resolve(null);
+      }
+    };
+    img.onerror = () => resolve(null);
+    img.src = trimmed;
+  });
+}
+
+export function drawPdfLogoFit(
+  doc: jsPDF,
+  logo: PdfLogoData,
+  boxX: number,
+  boxY: number,
+  maxWidth: number,
+  maxHeight: number,
+  align: 'left' | 'center' | 'right' = 'center'
+): { width: number; height: number } {
+  const safeRatio = logo.aspectRatio > 0 ? logo.aspectRatio : 1;
+  let drawW = maxWidth;
+  let drawH = drawW / safeRatio;
+  if (drawH > maxHeight) {
+    drawH = maxHeight;
+    drawW = drawH * safeRatio;
+  }
+
+  let x = boxX;
+  if (align === 'center') {
+    x = boxX + (maxWidth - drawW) / 2;
+  } else if (align === 'right') {
+    x = boxX + (maxWidth - drawW);
+  }
+  const y = boxY + (maxHeight - drawH) / 2;
+  doc.addImage(logo.dataUrl, logo.format, x, y, drawW, drawH);
+  return { width: drawW, height: drawH };
+}
+
 export interface WeeklySheetDesign2Params {
   loans: Loan[];
   loanPlans: LoanPlan[];
@@ -29,6 +112,8 @@ export interface WeeklySheetDesign2Params {
   ejecutivoName?: string;
   supervisorName?: string;
   businessName?: string;
+  showLogo?: boolean;
+  logoUrl?: string;
   totalAmount: number;
   latestVencimientoDate: Date;
   loansWithPenalty: Record<string, boolean>;
@@ -96,6 +181,8 @@ export async function buildWeeklySheetDesign2Doc(
     ejecutivoName = '',
     supervisorName = '',
     businessName = 'CREDICONTROL',
+    showLogo = false,
+    logoUrl,
     totalAmount,
     latestVencimientoDate,
     loansWithPenalty,
@@ -127,42 +214,124 @@ export async function buildWeeklySheetDesign2Doc(
   const totalWeekCols = regularWeekCols + 1; // 1..14 + Ext (15 cols)
 
   const planMap = new Map<string, LoanPlan>(loanPlans.map((p) => [p.id, p]));
-
   // Header metadata block (page 1 top)
-  const headerTopY = 38;
-  const leftLabelX = margin;
-  const leftValueX = margin + 56;
-  const rightLabelX = 314;
-  const rightValueX = 362;
+  const logoData = showLogo && logoUrl ? await loadPdfLogoData(logoUrl) : null;
+  let tableStartY = 82;
 
-  doc.setTextColor(0, 0, 0);
-  doc.setFontSize(8.5);
+  if (logoData) {
+    const bandTopY = 22;
+    const bandBottomY = 72;
+    const dividerColor: [number, number, number] = [203, 213, 225];
+    const labelColor: [number, number, number] = [71, 85, 105];
 
-  doc.setFont('helvetica', 'bold');
-  doc.text('Fecha', leftLabelX, headerTopY);
-  doc.text('Ejecutivo', leftLabelX, headerTopY + 12);
-  doc.text('Supervisor', leftLabelX, headerTopY + 24);
-  doc.text('Grupo', leftLabelX, headerTopY + 36);
+    // Zone 1: Logo on the left
+    const logoBoxW = 114;
+    drawPdfLogoFit(doc, logoData, margin, bandTopY + 2, logoBoxW, bandBottomY - bandTopY - 4, 'left');
 
-  doc.setFont('helvetica', 'normal');
-  doc.text(formatDMY4(groupStartSat), leftValueX, headerTopY);
-  doc.text(ejecutivoName.trim().toUpperCase(), leftValueX, headerTopY + 12, { maxWidth: 230 });
-  doc.text(supervisorName.trim().toUpperCase(), leftValueX, headerTopY + 24, { maxWidth: 230 });
-  doc.text(promotoraName.trim().toUpperCase(), leftValueX, headerTopY + 36, { maxWidth: 230 });
+    // Vertical divider 1
+    const div1X = margin + logoBoxW + 10;
+    doc.setDrawColor(dividerColor[0], dividerColor[1], dividerColor[2]);
+    doc.setLineWidth(0.6);
+    doc.line(div1X, bandTopY + 2, div1X, bandBottomY - 2);
 
-  doc.setFont('helvetica', 'bold');
-  doc.text('Vence', rightLabelX, headerTopY);
-  doc.text('Plaza', rightLabelX, headerTopY + 12);
-  doc.text('Cantidad', rightLabelX, headerTopY + 24);
+    // Zone 2: Primary metadata (4 aligned rows)
+    const leftLabelX = div1X + 12;
+    const leftValueX = leftLabelX + 54;
+    const leftValMaxW = 176;
+    const rowY = [33, 44.5, 56, 67.5];
 
-  doc.setFont('helvetica', 'normal');
-  doc.text(
-    latestVencimientoDate.getTime() > 0 ? formatDMY4(latestVencimientoDate) : 'N/A',
-    rightValueX,
-    headerTopY
-  );
-  doc.text(plazaName.trim().toUpperCase(), rightValueX, headerTopY + 12, { maxWidth: pageWidth - margin - rightValueX });
-  doc.text(formatMoney2(totalAmount), rightValueX, headerTopY + 24);
+    doc.setFontSize(7.2);
+    doc.setFont('helvetica', 'bold');
+    doc.setTextColor(labelColor[0], labelColor[1], labelColor[2]);
+    doc.text('FECHA', leftLabelX, rowY[0]);
+    doc.text('EJECUTIVO', leftLabelX, rowY[1]);
+    doc.text('SUPERVISOR', leftLabelX, rowY[2]);
+    doc.text('GRUPO', leftLabelX, rowY[3]);
+
+    doc.setFontSize(8);
+    doc.setFont('helvetica', 'normal');
+    doc.setTextColor(0, 0, 0);
+    doc.text(formatDMY4(groupStartSat), leftValueX, rowY[0], { maxWidth: leftValMaxW });
+    doc.text(ejecutivoName.trim().toUpperCase(), leftValueX, rowY[1], { maxWidth: leftValMaxW });
+    doc.text(supervisorName.trim().toUpperCase(), leftValueX, rowY[2], { maxWidth: leftValMaxW });
+    doc.setFont('helvetica', 'bold');
+    doc.text(promotoraName.trim().toUpperCase(), leftValueX, rowY[3], { maxWidth: leftValMaxW });
+
+    // Vertical divider 2
+    const div2X = 398;
+    doc.setDrawColor(dividerColor[0], dividerColor[1], dividerColor[2]);
+    doc.setLineWidth(0.6);
+    doc.line(div2X, bandTopY + 2, div2X, bandBottomY - 2);
+
+    // Zone 3: Summary metadata (3 aligned rows)
+    const rightLabelX = div2X + 12;
+    const rightValueX = rightLabelX + 48;
+    const rightValMaxW = pageWidth - margin - rightValueX;
+    const rRowY = [36, 49.5, 63];
+
+    doc.setFontSize(7.2);
+    doc.setFont('helvetica', 'bold');
+    doc.setTextColor(labelColor[0], labelColor[1], labelColor[2]);
+    doc.text('VENCE', rightLabelX, rRowY[0]);
+    doc.text('PLAZA', rightLabelX, rRowY[1]);
+    doc.text('CANTIDAD', rightLabelX, rRowY[2]);
+
+    doc.setFontSize(8);
+    doc.setFont('helvetica', 'normal');
+    doc.setTextColor(0, 0, 0);
+    doc.text(
+      latestVencimientoDate.getTime() > 0 ? formatDMY4(latestVencimientoDate) : 'N/A',
+      rightValueX,
+      rRowY[0],
+      { maxWidth: rightValMaxW }
+    );
+    doc.text(plazaName.trim().toUpperCase(), rightValueX, rRowY[1], { maxWidth: rightValMaxW });
+    doc.setFont('helvetica', 'bold');
+    doc.setFontSize(9);
+    doc.text(formatMoney2(totalAmount), rightValueX, rRowY[2], { maxWidth: rightValMaxW });
+
+    // Bottom horizontal accent rule closing the header band
+    doc.setDrawColor(0, 0, 0);
+    doc.setLineWidth(0.9);
+    doc.line(margin, bandBottomY + 5, pageWidth - margin, bandBottomY + 5);
+    doc.setLineWidth(0.5);
+    tableStartY = 86;
+  } else {
+    const headerTopY = 38;
+    const leftLabelX = margin;
+    const leftValueX = margin + 56;
+    const rightLabelX = 314;
+    const rightValueX = 362;
+
+    doc.setTextColor(0, 0, 0);
+    doc.setFontSize(8.5);
+
+    doc.setFont('helvetica', 'bold');
+    doc.text('Fecha', leftLabelX, headerTopY);
+    doc.text('Ejecutivo', leftLabelX, headerTopY + 12);
+    doc.text('Supervisor', leftLabelX, headerTopY + 24);
+    doc.text('Grupo', leftLabelX, headerTopY + 36);
+
+    doc.setFont('helvetica', 'normal');
+    doc.text(formatDMY4(groupStartSat), leftValueX, headerTopY);
+    doc.text(ejecutivoName.trim().toUpperCase(), leftValueX, headerTopY + 12, { maxWidth: 230 });
+    doc.text(supervisorName.trim().toUpperCase(), leftValueX, headerTopY + 24, { maxWidth: 230 });
+    doc.text(promotoraName.trim().toUpperCase(), leftValueX, headerTopY + 36, { maxWidth: 230 });
+
+    doc.setFont('helvetica', 'bold');
+    doc.text('Vence', rightLabelX, headerTopY);
+    doc.text('Plaza', rightLabelX, headerTopY + 12);
+    doc.text('Cantidad', rightLabelX, headerTopY + 24);
+
+    doc.setFont('helvetica', 'normal');
+    doc.text(
+      latestVencimientoDate.getTime() > 0 ? formatDMY4(latestVencimientoDate) : 'N/A',
+      rightValueX,
+      headerTopY
+    );
+    doc.text(plazaName.trim().toUpperCase(), rightValueX, headerTopY + 12, { maxWidth: pageWidth - margin - rightValueX });
+    doc.text(formatMoney2(totalAmount), rightValueX, headerTopY + 24);
+  }
 
   // Week header dates & labels
   const weekColumnDates = Array.from({ length: totalWeekCols }, (_, idx) => {
@@ -236,7 +405,7 @@ export async function buildWeeklySheetDesign2Doc(
   }
 
   doc.autoTable({
-    startY: 82,
+    startY: tableStartY,
     margin: { top: 24, left: margin, right: margin, bottom: 48 },
     head: [headRow],
     body: tableData,
@@ -359,7 +528,7 @@ export async function buildWeeklySheetDesign2Doc(
         let fillRgb: [number, number, number] | null = null;
 
         if (status.isAdvance) {
-          cellLabel = `A ${formatCompactNum(status.amountPaid)}`;
+          cellLabel = `AD ${formatCompactNum(status.amountPaid)}`;
           fillRgb = [224, 242, 254];
         } else if (status.status === 'paid' && !status.isAssumedPaid) {
           if (status.isRecovered) {

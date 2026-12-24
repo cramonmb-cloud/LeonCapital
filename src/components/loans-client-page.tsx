@@ -81,7 +81,7 @@ import {
 import type jsPDF from 'jspdf';
 import type { UserOptions } from 'jspdf-autotable';
 import { loadJsPDF } from '@/lib/export-utils';
-import { generateWeeklySheetDesign2PDF } from '@/lib/weekly-sheet-pdf';
+import { generateWeeklySheetDesign2PDF, loadPdfLogoData, drawPdfLogoFit } from '@/lib/weekly-sheet-pdf';
 import { computePromotoraWeekMetrics, indexLoanPlans } from '@/lib/settlement-calculator';
 import { useAuth } from '@/hooks/use-auth';
 import { useToast } from '@/hooks/use-toast';
@@ -1328,6 +1328,8 @@ export function LoansClientPage({ initialClients, initialLoanPlans, initialPlaza
         const fileName = `${plazaName} - ${localidadName} - ${promotoraName} - ${formattedDate}.pdf`;
 
         const activeDesign = data?.config?.weeklySheetDesign || initialConfig?.weeklySheetDesign || 'design1';
+        const showPdfLogo = Boolean(data?.config?.weeklySheetShowLogo ?? initialConfig?.weeklySheetShowLogo);
+        const pdfLogoUrl = data?.config?.weeklySheetLogoUrl ?? initialConfig?.weeklySheetLogoUrl ?? '';
         if (activeDesign === 'design2') {
             const assigned = selectedPromotoraObj?.personalId
                 ? data?.personal?.find(per => per.id === selectedPromotoraObj.personalId)
@@ -1347,6 +1349,8 @@ export function LoansClientPage({ initialClients, initialLoanPlans, initialPlaza
                 ejecutivoName,
                 supervisorName: '',
                 businessName,
+                showLogo: showPdfLogo,
+                logoUrl: pdfLogoUrl,
                 totalAmount,
                 latestVencimientoDate,
                 loansWithPenalty,
@@ -1368,30 +1372,94 @@ export function LoansClientPage({ initialClients, initialLoanPlans, initialPlaza
 
         const maxWeeksToShow = 15;
 
+        const pdfLogoData = showPdfLogo && pdfLogoUrl ? await loadPdfLogoData(pdfLogoUrl) : null;
+        if (pdfLogoData) {
+            const bandTopY = 44;
+            const bandBottomY = 102;
+            const logoBoxW = 148;
+            const div1X = margin + logoBoxW + 12;
+            const div2X = 520;
 
-        doc.setFontSize(8);
-        doc.setFont('helvetica', 'bold');
-        doc.text('Fecha', margin, topMargin + 10);
-        doc.text('Promotora', margin, topMargin + 22);
-        doc.text('Localidad', margin, topMargin + 34);
-        doc.text('Plaza', margin, topMargin + 46);
-        
-        doc.setFont('helvetica', 'normal');
-        doc.text(formatDate(groupStartDate.toISOString()), margin + 50, topMargin + 10);
-        doc.text(promotoraName.toUpperCase(), margin + 50, topMargin + 22);
-        doc.text(localidadName.toUpperCase(), margin + 50, topMargin + 34);
-        doc.text(plazaName.toUpperCase(), margin + 50, topMargin + 46);
+            drawPdfLogoFit(doc, pdfLogoData, margin, bandTopY + 3, logoBoxW, bandBottomY - bandTopY - 6, 'left');
 
-        const rightColumnX = pageWidth - margin - 100;
-        doc.setFont('helvetica', 'bold');
-        doc.text('Vence', rightColumnX, topMargin + 10);
-        doc.text('Plaza', rightColumnX, topMargin + 22);
-        doc.text('Cantidad', rightColumnX, topMargin + 34);
+            doc.setDrawColor(203, 213, 225);
+            doc.setLineWidth(0.6);
+            doc.line(div1X, bandTopY + 2, div1X, bandBottomY - 2);
+            doc.line(div2X, bandTopY + 2, div2X, bandBottomY - 2);
 
-        doc.setFont('helvetica', 'normal');
-        doc.text(latestVencimientoDate > new Date(0) ? formatDate(latestVencimientoDate.toISOString()) : 'N/A', rightColumnX + 50, topMargin + 10);
-        doc.text(plazaName.toUpperCase(), rightColumnX + 50, topMargin + 22);
-        doc.text(formatCurrency(totalAmount), rightColumnX + 50, topMargin + 34);
+            const leftLabelX = div1X + 14;
+            const leftValueX = leftLabelX + 60;
+            const leftValMaxW = div2X - leftValueX - 10;
+            const lRowY = [56, 69.5, 83, 96.5];
+
+            doc.setFontSize(7.5);
+            doc.setFont('helvetica', 'bold');
+            doc.setTextColor(71, 85, 105);
+            doc.text('FECHA', leftLabelX, lRowY[0]);
+            doc.text('PROMOTORA', leftLabelX, lRowY[1]);
+            doc.text('LOCALIDAD', leftLabelX, lRowY[2]);
+            doc.text('PLAZA', leftLabelX, lRowY[3]);
+
+            doc.setFontSize(8.2);
+            doc.setFont('helvetica', 'normal');
+            doc.setTextColor(0, 0, 0);
+            doc.text(formatDate(groupStartDate.toISOString()), leftValueX, lRowY[0], { maxWidth: leftValMaxW });
+            doc.setFont('helvetica', 'bold');
+            doc.text(promotoraName.toUpperCase(), leftValueX, lRowY[1], { maxWidth: leftValMaxW });
+            doc.setFont('helvetica', 'normal');
+            doc.text(localidadName.toUpperCase(), leftValueX, lRowY[2], { maxWidth: leftValMaxW });
+            doc.text(plazaName.toUpperCase(), leftValueX, lRowY[3], { maxWidth: leftValMaxW });
+
+            const rightLabelX = div2X + 14;
+            const rightValueX = rightLabelX + 54;
+            const rightValMaxW = pageWidth - margin - rightValueX;
+            const rRowY = [60, 74.5, 89];
+
+            doc.setFontSize(7.5);
+            doc.setFont('helvetica', 'bold');
+            doc.setTextColor(71, 85, 105);
+            doc.text('VENCE', rightLabelX, rRowY[0]);
+            doc.text('PLAZA', rightLabelX, rRowY[1]);
+            doc.text('CANTIDAD', rightLabelX, rRowY[2]);
+
+            doc.setFontSize(8.2);
+            doc.setFont('helvetica', 'normal');
+            doc.setTextColor(0, 0, 0);
+            doc.text(latestVencimientoDate > new Date(0) ? formatDate(latestVencimientoDate.toISOString()) : 'N/A', rightValueX, rRowY[0], { maxWidth: rightValMaxW });
+            doc.text(plazaName.toUpperCase(), rightValueX, rRowY[1], { maxWidth: rightValMaxW });
+            doc.setFont('helvetica', 'bold');
+            doc.setFontSize(9.5);
+            doc.text(formatCurrency(totalAmount), rightValueX, rRowY[2], { maxWidth: rightValMaxW });
+
+            doc.setDrawColor(0, 0, 0);
+            doc.setLineWidth(0.9);
+            doc.line(margin, bandBottomY + 6, pageWidth - margin, bandBottomY + 6);
+            doc.setLineWidth(0.5);
+        } else {
+            doc.setFontSize(8);
+            doc.setFont('helvetica', 'bold');
+            doc.text('Fecha', margin, topMargin + 10);
+            doc.text('Promotora', margin, topMargin + 22);
+            doc.text('Localidad', margin, topMargin + 34);
+            doc.text('Plaza', margin, topMargin + 46);
+            
+            doc.setFont('helvetica', 'normal');
+            doc.text(formatDate(groupStartDate.toISOString()), margin + 50, topMargin + 10);
+            doc.text(promotoraName.toUpperCase(), margin + 50, topMargin + 22);
+            doc.text(localidadName.toUpperCase(), margin + 50, topMargin + 34);
+            doc.text(plazaName.toUpperCase(), margin + 50, topMargin + 46);
+
+            const rightColumnX = pageWidth - margin - 100;
+            doc.setFont('helvetica', 'bold');
+            doc.text('Vence', rightColumnX, topMargin + 10);
+            doc.text('Plaza', rightColumnX, topMargin + 22);
+            doc.text('Cantidad', rightColumnX, topMargin + 34);
+
+            doc.setFont('helvetica', 'normal');
+            doc.text(latestVencimientoDate > new Date(0) ? formatDate(latestVencimientoDate.toISOString()) : 'N/A', rightColumnX + 50, topMargin + 10);
+            doc.text(plazaName.toUpperCase(), rightColumnX + 50, topMargin + 22);
+            doc.text(formatCurrency(totalAmount), rightColumnX + 50, topMargin + 34);
+        }
 
         const weekDatesHeader = Array.from({ length: maxWeeksToShow }).map((_, i) => {
             const weekNumber = i + 1;

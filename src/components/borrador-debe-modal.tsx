@@ -21,6 +21,7 @@ import { FileText, Printer, Building, MapPin, Calendar, Layers, FileSpreadsheet,
 import type jsPDF from 'jspdf';
 import type { UserOptions } from 'jspdf-autotable';
 import { loadJsPDF } from '@/lib/export-utils';
+import { loadPdfLogoData, drawPdfLogoFit } from '@/lib/weekly-sheet-pdf';
 import { collection, query, where, getDocs } from 'firebase/firestore';
 import { db } from '@/lib/firebase';
 import { useAuth } from '@/hooks/use-auth';
@@ -272,6 +273,13 @@ export function BorradorDebeModal({
       const printDateStr = new Date().toLocaleDateString('es-MX', { day: '2-digit', month: '2-digit', year: 'numeric' });
       const weekDateFormatted = formatDateMX(activeWeek);
       const executiveName = (appUser?.username || user?.displayName || user?.email || '').toUpperCase();
+      const showPdfLogo = Boolean(config?.weeklySheetShowLogo);
+      const pdfLogoUrl = config?.weeklySheetLogoUrl ?? '';
+      const pdfLogoData = showPdfLogo && pdfLogoUrl ? await loadPdfLogoData(pdfLogoUrl) : null;
+
+      const businessName = (config?.appName?.trim() || 'CREDICONTROL').toUpperCase();
+      const modernMargin = 24;
+      const modernUsableW = pageWidth - modernMargin * 2; // 744 pt
 
       const drawInstitutionalHeader = (
         title: string,
@@ -280,6 +288,103 @@ export function BorradorDebeModal({
         ejecutivoName: string,
         plazaName: string
       ) => {
+        if (pdfLogoData) {
+          // --- REDISEÑO MODERNO MONOCROMÁTICO (OPTIMIZADO PARA IMPRESIÓN B/N) ---
+          doc.setFillColor(0, 0, 0);
+          doc.rect(0, 0, pageWidth, 3, 'F');
+
+          // Logotipo a la izquierda (más grande y equilibrado)
+          drawPdfLogoFit(doc, pdfLogoData, modernMargin, 10, 148, 48, 'left');
+
+          // Divisor vertical 1
+          const div1X = 182;
+          doc.setDrawColor(195, 195, 195);
+          doc.setLineWidth(0.5);
+          doc.line(div1X, 14, div1X, 55);
+
+          // Divisor vertical 2 (ficha derecha amplia para no recortar plaza)
+          const div2X = 558;
+          doc.line(div2X, 14, div2X, 55);
+
+          // Centro: Título y periodo
+          const centerX = div1X + 12;
+          doc.setFont('helvetica', 'bold');
+          doc.setFontSize(6.6);
+          doc.setTextColor(105, 105, 105);
+          doc.text('REPORTE OPERATIVO SEMANAL', centerX, 24);
+
+          doc.setFontSize(13.5);
+          doc.setTextColor(15, 15, 15);
+          doc.text(title, centerX, 39);
+
+          doc.setFont('helvetica', 'normal');
+          doc.setFontSize(7.6);
+          doc.setTextColor(75, 75, 75);
+          doc.text(`SEMANA DEL ${weekDateFormatted}`, centerX, 51);
+
+          // Derecha: Fecha, página y plaza completa (sin recorte)
+          const rightLabelX = div2X + 12;
+          const rightValMaxW = pageWidth - modernMargin - (rightLabelX + 42);
+          doc.setFont('helvetica', 'bold');
+          doc.setFontSize(6.6);
+          doc.setTextColor(105, 105, 105);
+          doc.text('EMISIÓN', rightLabelX, 25);
+          doc.text('PÁGINA', rightLabelX, 38);
+          doc.text('PLAZA', rightLabelX, 51);
+
+          doc.setFont('helvetica', 'normal');
+          doc.setFontSize(7.2);
+          doc.setTextColor(25, 25, 25);
+          doc.text(printDateStr, pageWidth - modernMargin, 25, { align: 'right' });
+          doc.setFont('helvetica', 'bold');
+          doc.text(String(pageNum), pageWidth - modernMargin, 38, { align: 'right' });
+          doc.setFont('helvetica', 'normal');
+          doc.text(plazaName.toUpperCase(), pageWidth - modernMargin, 51, { align: 'right', maxWidth: rightValMaxW });
+
+          // Franja de metadatos suave en blanco y negro
+          const stripY = 65;
+          const stripH = 21;
+          doc.setFillColor(249, 249, 249);
+          doc.setDrawColor(195, 195, 195);
+          doc.setLineWidth(0.5);
+          doc.rect(modernMargin, stripY, modernUsableW, stripH, 'FD');
+
+          const isConsolidatedCoord = coordName.trim().toUpperCase() === 'CONSOLIDADO PLAZA';
+          doc.setFontSize(7);
+          doc.setFont('helvetica', 'bold');
+
+          if (isConsolidatedCoord) {
+            doc.setTextColor(90, 90, 90);
+            doc.text('EJECUTIVO:', modernMargin + 10, stripY + 13);
+            doc.setDrawColor(170, 170, 170);
+            doc.setLineWidth(0.45);
+            doc.line(modernMargin + 60, stripY + 14.5, 340, stripY + 14.5);
+
+            doc.setTextColor(90, 90, 90);
+            doc.text('PLAZA:', 390, stripY + 13);
+            doc.setTextColor(20, 20, 20);
+            doc.text(plazaName.toUpperCase(), 424, stripY + 13, { maxWidth: 332 });
+          } else {
+            doc.setTextColor(90, 90, 90);
+            doc.text('COORDINADOR:', modernMargin + 10, stripY + 13);
+            doc.setTextColor(20, 20, 20);
+            doc.text(coordName.toUpperCase(), modernMargin + 70, stripY + 13, { maxWidth: 205 });
+
+            doc.setTextColor(90, 90, 90);
+            doc.text('EJECUTIVO:', 305, stripY + 13);
+            doc.setDrawColor(170, 170, 170);
+            doc.setLineWidth(0.45);
+            doc.line(354, stripY + 14.5, 540, stripY + 14.5);
+
+            doc.setTextColor(90, 90, 90);
+            doc.text('PLAZA:', 562, stripY + 13);
+            doc.setTextColor(20, 20, 20);
+            doc.text(plazaName.toUpperCase(), 594, stripY + 13, { maxWidth: 162 });
+          }
+          return;
+        }
+
+        // --- DISEÑO ORIGINAL (SIN LOGOTIPO) ---
         // Top right: Fecha & Pagina
         doc.setFont('helvetica', 'bold');
         doc.setFontSize(8);
@@ -317,7 +422,121 @@ export function BorradorDebeModal({
         doc.text(plazaName.toUpperCase(), 630, metaY);
       };
 
-      const drawInstitutionalFooter = (finalY: number, totalDebe: number) => {
+      const drawInstitutionalFooter = (finalY: number, totalDebe: number, pageNum: number) => {
+        if (pdfLogoData) {
+          // --- PIE MODERNO (CON LOGOTIPO) ---
+          let startY = finalY + 14;
+          if (startY + 96 > pageHeight - 28) {
+            doc.addPage('letter', 'landscape');
+            startY = 28;
+          }
+
+          // Tarjeta izquierda: Relación de Gastos (solo título negro/blanco, cuerpo suave)
+          const cardX = modernMargin;
+          const cardW = 266;
+          const cardH = 82;
+          doc.setFillColor(255, 255, 255);
+          doc.setDrawColor(190, 190, 190);
+          doc.setLineWidth(0.5);
+          doc.rect(cardX, startY, cardW, cardH, 'FD');
+
+          // Encabezado negro con texto blanco
+          doc.setFillColor(0, 0, 0);
+          doc.rect(cardX, startY, cardW, 15.5, 'F');
+          doc.setFont('helvetica', 'bold');
+          doc.setFontSize(6.8);
+          doc.setTextColor(255, 255, 255);
+          doc.text('RELACIÓN DE GASTOS', cardX + 9, startY + 10.5);
+
+          const expenseRows = [
+            { label: 'GASTOS', amount: 0 },
+            { label: 'FONDO', amount: 0 },
+            { label: 'A ENTREGAR', amount: totalDebe },
+            { label: 'EXTRAS', amount: 0 },
+          ];
+          expenseRows.forEach((row, idx) => {
+            const ry = startY + 26 + idx * 10.5;
+            doc.setFont('helvetica', 'normal');
+            doc.setFontSize(6.8);
+            doc.setTextColor(75, 75, 75);
+            doc.text(row.label, cardX + 9, ry);
+            if (row.amount > 0) {
+              doc.setTextColor(15, 15, 15);
+              doc.setFont('helvetica', 'bold');
+              doc.text(formatCurrency(row.amount), cardX + cardW - 9, ry, { align: 'right' });
+            } else {
+              doc.setDrawColor(175, 175, 175);
+              doc.setLineWidth(0.45);
+              doc.line(cardX + cardW - 96, ry + 0.5, cardX + cardW - 9, ry + 0.5);
+            }
+            if (idx < expenseRows.length - 1) {
+              doc.setDrawColor(232, 232, 232);
+              doc.setLineWidth(0.35);
+              doc.line(cardX + 9, ry + 2.8, cardX + cardW - 9, ry + 2.8);
+            }
+          });
+
+          // Gran Total suave y legible
+          doc.setFillColor(244, 244, 244);
+          doc.rect(cardX + 0.3, startY + cardH - 18, cardW - 0.6, 17.7, 'F');
+          doc.setDrawColor(175, 175, 175);
+          doc.setLineWidth(0.5);
+          doc.line(cardX, startY + cardH - 18, cardX + cardW, startY + cardH - 18);
+          doc.setFont('helvetica', 'bold');
+          doc.setFontSize(7.5);
+          doc.setTextColor(15, 15, 15);
+          doc.text('GRAN TOTAL', cardX + 9, startY + cardH - 6.5);
+          if (totalDebe > 0) {
+            doc.text(formatCurrency(totalDebe), cardX + cardW - 9, startY + cardH - 6.5, { align: 'right' });
+          } else {
+            doc.setDrawColor(160, 160, 160);
+            doc.setLineWidth(0.5);
+            doc.line(cardX + cardW - 96, startY + cardH - 6, cardX + cardW - 9, startY + cardH - 6);
+          }
+
+          // Tarjeta derecha: Observaciones (solo título negro/blanco, cuerpo suave)
+          const obsX = cardX + cardW + 14;
+          const obsW = modernUsableW - cardW - 14;
+          const obsH = cardH;
+          doc.setFillColor(255, 255, 255);
+          doc.setDrawColor(190, 190, 190);
+          doc.setLineWidth(0.5);
+          doc.rect(obsX, startY, obsW, obsH, 'FD');
+
+          doc.setFillColor(0, 0, 0);
+          doc.rect(obsX, startY, obsW, 15.5, 'F');
+          doc.setFont('helvetica', 'bold');
+          doc.setFontSize(6.8);
+          doc.setTextColor(255, 255, 255);
+          doc.text('OBSERVACIONES', obsX + 9, startY + 10.5);
+
+          // Líneas sutiles para escritura manual
+          doc.setDrawColor(210, 210, 210);
+          doc.setLineWidth(0.4);
+          for (let lineIdx = 0; lineIdx < 4; lineIdx++) {
+            const ly = startY + 29 + lineIdx * 13.5;
+            doc.line(obsX + 9, ly, obsX + obsW - 9, ly);
+          }
+
+          // Pie de página editorial ligero
+          doc.setDrawColor(200, 200, 200);
+          doc.setLineWidth(0.5);
+          doc.line(modernMargin, pageHeight - 20, pageWidth - modernMargin, pageHeight - 20);
+          doc.setFont('helvetica', 'bold');
+          doc.setFontSize(6.2);
+          doc.setTextColor(40, 40, 40);
+          doc.text(businessName, modernMargin, pageHeight - 10);
+          const bW = doc.getTextWidth(businessName);
+          doc.setFont('helvetica', 'normal');
+          doc.setTextColor(115, 115, 115);
+          doc.text('  •  DETERMINACIÓN DE FONDOS', modernMargin + bW, pageHeight - 10);
+          doc.setFont('helvetica', 'bold');
+          doc.setTextColor(30, 30, 30);
+          doc.text(`Página ${pageNum}`, pageWidth - modernMargin, pageHeight - 10, { align: 'right' });
+          return;
+        }
+
+        // --- PIE ORIGINAL (SIN LOGOTIPO) ---
         let startY = finalY + 13;
         if (startY + 92 > pageHeight - margin) {
           doc.addPage('letter', 'landscape');
@@ -397,54 +616,110 @@ export function BorradorDebeModal({
         'Sem Ext'
       ]];
 
-      const tableStyles = {
-        font: 'helvetica' as const,
-        fontSize: 6.5,
-        cellPadding: { top: 2.2, right: 2, bottom: 2.2, left: 2 },
-        valign: 'middle' as const,
-        lineColor: [40, 40, 40] as [number, number, number],
-        lineWidth: 0.4,
-        textColor: [0, 0, 0] as [number, number, number],
-        fillColor: [255, 255, 255] as [number, number, number],
-      };
+      const tableStyles = pdfLogoData
+        ? {
+            font: 'helvetica' as const,
+            fontSize: 6.4,
+            cellPadding: { top: 3.4, right: 2.2, bottom: 3.4, left: 2.2 },
+            valign: 'middle' as const,
+            lineColor: [195, 195, 195] as [number, number, number],
+            lineWidth: 0.4,
+            textColor: [25, 25, 25] as [number, number, number],
+            fillColor: [255, 255, 255] as [number, number, number],
+          }
+        : {
+            font: 'helvetica' as const,
+            fontSize: 6.5,
+            cellPadding: { top: 2.2, right: 2, bottom: 2.2, left: 2 },
+            valign: 'middle' as const,
+            lineColor: [40, 40, 40] as [number, number, number],
+            lineWidth: 0.4,
+            textColor: [0, 0, 0] as [number, number, number],
+            fillColor: [255, 255, 255] as [number, number, number],
+          };
 
-      const headStyles = {
-        fillColor: [255, 255, 255] as [number, number, number],
-        textColor: [0, 0, 0] as [number, number, number],
-        fontStyle: 'bold' as const,
-        fontSize: 6.5,
-        halign: 'center' as const,
-        valign: 'middle' as const,
-        lineColor: [0, 0, 0] as [number, number, number],
-        lineWidth: 0.5,
-      };
+      const alternateRowStyles = pdfLogoData ? { fillColor: [250, 250, 250] as [number, number, number] } : undefined;
 
-      const footStyles = {
-        fillColor: [255, 255, 255] as [number, number, number],
-        textColor: [0, 0, 0] as [number, number, number],
-        fontStyle: 'bold' as const,
-        fontSize: 6.5,
-        lineColor: [0, 0, 0] as [number, number, number],
-        lineWidth: 0.5,
-      };
+      const headStyles = pdfLogoData
+        ? {
+            fillColor: [0, 0, 0] as [number, number, number],
+            textColor: [255, 255, 255] as [number, number, number],
+            fontStyle: 'bold' as const,
+            fontSize: 6.1,
+            halign: 'center' as const,
+            valign: 'middle' as const,
+            cellPadding: { top: 4.8, right: 2, bottom: 4.8, left: 2 },
+            lineColor: [0, 0, 0] as [number, number, number],
+            lineWidth: 0.5,
+          }
+        : {
+            fillColor: [255, 255, 255] as [number, number, number],
+            textColor: [0, 0, 0] as [number, number, number],
+            fontStyle: 'bold' as const,
+            fontSize: 6.5,
+            halign: 'center' as const,
+            valign: 'middle' as const,
+            lineColor: [0, 0, 0] as [number, number, number],
+            lineWidth: 0.5,
+          };
 
-      const columnStyles = {
-        0: { halign: 'left' as const, fontStyle: 'bold' as const, cellWidth: 105 },  // Grupo
-        1: { halign: 'center' as const, cellWidth: 32 },                            // %
-        2: { halign: 'right' as const, cellWidth: 49 },                             // Debe Entregar
-        3: { halign: 'right' as const, cellWidth: 42 },                             // Falla
-        4: { halign: 'right' as const, cellWidth: 49 },                             // Efectivo
-        5: { halign: 'right' as const, cellWidth: 42 },                             // Recuperado
-        6: { halign: 'right' as const, cellWidth: 49 },                             // Total
-        7: { halign: 'right' as const, cellWidth: 42 },                             // Diferencia
-        8: { halign: 'center' as const, cellWidth: 34 },                            // %Falla
-        9: { halign: 'right' as const, cellWidth: 42 },                             // Venta
-        10: { halign: 'right' as const, cellWidth: 44 },                            // Comisión
-        11: { halign: 'right' as const, cellWidth: 46 },                            // Supervisión
-        12: { halign: 'right' as const, cellWidth: 44 },                            // Abono Ent
-        13: { halign: 'right' as const, cellWidth: 50 },                            // Abono Sal
-        14: { halign: 'right' as const, cellWidth: 38 },                            // Sem Ext
-      };
+      const footStyles = pdfLogoData
+        ? {
+            fillColor: [244, 244, 244] as [number, number, number],
+            textColor: [15, 15, 15] as [number, number, number],
+            fontStyle: 'bold' as const,
+            fontSize: 6.5,
+            cellPadding: { top: 4, right: 2.2, bottom: 4, left: 2.2 },
+            lineColor: [165, 165, 165] as [number, number, number],
+            lineWidth: 0.5,
+          }
+        : {
+            fillColor: [255, 255, 255] as [number, number, number],
+            textColor: [0, 0, 0] as [number, number, number],
+            fontStyle: 'bold' as const,
+            fontSize: 6.5,
+            lineColor: [0, 0, 0] as [number, number, number],
+            lineWidth: 0.5,
+          };
+
+      const columnStyles = pdfLogoData
+        ? {
+            0: { halign: 'left' as const, fontStyle: 'bold' as const, cellWidth: 118, textColor: [0, 0, 0] as [number, number, number] },
+            1: { halign: 'center' as const, cellWidth: 30 },
+            2: { halign: 'right' as const, cellWidth: 51 },
+            3: { halign: 'right' as const, cellWidth: 43 },
+            4: { halign: 'right' as const, cellWidth: 49 },
+            5: { halign: 'right' as const, cellWidth: 45 },
+            6: { halign: 'right' as const, cellWidth: 51 },
+            7: { halign: 'right' as const, cellWidth: 43 },
+            8: { halign: 'center' as const, cellWidth: 34 },
+            9: { halign: 'right' as const, cellWidth: 46 },
+            10: { halign: 'right' as const, cellWidth: 46 },
+            11: { halign: 'right' as const, cellWidth: 46 },
+            12: { halign: 'right' as const, cellWidth: 48 },
+            13: { halign: 'right' as const, cellWidth: 50 },
+            14: { halign: 'right' as const, cellWidth: 44 },
+          }
+        : {
+            0: { halign: 'left' as const, fontStyle: 'bold' as const, cellWidth: 105 },  // Grupo
+            1: { halign: 'center' as const, cellWidth: 32 },                            // %
+            2: { halign: 'right' as const, cellWidth: 49 },                             // Debe Entregar
+            3: { halign: 'right' as const, cellWidth: 42 },                             // Falla
+            4: { halign: 'right' as const, cellWidth: 49 },                             // Efectivo
+            5: { halign: 'right' as const, cellWidth: 42 },                             // Recuperado
+            6: { halign: 'right' as const, cellWidth: 49 },                             // Total
+            7: { halign: 'right' as const, cellWidth: 42 },                             // Diferencia
+            8: { halign: 'center' as const, cellWidth: 34 },                            // %Falla
+            9: { halign: 'right' as const, cellWidth: 42 },                             // Venta
+            10: { halign: 'right' as const, cellWidth: 44 },                            // Comisión
+            11: { halign: 'right' as const, cellWidth: 46 },                            // Supervisión
+            12: { halign: 'right' as const, cellWidth: 44 },                            // Abono Ent
+            13: { halign: 'right' as const, cellWidth: 50 },                            // Abono Sal
+            14: { halign: 'right' as const, cellWidth: 38 },                            // Sem Ext
+          };
+
+      const activeMargin = pdfLogoData ? modernMargin : margin;
+      const activeTableStartY = pdfLogoData ? 95 : 55;
 
       if (draftLayoutMode === 'combined') {
         // --- MODALIDAD: TODAS JUNTAS (CONSOLIDADO CONTINUO) ---
@@ -509,20 +784,21 @@ export function BorradorDebeModal({
         ]];
 
         doc.autoTable({
-          startY: 55,
+          startY: activeTableStartY,
           head: tableHeaders,
           body: pdfRows,
           foot: pdfFoot,
           theme: 'grid',
           styles: tableStyles,
+          alternateRowStyles,
           headStyles: headStyles,
           footStyles: footStyles,
           columnStyles: columnStyles,
-          margin: { left: margin, right: margin },
+          margin: { left: activeMargin, right: activeMargin, bottom: pdfLogoData ? 28 : 20 },
         });
 
         const finalY = (doc as any).lastAutoTable?.finalY || 200;
-        drawInstitutionalFooter(finalY, totalDebePlaza);
+        drawInstitutionalFooter(finalY, totalDebePlaza, 1);
 
       } else {
         // --- MODALIDAD: HOJAS SEPARADAS (1 HOJA POR LOCALIDAD) ---
@@ -595,20 +871,21 @@ export function BorradorDebeModal({
           ]];
 
           doc.autoTable({
-            startY: 55,
+            startY: activeTableStartY,
             head: tableHeaders,
             body: pdfRows,
             foot: pdfFoot,
             theme: 'grid',
             styles: tableStyles,
+            alternateRowStyles,
             headStyles: headStyles,
             footStyles: footStyles,
             columnStyles: columnStyles,
-            margin: { left: margin, right: margin },
+            margin: { left: activeMargin, right: activeMargin, bottom: pdfLogoData ? 28 : 20 },
           });
 
           const finalY = (doc as any).lastAutoTable?.finalY || 200;
-          drawInstitutionalFooter(finalY, totalDebeLoc);
+          drawInstitutionalFooter(finalY, totalDebeLoc, pageCount);
         }
       }
 
