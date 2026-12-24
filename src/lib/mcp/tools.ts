@@ -1,0 +1,1506 @@
+import crypto from 'node:crypto';
+import { Server } from '@modelcontextprotocol/sdk/server/index.js';
+import { CallToolRequestSchema, ListToolsRequestSchema } from '@modelcontextprotocol/sdk/types.js';
+import { addDoc, collection, doc, getDocs, query, updateDoc, where, writeBatch } from 'firebase/firestore';
+import { z } from 'zod';
+import { db } from '@/lib/firebase';
+import { registerPaymentAction, manualAdjustPaymentAction } from '@/app/inicio/actions';
+import { addGastoAction } from '@/app/inicio/gastos/actions';
+import {
+  addWeeksToWeekStr,
+  getActiveOperationalWeekForPlaza,
+  getClosureStartWeek,
+  getWeekSaturdayDate,
+  isPlazaClosedInClosure,
+  toWeekStr,
+} from '@/lib/closure-utils';
+import { getAppConfig, getLoanPlans, getLocalidades, getPlazas, getPromotoras, getWeeklyClosures } from '@/lib/firestore-data';
+import { computePromotoraWeekMetrics, getPreviousSaturdayStr, indexLoanPlans } from '@/lib/settlement-calculator';
+import type { Client, Loan, LoanPlan, Localidad, Plaza, PrecapturaGasto, Promotora, PromotoraSettlement } from '@/lib/types';
+import {
+  calculateWeeklyQuota,
+  doesLoanHavePenalty,
+  getCurrentLoanWeekNumber,
+  getExtraWeekThreshold,
+  getMexicoNow,
+  getPaymentCollectionDate,
+  getSaturdayOfWeek,
+  parseEndorsement,
+  parseLocalDate,
+} from '@/lib/utils';
+import {
+  McpToolError,
+  checkMcpRateLimit,
+  formatMcpError,
+  formatMcpSuccess,
+  getIdempotentResult,
+  normalizeText,
+  paginate,
+  roundMoney,
+  saveIdempotentResult,
+  toIsoString,
+  writeMcpAuditLog,
+} from '@/lib/mcp/security';
+
+const STATUS_ES: Record<Loan['status'], string> = {
+  Active: 'ACTIVO',
+  Overdue: 'VENCIDO',
+  'Paid Off': 'LIQUIDADO',
+  'Pagado desde CV': 'PAGADO_DESDE_CV',
+};
+
+// Runtime Zod validation schemas (independent of SDK's internal zod v4 compat layer)
+const buscarClienteSchema = z.object({
+  nombre: z.string().min(2),
+  incluir_liquidados: z.boolean().optional().default(true),
+  page: z.number().int().min(1).optional().default(1),
+  limit: z.number().int().min(1).max(200).optional().default(20),
+});
+
+const listarPlazasGruposSchema = z.object({
+  plaza: z.string().optional(),
+  localidad: z.string().optional(),
+  grupo: z.string().optional(),
+  page: z.number().int().min(1).optional().default(1),
+  limit: z.number().int().min(1).max(200).optional().default(50),
+});
+
+const hojaVentaSchema = z.object({
+  grupo: z.string().min(1),
+  semana: z.string().min(10),
+  plaza: z.string().optional(),
+  incluir_liquidados: z.boolean().optional().default(true),
+  page: z.number().int().min(1).optional().default(1),
+  limit: z.number().int().min(1).max(200).optional().default(50),
+});
+
+const debeSemanaSchema = z.object({
+  plaza: z.string().min(1),
+  semana: z.string().min(10),
+  page: z.number().int().min(1).optional().default(1),
+  limit: z.number().int().min(1).max(200).optional().default(50),
+});
+
+const personSchema = z.object({
+  nombre: z.string().min(2),
+  telefono: z.string().optional().default(''),
+  email: z.string().optional().default(''),
+  calle: z.string().optional().default(''),
+  colonia: z.string().optional().default(''),
+  codigo_postal: z.string().optional().default(''),
+  ciudad: z.string().optional().default(''),
+  garantia: z.string().optional().default(''),
+});
+
+const capturarPrestamoSchema = z.object({
+  cliente: personSchema,
+  aval: personSchema.omit({ email: true }),
+  monto: z.number().positive(),
+  plan: z.string().min(1),
+  plaza: z.string().min(1),
+  grupo: z.string().min(1),
+  semana: z.string().min(10),
+  autorizar_limite_aval: z.boolean().optional().default(false),
+  autorizado_por: z.string().optional().default('MCP'),
+  idempotency_key: z.string().min(4).max(128),
+});
+
+const registrarFalloSchema = z.object({
+  grupo: z.string().min(1),
+  semana: z.string().min(10),
+  cliente: z.string().min(1),
+  monto_recibido: z.number().min(0).optional().default(0),
+  detalle: z.string().optional().default(''),
+  plaza: z.string().optional(),
+  idempotency_key: z.string().min(4).max(128),
+});
+
+const registrarRecuperadoSchema = z.object({
+  grupo: z.string().min(1),
+  semana: z.string().min(10),
+  cliente: z.string().min(1),
+  monto: z.number().positive(),
+  semana_numero: z.number().int().min(1).optional(),
+  detalle: z.string().optional().default(''),
+  plaza: z.string().optional(),
+  idempotency_key: z.string().min(4).max(128),
+});
+
+const registrarGastoSchema = z.object({
+  grupo: z.string().min(1),
+  semana: z.string().min(10),
+  concepto: z.string().min(2),
+  importe: z.number().positive(),
+  observaciones: z.string().optional().default(''),
+  detalle: z.string().optional().default(''),
+  plaza: z.string().optional(),
+  idempotency_key: z.string().min(4).max(128),
+});
+
+const personJsonSchema = (includeEmail: boolean) => ({
+  type: 'object',
+  properties: {
+    nombre: { type: 'string', minLength: 2, description: 'Nombre completo.' },
+    telefono: { type: 'string', description: 'Teléfono de contacto.' },
+    ...(includeEmail ? { email: { type: 'string', description: 'Correo electrónico opcional.' } } : {}),
+    calle: { type: 'string', description: 'Calle y número.' },
+    colonia: { type: 'string', description: 'Colonia.' },
+    codigo_postal: { type: 'string', description: 'Código postal.' },
+    ciudad: { type: 'string', description: 'Ciudad/municipio.' },
+    garantia: { type: 'string', description: 'Garantías registradas.' },
+  },
+  required: ['nombre'],
+  additionalProperties: false,
+});
+
+export const MCP_TOOLS_CATALOG = [
+  {
+    name: 'buscar_cliente',
+    title: 'Buscar Cliente',
+    description:
+      'Busca clientes por nombre completo o parcial (sin distinguir acentos/mayúsculas). Devuelve datos del cliente, aval, préstamos, saldos, fallos y deuda/exposición como aval.',
+    annotations: { readOnlyHint: true, destructiveHint: false },
+    inputSchema: {
+      type: 'object',
+      properties: {
+        nombre: { type: 'string', minLength: 2, description: 'Nombre completo o parcial del cliente.' },
+        incluir_liquidados: { type: 'boolean', default: true, description: 'Incluir préstamos liquidados.' },
+        page: { type: 'integer', minimum: 1, default: 1 },
+        limit: { type: 'integer', minimum: 1, maximum: 200, default: 20 },
+      },
+      required: ['nombre'],
+      additionalProperties: false,
+    },
+  },
+  {
+    name: 'listar_plazas_grupos',
+    title: 'Listar Plazas y Grupos',
+    description:
+      'Lista plazas, localidades, grupos/promotoras, planes y la semana operativa activa de cada plaza. Soporta filtros y paginación sobre grupos.',
+    annotations: { readOnlyHint: true, destructiveHint: false },
+    inputSchema: {
+      type: 'object',
+      properties: {
+        plaza: { type: 'string', description: 'ID o nombre parcial de plaza.' },
+        localidad: { type: 'string', description: 'ID o nombre parcial de localidad.' },
+        grupo: { type: 'string', description: 'ID o nombre parcial de grupo/promotora.' },
+        page: { type: 'integer', minimum: 1, default: 1 },
+        limit: { type: 'integer', minimum: 1, maximum: 200, default: 50 },
+      },
+      additionalProperties: false,
+    },
+  },
+  {
+    name: 'hoja_venta',
+    title: 'Hoja de Venta',
+    description:
+      'Devuelve los préstamos de un grupo y semana específicos con sus abonos, fallas, adelantos y recuperados semana por semana.',
+    annotations: { readOnlyHint: true, destructiveHint: false },
+    inputSchema: {
+      type: 'object',
+      properties: {
+        grupo: { type: 'string', description: 'ID o nombre del grupo/promotora.' },
+        semana: { type: 'string', description: 'Fecha ISO de la semana (YYYY-MM-DD). Se normaliza al sábado.' },
+        plaza: { type: 'string', description: 'ID o nombre de plaza opcional para desambiguar.' },
+        incluir_liquidados: { type: 'boolean', default: true },
+        page: { type: 'integer', minimum: 1, default: 1 },
+        limit: { type: 'integer', minimum: 1, maximum: 200, default: 50 },
+      },
+      required: ['grupo', 'semana'],
+      additionalProperties: false,
+    },
+  },
+  {
+    name: 'debe_semana',
+    title: 'Debe de la Semana',
+    description:
+      'Devuelve totales de debe, falla, cobrado, venta, adelantos y recuperado de una plaza en una semana dada, con desglose paginado por grupo.',
+    annotations: { readOnlyHint: true, destructiveHint: false },
+    inputSchema: {
+      type: 'object',
+      properties: {
+        plaza: { type: 'string', description: 'ID o nombre de la plaza.' },
+        semana: { type: 'string', description: 'Fecha ISO de la semana (YYYY-MM-DD). Se normaliza al sábado.' },
+        page: { type: 'integer', minimum: 1, default: 1 },
+        limit: { type: 'integer', minimum: 1, maximum: 200, default: 50 },
+      },
+      required: ['plaza', 'semana'],
+      additionalProperties: false,
+    },
+  },
+  {
+    name: 'capturar_prestamo',
+    title: 'Capturar Préstamo',
+    description:
+      'Crea un préstamo validando monto múltiplo de 500, plan, plaza, grupo, semana operativa y límite de aval. Actualiza fichas existentes de cliente y aval. Soporta idempotency_key para evitar duplicados.',
+    annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: true },
+    inputSchema: {
+      type: 'object',
+      properties: {
+        cliente: personJsonSchema(true),
+        aval: personJsonSchema(false),
+        monto: { type: 'number', exclusiveMinimum: 0, description: 'Monto en MXN (múltiplo de 500).' },
+        plan: { type: 'string', description: 'ID o nombre del plan.' },
+        plaza: { type: 'string', description: 'ID o nombre de la plaza.' },
+        grupo: { type: 'string', description: 'ID o nombre del grupo/promotora.' },
+        semana: { type: 'string', description: 'Semana operativa ISO (YYYY-MM-DD).' },
+        autorizar_limite_aval: { type: 'boolean', default: false, description: 'Autoriza exceder el límite de aval y lo deja en bitácora.' },
+        autorizado_por: { type: 'string', default: 'MCP', description: 'Nombre o agente que autoriza el límite de aval.' },
+        idempotency_key: { type: 'string', minLength: 4, maxLength: 128, description: 'Llave única de idempotencia.' },
+      },
+      required: ['cliente', 'aval', 'monto', 'plan', 'plaza', 'grupo', 'semana', 'idempotency_key'],
+      additionalProperties: false,
+    },
+  },
+  {
+    name: 'registrar_fallo',
+    title: 'Registrar Fallo',
+    description:
+      'Registra un fallo total ($0) o parcial (< cuota semanal) para un cliente y semana de cuota en un grupo. Requiere idempotency_key.',
+    annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: true },
+    inputSchema: {
+      type: 'object',
+      properties: {
+        grupo: { type: 'string', description: 'ID o nombre del grupo/promotora.' },
+        semana: { type: 'string', description: 'Fecha ISO de la semana de cuota (YYYY-MM-DD).' },
+        cliente: { type: 'string', description: 'Nombre del cliente, clientId o loan_id.' },
+        monto_recibido: { type: 'number', minimum: 0, default: 0, description: '0 = fallo total, menor a cuota = fallo parcial.' },
+        detalle: { type: 'string', description: 'Notas o motivo del fallo.' },
+        plaza: { type: 'string', description: 'ID o nombre de plaza opcional para desambiguar.' },
+        idempotency_key: { type: 'string', minLength: 4, maxLength: 128 },
+      },
+      required: ['grupo', 'semana', 'cliente', 'idempotency_key'],
+      additionalProperties: false,
+    },
+  },
+  {
+    name: 'registrar_recuperado',
+    title: 'Registrar Recuperado',
+    description:
+      'Registra la recuperación de un pago atrasado o parcial de un cliente en un grupo, atribuyendo el ingreso a la semana indicada. Requiere idempotency_key.',
+    annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: true },
+    inputSchema: {
+      type: 'object',
+      properties: {
+        grupo: { type: 'string', description: 'ID o nombre del grupo/promotora.' },
+        semana: { type: 'string', description: 'Fecha ISO de la semana en que ingresó el dinero recuperado (YYYY-MM-DD).' },
+        cliente: { type: 'string', description: 'Nombre del cliente, clientId o loan_id.' },
+        monto: { type: 'number', exclusiveMinimum: 0, description: 'Monto recuperado (> 0).' },
+        semana_numero: { type: 'integer', minimum: 1, description: 'Semana atrasada (S1..S15). Si se omite, toma la falla más antigua.' },
+        detalle: { type: 'string', description: 'Notas o detalle de la recuperación.' },
+        plaza: { type: 'string', description: 'ID o nombre de plaza opcional para desambiguar.' },
+        idempotency_key: { type: 'string', minLength: 4, maxLength: 128 },
+      },
+      required: ['grupo', 'semana', 'cliente', 'monto', 'idempotency_key'],
+      additionalProperties: false,
+    },
+  },
+  {
+    name: 'registrar_gasto',
+    title: 'Registrar Gasto',
+    description:
+      'Registra un gasto operativo para una semana y plaza/grupo. Requiere concepto, importe positivo e idempotency_key.',
+    annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: true },
+    inputSchema: {
+      type: 'object',
+      properties: {
+        grupo: { type: 'string', description: 'ID o nombre del grupo/promotora (determina la plaza y se anota en observaciones).' },
+        semana: { type: 'string', description: 'Fecha ISO de la semana (YYYY-MM-DD).' },
+        concepto: { type: 'string', minLength: 2, description: 'Concepto del gasto.' },
+        importe: { type: 'number', exclusiveMinimum: 0, description: 'Importe en MXN (> 0).' },
+        observaciones: { type: 'string', description: 'Observaciones adicionales.' },
+        detalle: { type: 'string', description: 'Detalle del gasto.' },
+        plaza: { type: 'string', description: 'ID o nombre de plaza opcional para desambiguar.' },
+        idempotency_key: { type: 'string', minLength: 4, maxLength: 128 },
+      },
+      required: ['grupo', 'semana', 'concepto', 'importe', 'idempotency_key'],
+      additionalProperties: false,
+    },
+  },
+] as const;
+
+function formatEndorsementString(aval: {
+  nombre: string;
+  calle?: string;
+  colonia?: string;
+  codigo_postal?: string;
+  ciudad?: string;
+  telefono?: string;
+  garantia?: string;
+}): string {
+  const name = aval.nombre.trim().toUpperCase();
+  const details: string[] = [];
+  if (aval.calle?.trim()) details.push(aval.calle.trim().toUpperCase());
+  if (aval.colonia?.trim()) details.push(aval.colonia.trim().toUpperCase());
+  if (aval.codigo_postal?.trim()) details.push(aval.codigo_postal.trim().toUpperCase());
+  if (aval.ciudad?.trim()) details.push(aval.ciudad.trim().toUpperCase());
+  if (aval.telefono?.trim()) details.push(`Tel: ${aval.telefono.trim().toUpperCase()}`);
+  if (aval.garantia?.trim()) details.push(`Garantía: ${aval.garantia.trim().toUpperCase()}`);
+  return details.length > 0 ? `${name} (${details.join(', ')})` : name;
+}
+
+function normalizeLoan(id: string, data: any): Loan {
+  return {
+    id,
+    clientId: data.clientId || '',
+    loanPlanId: data.loanPlanId || '',
+    promotoraId: data.promotoraId || undefined,
+    amount: Number(data.amount) || 0,
+    startDate: toIsoString(data.startDate) || new Date().toISOString(),
+    status: data.status || 'Active',
+    payments: Array.isArray(data.payments)
+      ? data.payments.map((p: any) => ({
+          ...p,
+          amount: Number(p?.amount) || 0,
+          weekNumber: Number(p?.weekNumber) || 0,
+          date: toIsoString(p?.date) || '',
+          registeredWeekDate: p?.registeredWeekDate ? toWeekStr(p.registeredWeekDate) : undefined,
+        }))
+      : [],
+    createdAt: toIsoString(data.createdAt) || undefined,
+    gestor: data.gestor || undefined,
+    hasPenalty: Boolean(data.hasPenalty),
+    extraWeekWaived: Boolean(data.extraWeekWaived),
+  };
+}
+
+function normalizeWeekInput(weekInput: string): string {
+  const trimmed = String(weekInput || '').trim();
+  if (!/^\d{4}-\d{2}-\d{2}/.test(trimmed)) {
+    throw new McpToolError('INVALID_WEEK', `Formato de semana inválido "${trimmed}". Usa formato ISO YYYY-MM-DD.`);
+  }
+  return toWeekStr(trimmed);
+}
+
+function resolvePlaza(plazas: Plaza[], queryVal: string): Plaza {
+  const clean = queryVal.trim();
+  const norm = normalizeText(clean);
+  const byId = plazas.find((p) => p.id === clean);
+  if (byId) return byId;
+  const exact = plazas.find((p) => normalizeText(p.name) === norm);
+  if (exact) return exact;
+  const partial = plazas.filter((p) => normalizeText(p.name).includes(norm));
+  if (partial.length === 1) return partial[0];
+  if (partial.length > 1) {
+    throw new McpToolError('AMBIGUOUS_PLAZA', `Varias plazas coinciden con "${queryVal}".`, {
+      coincidencias: partial.map((p) => ({ id: p.id, nombre: p.name })),
+    });
+  }
+  throw new McpToolError('PLAZA_NOT_FOUND', `No se encontró la plaza "${queryVal}".`);
+}
+
+function resolveGroup(
+  promotoras: Promotora[],
+  localidades: Localidad[],
+  queryVal: string,
+  plazaIdFilter?: string
+): Promotora {
+  const locById = new Map(localidades.map((l) => [l.id, l]));
+  const scoped = plazaIdFilter
+    ? promotoras.filter((p) => locById.get(p.localidadId)?.plazaId === plazaIdFilter)
+    : promotoras;
+
+  const clean = queryVal.trim();
+  const norm = normalizeText(clean);
+  const byId = scoped.find((p) => p.id === clean);
+  if (byId) return byId;
+
+  const exact = scoped.filter((p) => normalizeText(p.name) === norm);
+  if (exact.length === 1) return exact[0];
+  if (exact.length > 1) {
+    throw new McpToolError('AMBIGUOUS_GROUP', `Varios grupos coinciden con "${queryVal}". Especifica plaza.`, {
+      coincidencias: exact.map((p) => ({
+        id: p.id,
+        nombre: p.name,
+        localidad: locById.get(p.localidadId)?.name || '',
+      })),
+    });
+  }
+
+  const partial = scoped.filter((p) => normalizeText(p.name).includes(norm));
+  if (partial.length === 1) return partial[0];
+  if (partial.length > 1) {
+    throw new McpToolError('AMBIGUOUS_GROUP', `Varios grupos coinciden con "${queryVal}". Especifica ID o plaza.`, {
+      coincidencias: partial.map((p) => ({
+        id: p.id,
+        nombre: p.name,
+        localidad: locById.get(p.localidadId)?.name || '',
+      })),
+    });
+  }
+
+  throw new McpToolError('GROUP_NOT_FOUND', `No se encontró el grupo/promotora "${queryVal}".`);
+}
+
+function resolvePlan(plans: LoanPlan[], queryVal: string): LoanPlan {
+  const clean = queryVal.trim();
+  const norm = normalizeText(clean);
+  const byId = plans.find((p) => p.id === clean);
+  if (byId) return byId;
+  const exact = plans.find((p) => normalizeText(p.name) === norm);
+  if (exact) return exact;
+  const partial = plans.filter((p) => normalizeText(p.name).includes(norm));
+  if (partial.length === 1) return partial[0];
+  if (partial.length > 1) {
+    throw new McpToolError('AMBIGUOUS_PLAN', `Varios planes coinciden con "${queryVal}".`, {
+      coincidencias: partial.map((p) => ({ id: p.id, nombre: p.name })),
+    });
+  }
+  throw new McpToolError('PLAN_NOT_FOUND', `No se encontró el plan "${queryVal}".`);
+}
+
+async function fetchMetadata() {
+  const [config, plazas, localidades, promotoras, loanPlans, closures] = await Promise.all([
+    getAppConfig(),
+    getPlazas(),
+    getLocalidades(),
+    getPromotoras(),
+    getLoanPlans(),
+    getWeeklyClosures(),
+  ]);
+  return { config, plazas, localidades, promotoras, loanPlans, closures };
+}
+
+function computeLoanSummary(
+  loan: Loan,
+  plan: LoanPlan | undefined,
+  config: any,
+  referenceDate: Date
+) {
+  const baseTerm = plan?.termInWeeks || 0;
+  const weeklyQuota = plan ? calculateWeeklyQuota(loan.amount, plan.weeklyPaymentRate, config) : 0;
+  const threshold = getExtraWeekThreshold(config);
+  const hasPenalty = plan ? doesLoanHavePenalty(loan, baseTerm, weeklyQuota, threshold, referenceDate) : Boolean(loan.hasPenalty);
+  const totalTerm = baseTerm + (hasPenalty ? 1 : 0);
+  const currentWeek = getCurrentLoanWeekNumber(loan.startDate, referenceDate);
+  const loanStartWeek = toWeekStr(loan.startDate);
+
+  const activePayments = (loan.payments || []).filter((p) => !p.isReverted);
+  const totalPaid = roundMoney(activePayments.reduce((sum, p) => sum + (Number(p.amount) || 0), 0));
+  const totalExpected = roundMoney(totalTerm * weeklyQuota);
+  const saldo = roundMoney(Math.max(0, totalExpected - totalPaid));
+
+  const fallos: Array<{
+    semana_numero: number;
+    fecha_cuota: string;
+    cuota_esperada: number;
+    pagado: number;
+    monto_fallo: number;
+  }> = [];
+
+  for (let w = 1; w <= Math.min(totalTerm, Math.max(0, currentWeek)); w++) {
+    const pay = activePayments.find((p) => Number(p.weekNumber) === w);
+    if (!pay || pay.paymentType === 'assumed') continue;
+    const paid = roundMoney(Number(pay.amount) || 0);
+    if (paid < weeklyQuota) {
+      const dueDateStr = addWeeksToWeekStr(loanStartWeek, w);
+      fallos.push({
+        semana_numero: w,
+        fecha_cuota: `${dueDateStr}T00:00:00.000Z`,
+        cuota_esperada: weeklyQuota,
+        pagado: paid,
+        monto_fallo: roundMoney(weeklyQuota - paid),
+      });
+    }
+  }
+
+  return {
+    cuota_semanal: weeklyQuota,
+    plazo_semanas: baseTerm,
+    total_semanas: totalTerm,
+    tiene_semana_extra: hasPenalty,
+    semana_actual_prestamo: Math.max(0, currentWeek),
+    total_esperado: totalExpected,
+    total_pagado: totalPaid,
+    saldo,
+    fallos,
+    total_fallos: fallos.length,
+    monto_total_fallos: roundMoney(fallos.reduce((s, f) => s + f.monto_fallo, 0)),
+  };
+}
+
+function parseOrThrow<T>(schema: z.ZodType<T>, rawArgs: unknown): T {
+  const parsed = schema.safeParse(rawArgs ?? {});
+  if (!parsed.success) {
+    throw new McpToolError('INVALID_PARAMS', 'Parámetros inválidos para la herramienta.', {
+      errores: parsed.error.issues.map((i) => ({
+        campo: i.path.join('.') || '(raíz)',
+        mensaje: i.message,
+      })),
+    });
+  }
+  return parsed.data;
+}
+
+async function runWriteTool(
+  toolName: string,
+  params: Record<string, unknown>,
+  idempotencyKey: string,
+  context: { clientIp: string; rateLimitKey: string },
+  handler: () => Promise<Record<string, unknown>>
+) {
+  const startedAt = Date.now();
+  const rl = checkMcpRateLimit(`write:${context.rateLimitKey}`, 20, 60_000);
+  if (!rl.ok) {
+    const err = new McpToolError(
+      'RATE_LIMIT_EXCEEDED',
+      `Límite de escrituras excedido. Reintenta en ${rl.retryAfterSec}s.`,
+      { retry_after_sec: rl.retryAfterSec }
+    );
+    await writeMcpAuditLog({
+      tool: toolName,
+      params,
+      ok: false,
+      errorCode: err.code,
+      errorMessage: err.message,
+      idempotencyKey,
+      clientIp: context.clientIp,
+      durationMs: Date.now() - startedAt,
+    });
+    return formatMcpError(err);
+  }
+
+  try {
+    const cached = await getIdempotentResult<Record<string, unknown>>(toolName, idempotencyKey);
+    if (cached) {
+      const replayed = { ...cached, idempotente_reutilizado: true };
+      await writeMcpAuditLog({
+        tool: toolName,
+        params,
+        ok: true,
+        result: replayed,
+        idempotencyKey,
+        replayed: true,
+        clientIp: context.clientIp,
+        durationMs: Date.now() - startedAt,
+      });
+      return formatMcpSuccess(replayed);
+    }
+
+    const result = await handler();
+    await saveIdempotentResult(toolName, idempotencyKey, result);
+    const finalPayload = { ...result, idempotente_reutilizado: false };
+
+    await writeMcpAuditLog({
+      tool: toolName,
+      params,
+      ok: true,
+      result: finalPayload,
+      idempotencyKey,
+      replayed: false,
+      clientIp: context.clientIp,
+      durationMs: Date.now() - startedAt,
+    });
+
+    return formatMcpSuccess(finalPayload);
+  } catch (err) {
+    const errorCode = err instanceof McpToolError ? err.code : 'INTERNAL_ERROR';
+    const errorMessage = err instanceof Error ? err.message : 'Error interno.';
+    await writeMcpAuditLog({
+      tool: toolName,
+      params,
+      ok: false,
+      errorCode,
+      errorMessage,
+      idempotencyKey,
+      clientIp: context.clientIp,
+      durationMs: Date.now() - startedAt,
+    });
+    return formatMcpError(err);
+  }
+}
+
+export async function handleBuscarCliente(rawArgs: unknown) {
+  const { nombre, incluir_liquidados, page, limit } = parseOrThrow(buscarClienteSchema, rawArgs);
+  const cleanQuery = normalizeText(nombre);
+  const [{ config, plazas, localidades, promotoras, loanPlans, closures }, clientsSnap, loansSnap] =
+    await Promise.all([
+      fetchMetadata(),
+      getDocs(collection(db, 'clients')),
+      getDocs(collection(db, 'loans')),
+    ]);
+
+  const planMap = indexLoanPlans(loanPlans);
+  const promMap = new Map(promotoras.map((p) => [p.id, p]));
+  const locMap = new Map(localidades.map((l) => [l.id, l]));
+  const plazaMap = new Map(plazas.map((p) => [p.id, p]));
+  const closureStartWeek = getClosureStartWeek(config);
+  const mexicoNow = getMexicoNow();
+
+  const allClients: Client[] = clientsSnap.docs.map((d) => ({ id: d.id, ...(d.data() as Omit<Client, 'id'>) }));
+  const clientById = new Map(allClients.map((c) => [c.id, c]));
+  const allLoans = loansSnap.docs.map((d) => normalizeLoan(d.id, d.data()));
+
+  const matched = allClients
+    .filter((c) => normalizeText(c.name).includes(cleanQuery))
+    .sort((a, b) => {
+      const na = normalizeText(a.name);
+      const nb = normalizeText(b.name);
+      const ra = na === cleanQuery ? 0 : na.startsWith(cleanQuery) ? 1 : 2;
+      const rb = nb === cleanQuery ? 0 : nb.startsWith(cleanQuery) ? 1 : 2;
+      return ra - rb || na.localeCompare(nb, 'es');
+    });
+
+  const paged = paginate(matched, page, limit);
+  const activeWeekByPlaza = new Map<string, Date>();
+  plazas.forEach((p) => {
+    const w = getActiveOperationalWeekForPlaza(p.id, closures, mexicoNow, closureStartWeek);
+    activeWeekByPlaza.set(p.id, getWeekSaturdayDate(w));
+  });
+
+  const resultados = paged.items.map((client) => {
+    const parsedAval = parseEndorsement(client.endorsement || '');
+    const clientLoans = allLoans
+      .filter((l) => l.clientId === client.id)
+      .filter((l) => incluir_liquidados || l.status === 'Active' || l.status === 'Overdue')
+      .sort((a, b) => b.startDate.localeCompare(a.startDate))
+      .map((loan) => {
+        const prom = loan.promotoraId ? promMap.get(loan.promotoraId) : undefined;
+        const loc = prom ? locMap.get(prom.localidadId) : undefined;
+        const plaza = loc ? plazaMap.get(loc.plazaId) : undefined;
+        const refDate = (plaza && activeWeekByPlaza.get(plaza.id)) || mexicoNow;
+        const plan = planMap.get(loan.loanPlanId);
+        const summary = computeLoanSummary(loan, plan, config, refDate);
+        return {
+          id: loan.id,
+          estado: STATUS_ES[loan.status],
+          status_raw: loan.status,
+          monto: roundMoney(loan.amount),
+          fecha_inicio: toIsoString(loan.startDate),
+          plan: plan ? { id: plan.id, nombre: plan.name, plazo_semanas: plan.termInWeeks } : null,
+          plaza: plaza ? { id: plaza.id, nombre: plaza.name } : null,
+          localidad: loc ? { id: loc.id, nombre: loc.name } : null,
+          grupo: prom ? { id: prom.id, nombre: prom.name } : null,
+          ...summary,
+        };
+      });
+
+    const targetNormName = normalizeText(client.name);
+    const backedLoans: Array<{
+      cliente_id: string;
+      cliente_nombre: string;
+      prestamo_id: string;
+      estado: string;
+      plaza: string;
+      localidad: string;
+      grupo: string;
+      saldo: number;
+      cuota_semanal: number;
+      monto_fallos: number;
+    }> = [];
+    const backedClientIds = new Set<string>();
+
+    for (const loan of allLoans) {
+      if (loan.clientId === client.id) continue;
+      if (loan.status !== 'Active' && loan.status !== 'Overdue') continue;
+      const otherClient = clientById.get(loan.clientId);
+      if (!otherClient?.endorsement) continue;
+      const otherAvalName = normalizeText(parseEndorsement(otherClient.endorsement).name);
+      if (!otherAvalName || otherAvalName !== targetNormName) continue;
+
+      const prom = loan.promotoraId ? promMap.get(loan.promotoraId) : undefined;
+      const loc = prom ? locMap.get(prom.localidadId) : undefined;
+      const plaza = loc ? plazaMap.get(loc.plazaId) : undefined;
+      const refDate = (plaza && activeWeekByPlaza.get(plaza.id)) || mexicoNow;
+      const plan = planMap.get(loan.loanPlanId);
+      const summary = computeLoanSummary(loan, plan, config, refDate);
+      backedClientIds.add(otherClient.id);
+      backedLoans.push({
+        cliente_id: otherClient.id,
+        cliente_nombre: otherClient.name,
+        prestamo_id: loan.id,
+        estado: STATUS_ES[loan.status],
+        plaza: plaza?.name || '',
+        localidad: loc?.name || '',
+        grupo: prom?.name || '',
+        saldo: summary.saldo,
+        cuota_semanal: summary.cuota_semanal,
+        monto_fallos: summary.monto_total_fallos,
+      });
+    }
+
+    const maxGuarantorClients = Number(config?.maxGuarantorClients) || 0;
+    return {
+      cliente: {
+        id: client.id,
+        nombre: client.name,
+        telefono: client.phone || '',
+        email: client.email || '',
+        calle: client.street || '',
+        colonia: client.neighborhood || '',
+        codigo_postal: client.postalCode || '',
+        ciudad: client.city || '',
+        garantia: client.guarantee || '',
+      },
+      aval: {
+        nombre: parsedAval.name,
+        telefono: parsedAval.phone,
+        calle: parsedAval.street,
+        colonia: parsedAval.neighborhood,
+        codigo_postal: parsedAval.postalCode,
+        ciudad: parsedAval.city,
+        garantias: parsedAval.guarantees,
+        texto_original: client.endorsement || '',
+      },
+      resumen: {
+        total_prestamos: clientLoans.length,
+        prestamos_activos: clientLoans.filter((l) => l.status_raw === 'Active' || l.status_raw === 'Overdue').length,
+        total_pagado: roundMoney(clientLoans.reduce((s, l) => s + l.total_pagado, 0)),
+        saldo_total: roundMoney(clientLoans.reduce((s, l) => s + l.saldo, 0)),
+        total_fallos: clientLoans.reduce((s, l) => s + l.total_fallos, 0),
+        monto_total_fallos: roundMoney(clientLoans.reduce((s, l) => s + l.monto_total_fallos, 0)),
+      },
+      prestamos: clientLoans,
+      como_aval: {
+        debe_como_aval: roundMoney(backedLoans.reduce((s, b) => s + b.saldo, 0)),
+        clientes_respaldados_activos: backedClientIds.size,
+        prestamos_activos_como_aval: backedLoans.length,
+        limite_aval: maxGuarantorClients,
+        excede_limite: maxGuarantorClients > 0 && backedClientIds.size >= maxGuarantorClients,
+        clientes_respaldados: backedLoans,
+      },
+    };
+  });
+
+  return formatMcpSuccess({
+    ok: true,
+    fecha_consulta: new Date().toISOString(),
+    query: nombre,
+    resultados,
+    pagination: paged.pagination,
+  });
+}
+
+export async function handleListarPlazasGrupos(rawArgs: unknown) {
+  const { plaza, localidad, grupo, page, limit } = parseOrThrow(listarPlazasGruposSchema, rawArgs);
+  const { config, plazas, localidades, promotoras, loanPlans, closures } = await fetchMetadata();
+  const closureStartWeek = getClosureStartWeek(config);
+  const mexicoNow = getMexicoNow();
+
+  const normPlaza = plaza ? normalizeText(plaza) : '';
+  const normLoc = localidad ? normalizeText(localidad) : '';
+  const normGroup = grupo ? normalizeText(grupo) : '';
+
+  const plazasFiltered = plazas
+    .filter((p) => !plaza || p.id === plaza || normalizeText(p.name).includes(normPlaza))
+    .map((p) => {
+      const activeWeek = getActiveOperationalWeekForPlaza(p.id, closures, mexicoNow, closureStartWeek);
+      return {
+        id: p.id,
+        nombre: p.name,
+        semana_activa: `${activeWeek}T00:00:00.000Z`,
+        semana_activa_ymd: activeWeek,
+      };
+    });
+  const plazaIdSet = new Set(plazasFiltered.map((p) => p.id));
+  const plazaById = new Map(plazasFiltered.map((p) => [p.id, p]));
+
+  const localidadesFiltered = localidades
+    .filter((l) => plazaIdSet.has(l.plazaId))
+    .filter((l) => !localidad || l.id === localidad || normalizeText(l.name).includes(normLoc))
+    .map((l) => ({
+      id: l.id,
+      nombre: l.name,
+      plaza_id: l.plazaId,
+      plaza_nombre: plazaById.get(l.plazaId)?.nombre || '',
+    }));
+  const locIdSet = new Set(localidadesFiltered.map((l) => l.id));
+  const locById = new Map(localidadesFiltered.map((l) => [l.id, l]));
+
+  const gruposAll = promotoras
+    .filter((g) => locIdSet.has(g.localidadId))
+    .filter((g) => !grupo || g.id === grupo || normalizeText(g.name).includes(normGroup))
+    .sort((a, b) => a.name.localeCompare(b.name, 'es'))
+    .map((g) => {
+      const loc = locById.get(g.localidadId);
+      const pl = loc ? plazaById.get(loc.plaza_id) : undefined;
+      return {
+        id: g.id,
+        nombre: g.name,
+        promotora_id: g.id,
+        promotora_nombre: g.name,
+        localidad_id: g.localidadId,
+        localidad_nombre: loc?.nombre || '',
+        plaza_id: loc?.plaza_id || '',
+        plaza_nombre: pl?.nombre || '',
+        semana_activa: pl?.semana_activa || null,
+      };
+    });
+
+  const pagedGrupos = paginate(gruposAll, page, limit);
+
+  return formatMcpSuccess({
+    ok: true,
+    negocio: config?.appName || null,
+    project_id: process.env.NEXT_PUBLIC_FIREBASE_PROJECT_ID || null,
+    planes: loanPlans.map((pl) => ({
+      id: pl.id,
+      nombre: pl.name,
+      plazo_semanas: pl.termInWeeks,
+      tasa_semanal_por_mil: pl.weeklyPaymentRate,
+    })),
+    plazas: plazasFiltered,
+    localidades: localidadesFiltered,
+    grupos: pagedGrupos.items,
+    pagination: pagedGrupos.pagination,
+  });
+}
+
+export async function handleHojaVenta(rawArgs: unknown) {
+  const { grupo, semana, plaza, incluir_liquidados, page, limit } = parseOrThrow(hojaVentaSchema, rawArgs);
+  const weekStr = normalizeWeekInput(semana);
+  const weekSatMs = getWeekSaturdayDate(weekStr).getTime();
+  const { config, plazas, localidades, promotoras, loanPlans, closures } = await fetchMetadata();
+  const plazaObj = plaza ? resolvePlaza(plazas, plaza) : undefined;
+  const prom = resolveGroup(promotoras, localidades, grupo, plazaObj?.id);
+  const loc = localidades.find((l) => l.id === prom.localidadId);
+  const resolvedPlaza = loc ? plazas.find((p) => p.id === loc.plazaId) : undefined;
+
+  const closureStartWeek = getClosureStartWeek(config);
+  const activeWeekStr = resolvedPlaza
+    ? getActiveOperationalWeekForPlaza(resolvedPlaza.id, closures, getMexicoNow(), closureStartWeek)
+    : weekStr;
+  const activeWeekDate = getWeekSaturdayDate(activeWeekStr);
+
+  const [loansSnap, clientsSnap] = await Promise.all([
+    getDocs(query(collection(db, 'loans'), where('promotoraId', '==', prom.id))),
+    getDocs(collection(db, 'clients')),
+  ]);
+  const clientMap = new Map(clientsSnap.docs.map((d) => [d.id, { id: d.id, ...(d.data() as Omit<Client, 'id'>) }]));
+  const planMap = indexLoanPlans(loanPlans);
+
+  const weekLoans = loansSnap.docs
+    .map((d) => normalizeLoan(d.id, d.data()))
+    .filter((l) => getSaturdayOfWeek(parseLocalDate(l.startDate)).getTime() === weekSatMs)
+    .filter((l) => incluir_liquidados || l.status === 'Active' || l.status === 'Overdue')
+    .sort((a, b) => (clientMap.get(a.clientId)?.name || '').localeCompare(clientMap.get(b.clientId)?.name || '', 'es'));
+
+  let sumColocado = 0;
+  let sumAbonos = 0;
+  let sumFallas = 0;
+  let sumAdelantos = 0;
+  let sumRecuperados = 0;
+
+  const enriched = weekLoans.map((loan) => {
+    const client = clientMap.get(loan.clientId);
+    const plan = planMap.get(loan.loanPlanId);
+    const summary = computeLoanSummary(loan, plan, config, activeWeekDate);
+    const currentLoanWeek = getCurrentLoanWeekNumber(loan.startDate, activeWeekDate);
+    const weeklyQuota = summary.cuota_semanal;
+    const loanStartWeek = toWeekStr(loan.startDate);
+    sumColocado += loan.amount;
+
+    const semanas = Array.from({ length: summary.total_semanas || 0 }, (_, idx) => {
+      const wk = idx + 1;
+      const dueDateStr = addWeeksToWeekStr(loanStartWeek, wk);
+      const dueSatMs = getWeekSaturdayDate(dueDateStr).getTime();
+      const pay = loan.payments.find((p) => Number(p.weekNumber) === wk && !p.isReverted);
+
+      let estado: 'PAGADO' | 'PARCIAL' | 'FALLA' | 'ADELANTO' | 'RECUPERADO' | 'ASUMIDO' | 'PENDIENTE' = 'PENDIENTE';
+      let abono = 0;
+      let falla = 0;
+      let adelanto = 0;
+      let recuperado = 0;
+      let fechaCobroIso: string | null = null;
+
+      if (pay) {
+        const colDate = getPaymentCollectionDate(pay);
+        const colSatMs = colDate ? getSaturdayOfWeek(colDate).getTime() : dueSatMs;
+        fechaCobroIso = pay.registeredWeekDate ? `${pay.registeredWeekDate}T00:00:00.000Z` : toIsoString(pay.date);
+
+        const isAssumed = pay.paymentType === 'assumed';
+        const isRec = Boolean(pay.isRecovered || pay.paymentType === 'recovered');
+        const isAdv = !isAssumed && !isRec && Boolean(
+          pay.isAdvance ||
+          pay.paymentType === 'adelanto_entrante' ||
+          colSatMs < dueSatMs ||
+          (wk > currentLoanWeek && pay.amount > 0)
+        );
+
+        if (isAssumed) {
+          estado = 'ASUMIDO';
+          abono = roundMoney(pay.amount);
+        } else if (isAdv) {
+          estado = 'ADELANTO';
+          adelanto = roundMoney(pay.amount);
+          abono = roundMoney(pay.amount);
+        } else if (isRec) {
+          estado = 'RECUPERADO';
+          recuperado = roundMoney(pay.amount);
+          abono = roundMoney(pay.amount);
+          if (pay.amount < weeklyQuota) falla = roundMoney(weeklyQuota - pay.amount);
+        } else if (pay.amount >= weeklyQuota) {
+          estado = 'PAGADO';
+          abono = roundMoney(pay.amount);
+        } else if (pay.amount > 0) {
+          estado = 'PARCIAL';
+          abono = roundMoney(pay.amount);
+          falla = roundMoney(weeklyQuota - pay.amount);
+        } else {
+          estado = 'FALLA';
+          falla = weeklyQuota;
+        }
+      } else if (wk < currentLoanWeek) {
+        estado = 'ASUMIDO';
+        abono = weeklyQuota;
+      }
+
+      sumAbonos += abono;
+      sumFallas += falla;
+      sumAdelantos += adelanto;
+      sumRecuperados += recuperado;
+
+      return {
+        semana_numero: wk,
+        fecha_cuota: `${dueDateStr}T00:00:00.000Z`,
+        estado,
+        abono,
+        falla,
+        adelanto,
+        recuperado,
+        es_asumido: estado === 'ASUMIDO',
+        es_acumulado: Boolean(pay?.isAccumulated),
+        fecha_cobro_iso: fechaCobroIso,
+      };
+    });
+
+    const parsedAval = parseEndorsement(client?.endorsement || '');
+    return {
+      id: loan.id,
+      estado: STATUS_ES[loan.status],
+      monto: roundMoney(loan.amount),
+      cuota_semanal: weeklyQuota,
+      plan: plan ? { id: plan.id, nombre: plan.name, plazo_semanas: plan.termInWeeks } : null,
+      fecha_inicio: toIsoString(loan.startDate),
+      total_pagado: summary.total_pagado,
+      saldo: summary.saldo,
+      cliente: client ? { id: client.id, nombre: client.name, telefono: client.phone || '', garantia: client.guarantee || '' } : null,
+      aval: { nombre: parsedAval.name, telefono: parsedAval.phone, garantias: parsedAval.guarantees },
+      semanas,
+    };
+  });
+
+  const paged = paginate(enriched, page, limit);
+  return formatMcpSuccess({
+    ok: true,
+    grupo: { id: prom.id, nombre: prom.name },
+    localidad: loc ? { id: loc.id, nombre: loc.name } : null,
+    plaza: resolvedPlaza ? { id: resolvedPlaza.id, nombre: resolvedPlaza.name } : null,
+    semana: `${weekStr}T00:00:00.000Z`,
+    semana_ymd: weekStr,
+    semana_activa_plaza: `${activeWeekStr}T00:00:00.000Z`,
+    resumen: {
+      total_prestamos: weekLoans.length,
+      total_colocado: roundMoney(sumColocado),
+      total_abonos: roundMoney(sumAbonos),
+      total_fallas: roundMoney(sumFallas),
+      total_adelantos: roundMoney(sumAdelantos),
+      total_recuperados: roundMoney(sumRecuperados),
+    },
+    prestamos: paged.items,
+    pagination: paged.pagination,
+  });
+}
+
+export async function handleDebeSemana(rawArgs: unknown) {
+  const { plaza, semana, page, limit } = parseOrThrow(debeSemanaSchema, rawArgs);
+  const weekStr = normalizeWeekInput(semana);
+  const prevWeekStr = getPreviousSaturdayStr(weekStr);
+  const { config, plazas, localidades, promotoras, loanPlans, closures } = await fetchMetadata();
+  const plazaObj = resolvePlaza(plazas, plaza);
+  const plazaLocs = localidades.filter((l) => l.plazaId === plazaObj.id);
+  const locMap = new Map(plazaLocs.map((l) => [l.id, l]));
+  const plazaProms = promotoras
+    .filter((p) => locMap.has(p.localidadId))
+    .sort((a, b) => a.name.localeCompare(b.name, 'es'));
+
+  const promIds = plazaProms.map((p) => p.id);
+  const loans: Loan[] = [];
+  for (let i = 0; i < promIds.length; i += 30) {
+    const chunk = promIds.slice(i, i + 30);
+    if (chunk.length === 0) continue;
+    const snap = await getDocs(query(collection(db, 'loans'), where('promotoraId', 'in', chunk)));
+    snap.docs.forEach((d) => loans.push(normalizeLoan(d.id, d.data())));
+  }
+
+  const [curSetSnap, prevSetSnap] = await Promise.all([
+    getDocs(query(collection(db, 'promotoraSettlements'), where('weekDate', '==', weekStr))),
+    getDocs(query(collection(db, 'promotoraSettlements'), where('weekDate', '==', prevWeekStr))),
+  ]);
+  const curSetMap = new Map<string, PromotoraSettlement>();
+  curSetSnap.docs.forEach((d) => {
+    const data = d.data() as PromotoraSettlement;
+    curSetMap.set(data.promotoraId, data);
+  });
+  const prevSetMap = new Map<string, PromotoraSettlement>();
+  prevSetSnap.docs.forEach((d) => {
+    const data = d.data() as PromotoraSettlement;
+    prevSetMap.set(data.promotoraId, data);
+  });
+
+  const closure = closures.find((c) => toWeekStr(c.weekDate || c.id) === weekStr);
+  const isClosed = isPlazaClosedInClosure(closure, plazaObj.id);
+  const planMap = indexLoanPlans(loanPlans);
+  const nowRef = getMexicoNow();
+
+  const rows = plazaProms.map((prom) => {
+    const pLoans = loans.filter((l) => l.promotoraId === prom.id);
+    const metrics = computePromotoraWeekMetrics({
+      promotoraId: prom.id,
+      promotoraName: prom.name,
+      targetWeekStr: weekStr,
+      loans: [],
+      promotoraLoans: pLoans,
+      loanPlans,
+      loanPlansMap: planMap,
+      nowRef,
+      config,
+      prevSettlement: prevSetMap.get(prom.id) || null,
+      savedSettlement: curSetMap.get(prom.id) || null,
+    });
+    return {
+      grupo_id: prom.id,
+      grupo_nombre: prom.name,
+      localidad: locMap.get(prom.localidadId)?.name || '',
+      cerrada: Boolean(curSetMap.get(prom.id)?.isClosed),
+      debe: roundMoney(metrics.debeEntregar),
+      falla: roundMoney(metrics.falla),
+      efectivo: roundMoney(metrics.efectivo),
+      recuperado: roundMoney(metrics.recuperado),
+      cobrado: roundMoney(metrics.total),
+      diferencia: roundMoney(metrics.diferencia),
+      venta: roundMoney(metrics.venta),
+      adelantos_entrantes: roundMoney(metrics.adelEnt),
+      adelantos_salientes: roundMoney(metrics.adelSal),
+      semana_extra: roundMoney(metrics.semExt || 0),
+    };
+  });
+
+  const totalDebe = roundMoney(rows.reduce((s, r) => s + r.debe, 0));
+  const totalFalla = roundMoney(rows.reduce((s, r) => s + r.falla, 0));
+  const totalCobrado = roundMoney(rows.reduce((s, r) => s + r.cobrado, 0));
+  const paged = paginate(rows, page, limit);
+
+  return formatMcpSuccess({
+    ok: true,
+    plaza: { id: plazaObj.id, nombre: plazaObj.name },
+    semana: `${weekStr}T00:00:00.000Z`,
+    semana_ymd: weekStr,
+    estado_cierre: isClosed ? 'CERRADA' : 'ABIERTA',
+    totales: {
+      debe: totalDebe,
+      falla: totalFalla,
+      cobrado: totalCobrado,
+      efectivo: roundMoney(rows.reduce((s, r) => s + r.efectivo, 0)),
+      recuperado: roundMoney(rows.reduce((s, r) => s + r.recuperado, 0)),
+      venta: roundMoney(rows.reduce((s, r) => s + r.venta, 0)),
+      adelantos_entrantes: roundMoney(rows.reduce((s, r) => s + r.adelantos_entrantes, 0)),
+      adelantos_salientes: roundMoney(rows.reduce((s, r) => s + r.adelantos_salientes, 0)),
+      semana_extra: roundMoney(rows.reduce((s, r) => s + r.semana_extra, 0)),
+      porcentaje_falla: totalDebe > 0 ? roundMoney((totalFalla / totalDebe) * 100) : 0,
+    },
+    grupos: paged.items,
+    pagination: paged.pagination,
+  });
+}
+
+export async function handleCapturarPrestamo(rawArgs: unknown, context: { clientIp: string; rateLimitKey: string }) {
+  const args = parseOrThrow(capturarPrestamoSchema, rawArgs);
+  return runWriteTool('capturar_prestamo', args, args.idempotency_key, context, async () => {
+    if (!Number.isFinite(args.monto) || args.monto <= 0 || args.monto % 500 !== 0) {
+      throw new McpToolError('INVALID_AMOUNT', `El monto (${args.monto}) debe ser un número positivo múltiplo de 500.`);
+    }
+
+    const weekStr = normalizeWeekInput(args.semana);
+    const { config, plazas, localidades, promotoras, loanPlans, closures } = await fetchMetadata();
+    const planObj = resolvePlan(loanPlans, args.plan);
+    const plazaObj = resolvePlaza(plazas, args.plaza);
+    const groupObj = resolveGroup(promotoras, localidades, args.grupo, plazaObj.id);
+    const locObj = localidades.find((l) => l.id === groupObj.localidadId);
+
+    const activeWeekStr = getActiveOperationalWeekForPlaza(plazaObj.id, closures, getMexicoNow(), getClosureStartWeek(config));
+    if (weekStr > activeWeekStr) {
+      throw new McpToolError(
+        'WEEK_NOT_ENABLED',
+        `La semana ${weekStr} aún no está habilitada para la plaza ${plazaObj.name}. Semana activa: ${activeWeekStr}.`,
+        { semana_activa: `${activeWeekStr}T00:00:00.000Z` }
+      );
+    }
+
+    const [clientsSnap, loansSnap] = await Promise.all([
+      getDocs(collection(db, 'clients')),
+      getDocs(collection(db, 'loans')),
+    ]);
+    const allClients: Client[] = clientsSnap.docs.map((d) => ({ id: d.id, ...(d.data() as Omit<Client, 'id'>) }));
+    const allLoans = loansSnap.docs.map((d) => normalizeLoan(d.id, d.data()));
+
+    const clientNameNorm = normalizeText(args.cliente.nombre);
+    const avalNameNorm = normalizeText(args.aval.nombre);
+    const existingClient = allClients.find((c) => normalizeText(c.name) === clientNameNorm);
+    const endorsementStr = formatEndorsementString(args.aval);
+
+    const maxGuarantorClients = Number(config?.maxGuarantorClients) || 0;
+    const backedClientIds = new Set<string>();
+    const backedDetails: Array<{ cliente: string; prestamo_id: string; estado: string }> = [];
+    for (const l of allLoans) {
+      if (existingClient && l.clientId === existingClient.id) continue;
+      if (l.status !== 'Active' && l.status !== 'Overdue') continue;
+      const c = allClients.find((cl) => cl.id === l.clientId);
+      if (!c?.endorsement) continue;
+      if (normalizeText(parseEndorsement(c.endorsement).name) === avalNameNorm) {
+        backedClientIds.add(c.id);
+        backedDetails.push({ cliente: c.name, prestamo_id: l.id, estado: STATUS_ES[l.status] });
+      }
+    }
+
+    const exceedsLimit = maxGuarantorClients > 0 && backedClientIds.size >= maxGuarantorClients;
+    if (exceedsLimit && !args.autorizar_limite_aval) {
+      throw new McpToolError(
+        'GUARANTOR_LIMIT_EXCEEDED',
+        `El aval "${args.aval.nombre.toUpperCase()}" ya respalda a ${backedClientIds.size} cliente(s) activo(s) (límite: ${maxGuarantorClients}). Envía autorizar_limite_aval: true para autorizar.`,
+        {
+          limite_aval: maxGuarantorClients,
+          clientes_respaldados_activos: backedClientIds.size,
+          clientes_respaldados: backedDetails,
+        }
+      );
+    }
+
+    let clientId = '';
+    const clientPayload = {
+      name: args.cliente.nombre.trim().toUpperCase(),
+      phone: (args.cliente.telefono || existingClient?.phone || '').trim(),
+      email: (args.cliente.email || existingClient?.email || '').trim(),
+      street: (args.cliente.calle || existingClient?.street || '').trim().toUpperCase(),
+      neighborhood: (args.cliente.colonia || existingClient?.neighborhood || '').trim().toUpperCase(),
+      postalCode: (args.cliente.codigo_postal || existingClient?.postalCode || '').trim(),
+      city: (args.cliente.ciudad || existingClient?.city || '').trim().toUpperCase(),
+      guarantee: (args.cliente.garantia || existingClient?.guarantee || '').trim().toUpperCase(),
+      endorsement: endorsementStr,
+    };
+
+    if (existingClient) {
+      clientId = existingClient.id;
+      await updateDoc(doc(db, 'clients', clientId), clientPayload);
+    } else {
+      const ref = await addDoc(collection(db, 'clients'), {
+        ...clientPayload,
+        avatarUrl: `https://picsum.photos/seed/${crypto.randomBytes(6).toString('hex')}/40/40`,
+      });
+      clientId = ref.id;
+    }
+
+    const syncBatch = writeBatch(db);
+    let syncedCount = 0;
+    for (const other of allClients) {
+      if (other.id === clientId || !other.endorsement) continue;
+      const otherAvalNorm = normalizeText(parseEndorsement(other.endorsement).name);
+      if (otherAvalNorm === avalNameNorm && other.endorsement !== endorsementStr) {
+        syncBatch.update(doc(db, 'clients', other.id), { endorsement: endorsementStr });
+        syncedCount++;
+      }
+    }
+    if (syncedCount > 0) {
+      await syncBatch.commit();
+    }
+
+    const mexicoNow = getMexicoNow();
+    const startSatIso = `${weekStr}T00:00:00.000Z`;
+    const loanDocRef = await addDoc(collection(db, 'loans'), {
+      clientId,
+      promotoraId: groupObj.id,
+      loanPlanId: planObj.id,
+      amount: args.monto,
+      startDate: startSatIso,
+      status: 'Active',
+      payments: [],
+      createdAt: mexicoNow.toISOString(),
+    });
+
+    if (exceedsLimit && args.autorizar_limite_aval) {
+      const authName = (args.autorizado_por || 'MCP').trim().toUpperCase();
+      await addDoc(collection(db, 'walletTransactions'), {
+        type: 'debit',
+        amount: args.monto,
+        date: new Date(),
+        description: `AUTORIZACIÓN DE LÍMITE DE AVAL [MCP: ${authName}] — Crédito de $${args.monto.toLocaleString('es-MX')} (${planObj.name}) para ${clientPayload.name} con aval ${args.aval.nombre.trim().toUpperCase()} (Límite superado).`,
+        loanId: loanDocRef.id,
+        clientId,
+        userId: 'mcp',
+      });
+    }
+
+    return {
+      ok: true,
+      id: loanDocRef.id,
+      estado: 'ACTIVO',
+      cliente_id: clientId,
+      cliente_actualizado: Boolean(existingClient),
+      aval_nombre: args.aval.nombre.trim().toUpperCase(),
+      aval_fichas_sincronizadas: syncedCount,
+      monto: args.monto,
+      cuota_semanal: calculateWeeklyQuota(args.monto, planObj.weeklyPaymentRate, config),
+      plan: { id: planObj.id, nombre: planObj.name, plazo_semanas: planObj.termInWeeks },
+      plaza: { id: plazaObj.id, nombre: plazaObj.name },
+      localidad: locObj ? { id: locObj.id, nombre: locObj.name } : null,
+      grupo: { id: groupObj.id, nombre: groupObj.name },
+      semana: startSatIso,
+      limite_aval_superado: exceedsLimit,
+      autorizacion_aval: exceedsLimit ? (args.autorizado_por || 'MCP').trim().toUpperCase() : null,
+      created_at: mexicoNow.toISOString(),
+    };
+  });
+}
+
+export async function handleRegistrarFallo(rawArgs: unknown, context: { clientIp: string; rateLimitKey: string }) {
+  const args = parseOrThrow(registrarFalloSchema, rawArgs);
+  return runWriteTool('registrar_fallo', args, args.idempotency_key, context, async () => {
+    const weekStr = normalizeWeekInput(args.semana);
+    const { config, plazas, localidades, promotoras, loanPlans, closures } = await fetchMetadata();
+    const plazaFilter = args.plaza ? resolvePlaza(plazas, args.plaza) : undefined;
+    const groupObj = resolveGroup(promotoras, localidades, args.grupo, plazaFilter?.id);
+    const locObj = localidades.find((l) => l.id === groupObj.localidadId);
+    const plazaObj = locObj ? plazas.find((p) => p.id === locObj.plazaId) : undefined;
+
+    if (plazaObj) {
+      const activeWeekStr = getActiveOperationalWeekForPlaza(plazaObj.id, closures, getMexicoNow(), getClosureStartWeek(config));
+      if (weekStr > activeWeekStr) {
+        throw new McpToolError(
+          'WEEK_NOT_ENABLED',
+          `La semana ${weekStr} no está habilitada para la plaza ${plazaObj.name}. Semana activa: ${activeWeekStr}.`
+        );
+      }
+    }
+
+    const [loansSnap, clientsSnap] = await Promise.all([
+      getDocs(query(collection(db, 'loans'), where('promotoraId', '==', groupObj.id))),
+      getDocs(collection(db, 'clients')),
+    ]);
+    const clientMap = new Map(clientsSnap.docs.map((d) => [d.id, { id: d.id, ...(d.data() as Omit<Client, 'id'>) }]));
+    const targetNorm = normalizeText(args.cliente);
+    const groupLoans = loansSnap.docs.map((d) => normalizeLoan(d.id, d.data()));
+
+    const matchedLoan =
+      groupLoans.find((l) => l.id === args.cliente) ||
+      groupLoans.find((l) => l.clientId === args.cliente && (l.status === 'Active' || l.status === 'Overdue')) ||
+      groupLoans.find((l) => {
+        const c = clientMap.get(l.clientId);
+        return c && normalizeText(c.name).includes(targetNorm) && (l.status === 'Active' || l.status === 'Overdue');
+      });
+
+    if (!matchedLoan) {
+      throw new McpToolError('LOAN_NOT_FOUND', `No se encontró un préstamo activo para "${args.cliente}" en el grupo ${groupObj.name}.`);
+    }
+
+    const plan = indexLoanPlans(loanPlans).get(matchedLoan.loanPlanId);
+    if (!plan) throw new McpToolError('PLAN_NOT_FOUND', 'El plan del préstamo no existe.');
+
+    const weeklyQuota = calculateWeeklyQuota(matchedLoan.amount, plan.weeklyPaymentRate, config);
+    const montoRecibido = args.monto_recibido ?? 0;
+    if (montoRecibido >= weeklyQuota) {
+      throw new McpToolError(
+        'INVALID_AMOUNT',
+        `El monto recibido (${montoRecibido}) debe ser estrictamente menor a la cuota semanal (${weeklyQuota}) para registrarse como fallo.`
+      );
+    }
+
+    const targetSat = getWeekSaturdayDate(weekStr);
+    const weekNumber = getCurrentLoanWeekNumber(matchedLoan.startDate, targetSat);
+    const hasPenalty = doesLoanHavePenalty(matchedLoan, plan.termInWeeks, weeklyQuota, getExtraWeekThreshold(config), targetSat);
+    const maxWeek = plan.termInWeeks + (hasPenalty ? 1 : 0);
+
+    if (weekNumber < 1 || weekNumber > maxWeek) {
+      throw new McpToolError(
+        'WEEK_OUT_OF_RANGE',
+        `La semana ${weekStr} corresponde a la semana #${weekNumber} del préstamo, fuera del rango válido (1..${maxWeek}).`
+      );
+    }
+
+    const res = await registerPaymentAction(matchedLoan.id, targetSat, montoRecibido, weekNumber, 'mcp');
+    if (!res.success) throw new McpToolError('PAYMENT_FAILED', res.message);
+
+    const client = clientMap.get(matchedLoan.clientId);
+    return {
+      ok: true,
+      loan_id: matchedLoan.id,
+      cliente: client ? { id: client.id, nombre: client.name } : null,
+      grupo: { id: groupObj.id, nombre: groupObj.name },
+      semana: `${weekStr}T00:00:00.000Z`,
+      semana_numero: weekNumber,
+      cuota_semanal: weeklyQuota,
+      monto_recibido: roundMoney(montoRecibido),
+      monto_fallo: roundMoney(weeklyQuota - montoRecibido),
+      detalle: args.detalle || '',
+      registrado_en: new Date().toISOString(),
+    };
+  });
+}
+
+export async function handleRegistrarRecuperado(rawArgs: unknown, context: { clientIp: string; rateLimitKey: string }) {
+  const args = parseOrThrow(registrarRecuperadoSchema, rawArgs);
+  return runWriteTool('registrar_recuperado', args, args.idempotency_key, context, async () => {
+    const weekStr = normalizeWeekInput(args.semana);
+    const { config, plazas, localidades, promotoras, loanPlans, closures } = await fetchMetadata();
+    const plazaFilter = args.plaza ? resolvePlaza(plazas, args.plaza) : undefined;
+    const groupObj = resolveGroup(promotoras, localidades, args.grupo, plazaFilter?.id);
+    const locObj = localidades.find((l) => l.id === groupObj.localidadId);
+    const plazaObj = locObj ? plazas.find((p) => p.id === locObj.plazaId) : undefined;
+
+    if (plazaObj) {
+      const activeWeekStr = getActiveOperationalWeekForPlaza(plazaObj.id, closures, getMexicoNow(), getClosureStartWeek(config));
+      if (weekStr > activeWeekStr) {
+        throw new McpToolError(
+          'WEEK_NOT_ENABLED',
+          `La semana ${weekStr} no está habilitada para la plaza ${plazaObj.name}. Semana activa: ${activeWeekStr}.`
+        );
+      }
+    }
+
+    const [loansSnap, clientsSnap] = await Promise.all([
+      getDocs(query(collection(db, 'loans'), where('promotoraId', '==', groupObj.id))),
+      getDocs(collection(db, 'clients')),
+    ]);
+    const clientMap = new Map(clientsSnap.docs.map((d) => [d.id, { id: d.id, ...(d.data() as Omit<Client, 'id'>) }]));
+    const targetNorm = normalizeText(args.cliente);
+    const groupLoans = loansSnap.docs.map((d) => normalizeLoan(d.id, d.data()));
+
+    const matchedLoan =
+      groupLoans.find((l) => l.id === args.cliente) ||
+      groupLoans.find((l) => l.clientId === args.cliente) ||
+      groupLoans.find((l) => {
+        const c = clientMap.get(l.clientId);
+        return c && normalizeText(c.name).includes(targetNorm);
+      });
+
+    if (!matchedLoan) {
+      throw new McpToolError('LOAN_NOT_FOUND', `No se encontró el préstamo para "${args.cliente}" en el grupo ${groupObj.name}.`);
+    }
+
+    const plan = indexLoanPlans(loanPlans).get(matchedLoan.loanPlanId);
+    if (!plan) throw new McpToolError('PLAN_NOT_FOUND', 'El plan del préstamo no existe.');
+    const weeklyQuota = calculateWeeklyQuota(matchedLoan.amount, plan.weeklyPaymentRate, config);
+
+    let targetWeekNumber = args.semana_numero;
+    if (!targetWeekNumber) {
+      const missed = matchedLoan.payments
+        .filter((p) => !p.isReverted && p.paymentType !== 'assumed' && p.amount < weeklyQuota)
+        .sort((a, b) => a.weekNumber - b.weekNumber);
+      if (missed.length === 0) {
+        throw new McpToolError('NO_MISSED_WEEK', 'No se encontró una semana con fallo previo; especifica semana_numero.');
+      }
+      targetWeekNumber = missed[0].weekNumber;
+    }
+
+    const existingPay = matchedLoan.payments.find((p) => Number(p.weekNumber) === targetWeekNumber && !p.isReverted);
+    const newTotalForWeek = roundMoney((existingPay?.amount || 0) + args.monto);
+
+    const res = await manualAdjustPaymentAction(
+      matchedLoan.id,
+      targetWeekNumber,
+      'recuperado',
+      newTotalForWeek,
+      'mcp',
+      weekStr
+    );
+    if (!res.success) throw new McpToolError('RECOVERY_FAILED', res.message);
+
+    const client = clientMap.get(matchedLoan.clientId);
+    return {
+      ok: true,
+      loan_id: matchedLoan.id,
+      cliente: client ? { id: client.id, nombre: client.name } : null,
+      grupo: { id: groupObj.id, nombre: groupObj.name },
+      semana_ingreso: `${weekStr}T00:00:00.000Z`,
+      semana_numero_recuperada: targetWeekNumber,
+      monto_recuperado: roundMoney(args.monto),
+      total_acumulado_semana: newTotalForWeek,
+      detalle: args.detalle || '',
+      registrado_en: new Date().toISOString(),
+    };
+  });
+}
+
+export async function handleRegistrarGasto(rawArgs: unknown, context: { clientIp: string; rateLimitKey: string }) {
+  const args = parseOrThrow(registrarGastoSchema, rawArgs);
+  return runWriteTool('registrar_gasto', args, args.idempotency_key, context, async () => {
+    const weekStr = normalizeWeekInput(args.semana);
+    const { plazas, localidades, promotoras } = await fetchMetadata();
+    const plazaFilter = args.plaza ? resolvePlaza(plazas, args.plaza) : undefined;
+    const groupObj = resolveGroup(promotoras, localidades, args.grupo, plazaFilter?.id);
+    const locObj = localidades.find((l) => l.id === groupObj.localidadId);
+    const plazaObj = locObj ? plazas.find((p) => p.id === locObj.plazaId) : plazaFilter;
+
+    if (!plazaObj) {
+      throw new McpToolError('PLAZA_NOT_FOUND', `No se pudo resolver la plaza del grupo "${groupObj.name}".`);
+    }
+
+    const noteParts = [`Grupo: ${groupObj.name}`];
+    if (args.detalle?.trim()) noteParts.push(args.detalle.trim());
+    if (args.observaciones?.trim()) noteParts.push(args.observaciones.trim());
+
+    const gasto: PrecapturaGasto = {
+      id: `mcp_${crypto.randomBytes(6).toString('hex')}`,
+      concepto: args.concepto.trim().toUpperCase(),
+      importe: roundMoney(args.importe),
+      observaciones: noteParts.join(' | '),
+    };
+
+    const res = await addGastoAction(plazaObj.id, weekStr, gasto, plazaObj.name, 'MCP');
+    if (!res.success) throw new McpToolError('EXPENSE_FAILED', res.message);
+
+    return {
+      ok: true,
+      id: gasto.id,
+      plaza: { id: plazaObj.id, nombre: plazaObj.name },
+      grupo: { id: groupObj.id, nombre: groupObj.name },
+      semana: `${weekStr}T00:00:00.000Z`,
+      concepto: gasto.concepto,
+      importe: gasto.importe,
+      observaciones: gasto.observaciones,
+      registrado_en: new Date().toISOString(),
+    };
+  });
+}
+
+export function createMcpServer(context: { clientIp: string; rateLimitKey: string }): Server {
+  const server = new Server(
+    { name: 'credicontrol-mcp', version: '1.0.0' },
+    { capabilities: { tools: {} } }
+  );
+
+  server.setRequestHandler(ListToolsRequestSchema, async () => {
+    return { tools: MCP_TOOLS_CATALOG as unknown as Array<Record<string, unknown>> };
+  });
+
+  server.setRequestHandler(CallToolRequestSchema, async (request) => {
+    const toolName = request.params.name;
+    const args = request.params.arguments || {};
+
+    try {
+      switch (toolName) {
+        case 'buscar_cliente':
+          return await handleBuscarCliente(args);
+        case 'listar_plazas_grupos':
+          return await handleListarPlazasGrupos(args);
+        case 'hoja_venta':
+          return await handleHojaVenta(args);
+        case 'debe_semana':
+          return await handleDebeSemana(args);
+        case 'capturar_prestamo':
+          return await handleCapturarPrestamo(args, context);
+        case 'registrar_fallo':
+          return await handleRegistrarFallo(args, context);
+        case 'registrar_recuperado':
+          return await handleRegistrarRecuperado(args, context);
+        case 'registrar_gasto':
+          return await handleRegistrarGasto(args, context);
+        default:
+          throw new McpToolError('TOOL_NOT_FOUND', `Herramienta desconocida: "${toolName}".`);
+      }
+    } catch (err) {
+      return formatMcpError(err);
+    }
+  });
+
+  return server;
+}
