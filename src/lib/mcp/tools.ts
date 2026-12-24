@@ -20,6 +20,8 @@ import {
   buildWeeklySheetDesign1Doc,
   buildWeeklySheetDesign2Doc,
   computeWeekPaymentStatus,
+  loadPdfLogoData,
+  type JsPDFWithAutoTable,
 } from '@/lib/weekly-sheet-pdf';
 import { buildDebeConsolidatedDoc } from '@/lib/debe-sheet-pdf';
 import type { Client, Loan, LoanPlan, Localidad, Plaza, PrecapturaGasto, Promotora, PromotoraSettlement } from '@/lib/types';
@@ -81,10 +83,11 @@ const hojaVentaSchema = z.object({
 });
 
 const hojaVentaPdfSchema = z.object({
-  grupo: z.string().min(1),
+  grupo: z.string().optional(),
   semana: z.string().min(10),
   plaza: z.string().optional(),
   tipo: z.enum(['venta', 'debe']).optional().default('venta'),
+  alcance: z.enum(['grupo', 'plaza_completa']).optional().default('grupo'),
 });
 
 const debeSemanaSchema = z.object({
@@ -227,22 +230,34 @@ export const MCP_TOOLS_CATALOG = [
     name: 'hoja_venta_pdf',
     title: 'Hoja de Venta o Debe en PDF',
     description:
-      'Genera el PDF oficial idéntico al que descarga el sistema: para tipo "venta" reutiliza el diseño activo de Hoja de Semana (Diseño 1 o Diseño 2 y logotipo de Ajustes); para tipo "debe" reutiliza el Reporte Consolidado de Debes para el grupo indicado. Devuelve el archivo codificado en Base64.',
+      'Genera el PDF oficial idéntico al que descarga el sistema. Soporta alcance "grupo" (por defecto, requiere grupo + semana) y alcance "plaza_completa" (requiere plaza + semana, consolida todos los grupos de la plaza en un solo PDF). Para tipo "venta" reutiliza el diseño activo de Hoja de Semana (Diseño 1 o Diseño 2 y logotipo de Ajustes); para tipo "debe" reutiliza el Reporte Consolidado de Debes. Devuelve el archivo en Base64.',
     annotations: { readOnlyHint: true, destructiveHint: false },
     inputSchema: {
       type: 'object',
       properties: {
-        grupo: { type: 'string', description: 'ID o nombre del grupo/promotora.' },
+        alcance: {
+          type: 'string',
+          enum: ['grupo', 'plaza_completa'],
+          default: 'grupo',
+          description: '"grupo" (un grupo específico; requiere grupo) o "plaza_completa" (toda la plaza en un solo PDF; requiere plaza).',
+        },
+        grupo: {
+          type: 'string',
+          description: 'ID o nombre del grupo/promotora. Obligatorio cuando alcance es "grupo"; opcional cuando es "plaza_completa".',
+        },
         semana: { type: 'string', description: 'Fecha ISO de la semana (YYYY-MM-DD). Se normaliza al sábado.' },
-        plaza: { type: 'string', description: 'ID o nombre de plaza opcional para desambiguar.' },
+        plaza: {
+          type: 'string',
+          description: 'ID o nombre de la plaza. Obligatorio cuando alcance es "plaza_completa"; opcional para desambiguar cuando alcance es "grupo".',
+        },
         tipo: {
           type: 'string',
           enum: ['venta', 'debe'],
           default: 'venta',
-          description: '"venta" (hoja semanal oficial) o "debe" (reporte consolidado oficial del grupo).',
+          description: '"venta" (hoja semanal oficial; en plaza_completa incluye una hoja por cada grupo con préstamos) o "debe" (reporte consolidado oficial en una sola hoja).',
         },
       },
-      required: ['grupo', 'semana'],
+      required: ['semana'],
       additionalProperties: false,
     },
   },
@@ -1054,10 +1069,377 @@ function formatWeekDDMMYY(weekStr: string): string {
 }
 
 export async function handleHojaVentaPdf(rawArgs: unknown) {
-  const { grupo, semana, plaza, tipo } = parseOrThrow(hojaVentaPdfSchema, rawArgs);
+  const { grupo, semana, plaza, tipo, alcance } = parseOrThrow(hojaVentaPdfSchema, rawArgs);
   const weekStr = normalizeWeekInput(semana);
   const weekSatMs = getWeekSaturdayDate(weekStr).getTime();
   const { config, plazas, localidades, promotoras, loanPlans, closures } = await fetchMetadata();
+
+  const showPdfLogo = Boolean(config?.weeklySheetShowLogo);
+  const pdfLogoUrl = config?.weeklySheetLogoUrl ?? '';
+  const businessName = (config?.appName || 'CREDICONTROL').trim().toUpperCase();
+  const dateTag = formatWeekDDMMYY(weekStr);
+  const closureStartWeek = getClosureStartWeek(config);
+
+  // --- ALCANCE: PLAZA COMPLETA ---
+  if (alcance === 'plaza_completa') {
+    if (!plaza || !plaza.trim()) {
+      throw new McpToolError(
+        'MISSING_PARAMETER',
+        'El parámetro "plaza" es obligatorio cuando alcance es "plaza_completa".'
+      );
+    }
+
+    const plazaObj = resolvePlaza(plazas, plaza);
+    const plazaName = plazaObj.name;
+    const plazaPart = sanitizePdfFilePart(plazaName);
+    const plazaLocs = localidades.filter((l) => l.plazaId === plazaObj.id);
+    const locMap = new Map(plazaLocs.map((l) => [l.id, l]));
+    const multiLocalidad = plazaLocs.length > 1;
+
+    const plazaProms = promotoras
+      .filter((p) => locMap.has(p.localidadId))
+      .sort((a, b) => {
+        const locA = locMap.get(a.localidadId)?.name || '';
+        const locB = locMap.get(b.localidadId)?.name || '';
+        const cmpLoc = locA.localeCompare(locB, 'es');
+        if (cmpLoc !== 0) return cmpLoc;
+        return a.name.localeCompare(b.name, 'es');
+      });
+
+    if (plazaProms.length === 0) {
+      throw new McpToolError(
+        'NO_GROUPS_FOR_PLAZA',
+        `La plaza "${plazaName}" no tiene grupos registrados.`
+      );
+    }
+
+    const promIds = plazaProms.map((p) => p.id);
+    const allPlazaLoans: Loan[] = [];
+    for (let i = 0; i < promIds.length; i += 30) {
+      const chunk = promIds.slice(i, i + 30);
+      const snap = await getDocs(query(collection(db, 'loans'), where('promotoraId', 'in', chunk)));
+      snap.docs.forEach((d) => allPlazaLoans.push(normalizeLoan(d.id, d.data())));
+    }
+
+    const plazaWeekLoans = allPlazaLoans.filter(
+      (l) => getSaturdayOfWeek(parseLocalDate(l.startDate)).getTime() === weekSatMs
+    );
+    const totalColocadoPlaza = roundMoney(plazaWeekLoans.reduce((sum, l) => sum + (Number(l.amount) || 0), 0));
+
+    if (tipo === 'debe') {
+      const prevWeekStr = getPreviousSaturdayStr(weekStr);
+      const [curSetSnap, prevSetSnap] = await Promise.all([
+        getDocs(query(collection(db, 'promotoraSettlements'), where('weekDate', '==', weekStr))),
+        getDocs(query(collection(db, 'promotoraSettlements'), where('weekDate', '==', prevWeekStr))),
+      ]);
+      const curSetMap = new Map<string, PromotoraSettlement>();
+      curSetSnap.docs.forEach((d) => {
+        const data = d.data() as PromotoraSettlement;
+        curSetMap.set(data.promotoraId, data);
+      });
+      const prevSetMap = new Map<string, PromotoraSettlement>();
+      prevSetSnap.docs.forEach((d) => {
+        const data = d.data() as PromotoraSettlement;
+        prevSetMap.set(data.promotoraId, data);
+      });
+
+      const planMap = indexLoanPlans(loanPlans);
+      const nowRef = getMexicoNow();
+
+      const rows = plazaProms
+        .map((prom) => {
+          const locName = locMap.get(prom.localidadId)?.name || 'N/A';
+          const pLoans = allPlazaLoans.filter((l) => l.promotoraId === prom.id);
+          const metrics = computePromotoraWeekMetrics({
+            promotoraId: prom.id,
+            promotoraName: prom.name,
+            targetWeekStr: weekStr,
+            loans: [],
+            promotoraLoans: pLoans,
+            loanPlans,
+            loanPlansMap: planMap,
+            nowRef,
+            config,
+            prevSettlement: prevSetMap.get(prom.id) || null,
+            savedSettlement: curSetMap.get(prom.id) || null,
+          });
+          const hasActivity =
+            pLoans.some((l) => getSaturdayOfWeek(parseLocalDate(l.startDate)).getTime() === weekSatMs) ||
+            metrics.debeEntregar > 0 ||
+            metrics.falla > 0 ||
+            metrics.efectivo > 0 ||
+            metrics.recuperado > 0 ||
+            metrics.venta > 0 ||
+            metrics.adelEnt > 0 ||
+            metrics.adelSal > 0 ||
+            (metrics.semExt || 0) > 0;
+          if (!hasActivity) return null;
+
+          return {
+            promotoraName: multiLocalidad ? `${locName} - ${prom.name}` : prom.name,
+            comicionPercent: metrics.comicionPercent || 0,
+            supervisionPercent: metrics.supervisionPercent || 0,
+            debeEntregar: metrics.debeEntregar,
+            falla: metrics.falla,
+            efectivo: metrics.efectivo,
+            recuperado: metrics.recuperado,
+            total: metrics.total,
+            diferencia: metrics.diferencia,
+            venta: metrics.venta,
+            comicion: metrics.comicion,
+            supervision: metrics.supervision || 0,
+            adelEnt: metrics.adelEnt || 0,
+            adelSal: metrics.adelSal || 0,
+            semExt: metrics.semExt || 0,
+          };
+        })
+        .filter((r): r is NonNullable<typeof r> => r !== null);
+
+      if (rows.length === 0) {
+        throw new McpToolError(
+          'NO_LOANS_FOR_WEEK',
+          `La plaza "${plazaName}" no tiene préstamos ni cobros registrados para la semana ${weekStr}.`
+        );
+      }
+
+      const totals = {
+        debeEntregar: rows.reduce((s, r) => s + r.debeEntregar, 0),
+        falla: rows.reduce((s, r) => s + r.falla, 0),
+        efectivo: rows.reduce((s, r) => s + r.efectivo, 0),
+        recuperado: rows.reduce((s, r) => s + r.recuperado, 0),
+        total: rows.reduce((s, r) => s + r.total, 0),
+        diferencia: rows.reduce((s, r) => s + r.diferencia, 0),
+        venta: rows.reduce((s, r) => s + r.venta, 0),
+        comicion: rows.reduce((s, r) => s + r.comicion, 0),
+        supervision: rows.reduce((s, r) => s + r.supervision, 0),
+        adelEnt: rows.reduce((s, r) => s + r.adelEnt, 0),
+        adelSal: rows.reduce((s, r) => s + r.adelSal, 0),
+        semExt: rows.reduce((s, r) => s + r.semExt, 0),
+        percentFalla: 0,
+      };
+      totals.percentFalla = totals.debeEntregar > 0 ? (totals.falla / totals.debeEntregar) * 100 : 0;
+
+      const doc = await buildDebeConsolidatedDoc({
+        rows,
+        totals,
+        plazaName,
+        localidadName: 'TODAS',
+        selectedWeek: weekStr,
+        businessName,
+        showLogo: showPdfLogo,
+        logoUrl: pdfLogoUrl,
+      });
+
+      const pdfBuffer = Buffer.from(doc.output('arraybuffer'));
+      const filename = `${plazaPart}_PlazaCompleta_Debe_${dateTag}.pdf`;
+
+      return formatMcpSuccess({
+        ok: true,
+        alcance: 'plaza_completa',
+        tipo: 'debe',
+        filename,
+        content_type: 'application/pdf',
+        pdf_base64: pdfBuffer.toString('base64'),
+        pdf_size_bytes: pdfBuffer.byteLength,
+        plaza: { id: plazaObj.id, nombre: plazaName },
+        semana: `${weekStr}T00:00:00.000Z`,
+        semana_ymd: weekStr,
+        total_grupos: rows.length,
+        total_prestamos: plazaWeekLoans.length,
+        total_colocado: totalColocadoPlaza,
+        totales: {
+          debe_entregar: roundMoney(totals.debeEntregar),
+          falla: roundMoney(totals.falla),
+          efectivo: roundMoney(totals.efectivo),
+          recuperado: roundMoney(totals.recuperado),
+          total_a_entregar: roundMoney(totals.total),
+          diferencia: roundMoney(totals.diferencia),
+          porcentaje_falla: roundMoney(totals.percentFalla),
+          venta: roundMoney(totals.venta),
+          comision: roundMoney(totals.comicion),
+          supervision: roundMoney(totals.supervision),
+          adelantos_entrantes: roundMoney(totals.adelEnt),
+          adelantos_salientes: roundMoney(totals.adelSal),
+          semana_extra: roundMoney(totals.semExt),
+        },
+      });
+    }
+
+    // alcance === 'plaza_completa' && tipo === 'venta'
+    const groupsWithLoans = plazaProms
+      .map((prom) => ({
+        prom,
+        loc: locMap.get(prom.localidadId),
+        weekLoans: plazaWeekLoans.filter((l) => l.promotoraId === prom.id),
+      }))
+      .filter((item) => item.weekLoans.length > 0);
+
+    if (groupsWithLoans.length === 0) {
+      throw new McpToolError(
+        'NO_LOANS_FOR_WEEK',
+        `La plaza "${plazaName}" no tiene préstamos registrados para la semana ${weekStr}.`
+      );
+    }
+
+    const activeWeekStr = getActiveOperationalWeekForPlaza(plazaObj.id, closures, getMexicoNow(), closureStartWeek);
+    const activeWeekDate = getWeekSaturdayDate(activeWeekStr);
+
+    const [clientsSnap, personalList, preloadedLogo] = await Promise.all([
+      getDocs(collection(db, 'clients')),
+      getPersonal(),
+      showPdfLogo && pdfLogoUrl ? loadPdfLogoData(pdfLogoUrl) : Promise.resolve(null),
+    ]);
+    const clientMap = new Map(clientsSnap.docs.map((d) => [d.id, { id: d.id, ...(d.data() as Omit<Client, 'id'>) }]));
+    const planMap = indexLoanPlans(loanPlans);
+    const extraWeekThreshold = getExtraWeekThreshold(config);
+    const activeDesign = config?.weeklySheetDesign === 'design2' ? 'design2' : 'design1';
+    const filename = `${plazaPart}_PlazaCompleta_Venta_${dateTag}.pdf`;
+
+    const getClient = (clientId: string) => clientMap.get(clientId);
+    const getWeeklyPaymentAmount = (loan: Loan) => {
+      const plan = planMap.get(loan.loanPlanId);
+      return plan ? calculateWeeklyQuota(loan.amount, plan.weeklyPaymentRate, config) : 0;
+    };
+    const getCurrentLoanWeekNumberForLoan = (loan: Loan) =>
+      getCurrentLoanWeekNumber(loan.startDate, activeWeekDate);
+
+    let combinedDoc: JsPDFWithAutoTable | undefined;
+    for (const item of groupsWithLoans) {
+      const sortedGroupLoans = [...item.weekLoans].sort((a, b) =>
+        (clientMap.get(a.clientId)?.name || '').localeCompare(clientMap.get(b.clientId)?.name || '', 'es')
+      );
+      const loansWithPenalty: Record<string, boolean> = {};
+      let latestVencimientoDate = new Date(0);
+
+      sortedGroupLoans.forEach((loan) => {
+        const lp = planMap.get(loan.loanPlanId);
+        if (lp) {
+          const weeklyQuota = calculateWeeklyQuota(loan.amount, lp.weeklyPaymentRate, config);
+          if (doesLoanHavePenalty(loan, lp.termInWeeks, weeklyQuota, extraWeekThreshold, activeWeekDate)) {
+            loansWithPenalty[loan.id] = true;
+          }
+          const loanSat = getSaturdayOfWeek(parseLocalDate(loan.startDate));
+          const termInWeeks = lp.termInWeeks + (loansWithPenalty[loan.id] ? 1 : 0);
+          const lastPaymentDay = new Date(
+            loanSat.getFullYear(),
+            loanSat.getMonth(),
+            loanSat.getDate() + termInWeeks * 7
+          );
+          if (lastPaymentDay > latestVencimientoDate) latestVencimientoDate = lastPaymentDay;
+        }
+      });
+
+      const groupTotalAmount = roundMoney(sortedGroupLoans.reduce((s, l) => s + (Number(l.amount) || 0), 0));
+      const getWeekPaymentStatus = (loan: Loan, weekNumber: number, currentLoanWeek: number) =>
+        computeWeekPaymentStatus({
+          loan,
+          loanPlans,
+          loansWithPenalty,
+          weeklyPaymentAmount: getWeeklyPaymentAmount(loan),
+          activePlazaWeekDate: activeWeekDate,
+          weekNumber,
+          currentLoanWeek,
+        });
+      const isLoanHighlighted = (loan: Loan) => {
+        const plan = planMap.get(loan.loanPlanId);
+        return Boolean(plan?.highlight || item.prom.highlight || item.loc?.highlight || plazaObj.highlight);
+      };
+
+      if (activeDesign === 'design2') {
+        const assigned = item.prom.personalId
+          ? personalList.find((per) => per.id === item.prom.personalId)
+          : undefined;
+        const ejecutivoName = assigned
+          ? `${assigned.nombre} ${assigned.apellidoPaterno} ${assigned.apellidoMaterno || ''}`.trim().toUpperCase()
+          : '';
+        combinedDoc = await buildWeeklySheetDesign2Doc({
+          loans: sortedGroupLoans,
+          loanPlans,
+          selectedWeek: weekStr,
+          plazaName,
+          localidadName: item.loc?.name || 'N/A',
+          promotoraName: item.prom.name,
+          ejecutivoName,
+          supervisorName: '',
+          businessName,
+          showLogo: showPdfLogo,
+          logoUrl: pdfLogoUrl,
+          totalAmount: groupTotalAmount,
+          latestVencimientoDate,
+          loansWithPenalty,
+          getClient,
+          getWeeklyPaymentAmount,
+          getWeekPaymentStatus,
+          getCurrentLoanWeekNumberForLoan,
+          isLoanHighlighted,
+          fileName: filename,
+          existingDoc: combinedDoc,
+          preloadedLogo,
+        });
+      } else {
+        combinedDoc = await buildWeeklySheetDesign1Doc({
+          loans: sortedGroupLoans,
+          loanPlans,
+          selectedWeek: weekStr,
+          activePlazaWeekDate: activeWeekDate,
+          plazaName,
+          localidadName: item.loc?.name || 'N/A',
+          promotoraName: item.prom.name,
+          showLogo: showPdfLogo,
+          logoUrl: pdfLogoUrl,
+          totalAmount: groupTotalAmount,
+          latestVencimientoDate,
+          loansWithPenalty,
+          getClient,
+          getWeeklyPaymentAmount,
+          getWeekPaymentStatus,
+          getCurrentLoanWeekNumberForLoan,
+          isLoanHighlighted,
+          existingDoc: combinedDoc,
+          preloadedLogo,
+        });
+      }
+    }
+
+    const pdfBuffer = Buffer.from(combinedDoc!.output('arraybuffer'));
+    return formatMcpSuccess({
+      ok: true,
+      alcance: 'plaza_completa',
+      tipo: 'venta',
+      diseno: activeDesign,
+      filename,
+      content_type: 'application/pdf',
+      pdf_base64: pdfBuffer.toString('base64'),
+      pdf_size_bytes: pdfBuffer.byteLength,
+      plaza: { id: plazaObj.id, nombre: plazaName },
+      semana: `${weekStr}T00:00:00.000Z`,
+      semana_ymd: weekStr,
+      total_grupos: groupsWithLoans.length,
+      grupos_incluidos: groupsWithLoans.map((g) => ({
+        id: g.prom.id,
+        nombre: g.prom.name,
+        localidad: g.loc?.name || 'N/A',
+        total_prestamos: g.weekLoans.length,
+        total_colocado: roundMoney(g.weekLoans.reduce((s, l) => s + (Number(l.amount) || 0), 0)),
+      })),
+      total_prestamos: plazaWeekLoans.length,
+      total_colocado: totalColocadoPlaza,
+      totales: {
+        total_grupos: groupsWithLoans.length,
+        total_prestamos: plazaWeekLoans.length,
+        total_colocado: totalColocadoPlaza,
+      },
+    });
+  }
+
+  // --- ALCANCE: GRUPO (POR DEFECTO) ---
+  if (!grupo || !grupo.trim()) {
+    throw new McpToolError(
+      'MISSING_PARAMETER',
+      'El parámetro "grupo" es obligatorio cuando alcance es "grupo".'
+    );
+  }
+
   const plazaObj = plaza ? resolvePlaza(plazas, plaza) : undefined;
   const prom = resolveGroup(promotoras, localidades, grupo, plazaObj?.id);
   const loc = localidades.find((l) => l.id === prom.localidadId);
@@ -1066,11 +1448,7 @@ export async function handleHojaVentaPdf(rawArgs: unknown) {
   const plazaName = resolvedPlaza?.name || 'N/A';
   const localidadName = loc?.name || 'N/A';
   const promotoraName = prom.name;
-  const showPdfLogo = Boolean(config?.weeklySheetShowLogo);
-  const pdfLogoUrl = config?.weeklySheetLogoUrl ?? '';
-  const businessName = (config?.appName || 'CREDICONTROL').trim().toUpperCase();
 
-  const closureStartWeek = getClosureStartWeek(config);
   const activeWeekStr = resolvedPlaza
     ? getActiveOperationalWeekForPlaza(resolvedPlaza.id, closures, getMexicoNow(), closureStartWeek)
     : weekStr;
@@ -1083,7 +1461,6 @@ export async function handleHojaVentaPdf(rawArgs: unknown) {
   );
   const totalColocado = roundMoney(weekLoans.reduce((sum, l) => sum + (Number(l.amount) || 0), 0));
 
-  const dateTag = formatWeekDDMMYY(weekStr);
   const plazaPart = sanitizePdfFilePart(plazaName);
   const grupoPart = sanitizePdfFilePart(promotoraName);
 
@@ -1178,6 +1555,7 @@ export async function handleHojaVentaPdf(rawArgs: unknown) {
 
     return formatMcpSuccess({
       ok: true,
+      alcance: 'grupo',
       tipo: 'debe',
       filename,
       content_type: 'application/pdf',
@@ -1332,6 +1710,7 @@ export async function handleHojaVentaPdf(rawArgs: unknown) {
   const pdfBuffer = Buffer.from(pdfDoc.output('arraybuffer'));
   return formatMcpSuccess({
     ok: true,
+    alcance: 'grupo',
     tipo: 'venta',
     diseno: activeDesign,
     filename,

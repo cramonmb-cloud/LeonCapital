@@ -203,6 +203,8 @@ export interface WeeklySheetDesign2Params {
   getCurrentLoanWeekNumberForLoan: (loan: Loan) => number;
   isLoanHighlighted?: (loan: Loan) => boolean;
   fileName: string;
+  existingDoc?: JsPDFWithAutoTable;
+  preloadedLogo?: PdfLogoData | null;
 }
 
 function formatDMY4(dateInput: Date | string): string {
@@ -271,14 +273,24 @@ export async function buildWeeklySheetDesign2Doc(
     getWeekPaymentStatus,
     getCurrentLoanWeekNumberForLoan,
     isLoanHighlighted,
+    existingDoc,
+    preloadedLogo,
   } = params;
 
-  const JsPDFCtor = await loadJsPDF();
-  const doc = new JsPDFCtor({
-    orientation: 'portrait',
-    unit: 'pt',
-    format: 'letter',
-  }) as JsPDFWithAutoTable;
+  let doc: JsPDFWithAutoTable;
+  let startPage = 1;
+  if (existingDoc) {
+    existingDoc.addPage('letter', 'portrait');
+    doc = existingDoc;
+    startPage = doc.getNumberOfPages();
+  } else {
+    const JsPDFCtor = await loadJsPDF();
+    doc = new JsPDFCtor({
+      orientation: 'portrait',
+      unit: 'pt',
+      format: 'letter',
+    }) as JsPDFWithAutoTable;
+  }
 
   const pageWidth = doc.internal.pageSize.getWidth(); // 612 pt
   const pageHeight = doc.internal.pageSize.getHeight(); // 792 pt
@@ -295,7 +307,12 @@ export async function buildWeeklySheetDesign2Doc(
 
   const planMap = new Map<string, LoanPlan>(loanPlans.map((p) => [p.id, p]));
   // Header metadata block (page 1 top)
-  const logoData = showLogo && logoUrl ? await loadPdfLogoData(logoUrl) : null;
+  const logoData =
+    preloadedLogo !== undefined
+      ? preloadedLogo
+      : showLogo && logoUrl
+        ? await loadPdfLogoData(logoUrl)
+        : null;
   let tableStartY = 82;
 
   if (logoData) {
@@ -725,7 +742,7 @@ export async function buildWeeklySheetDesign2Doc(
   const footerTextY = pageHeight - 24;
   const footerLabel = `© ${new Date().getFullYear()} ${businessName.trim().toUpperCase() || 'CREDICONTROL'}`;
 
-  for (let p = 1; p <= totalPages; p++) {
+  for (let p = startPage; p <= totalPages; p++) {
     doc.setPage(p);
     doc.setDrawColor(0, 0, 0);
     doc.setLineWidth(0.75);
@@ -757,6 +774,8 @@ export interface WeeklySheetDesign1Params {
   getWeekPaymentStatus: (loan: Loan, weekNumber: number, currentLoanWeek: number) => WeekStatusResult;
   getCurrentLoanWeekNumberForLoan: (loan: Loan) => number;
   isLoanHighlighted?: (loan: Loan) => boolean;
+  existingDoc?: JsPDFWithAutoTable;
+  preloadedLogo?: PdfLogoData | null;
 }
 
 function formatCurrencyMXN(amount: number): string {
@@ -935,17 +954,30 @@ export async function buildWeeklySheetDesign1Doc(
     getWeekPaymentStatus,
     getCurrentLoanWeekNumberForLoan,
     isLoanHighlighted = () => false,
+    existingDoc,
+    preloadedLogo,
   } = params;
 
   const groupStartDate = parseLocalDate(selectedWeek);
-  const JsPDFCtor = await loadJsPDF();
-  const doc = new JsPDFCtor({ orientation: 'landscape', unit: 'pt', format: 'letter' }) as JsPDFWithAutoTable;
+  let doc: JsPDFWithAutoTable;
+  if (existingDoc) {
+    existingDoc.addPage('letter', 'landscape');
+    doc = existingDoc;
+  } else {
+    const JsPDFCtor = await loadJsPDF();
+    doc = new JsPDFCtor({ orientation: 'landscape', unit: 'pt', format: 'letter' }) as JsPDFWithAutoTable;
+  }
   const pageWidth = doc.internal.pageSize.getWidth();
   const topMargin = 60;
   const margin = 30;
   const maxWeeksToShow = 15;
 
-  const pdfLogoData = showLogo && logoUrl ? await loadPdfLogoData(logoUrl) : null;
+  const pdfLogoData =
+    preloadedLogo !== undefined
+      ? preloadedLogo
+      : showLogo && logoUrl
+        ? await loadPdfLogoData(logoUrl)
+        : null;
   if (pdfLogoData) {
     const bandTopY = 44;
     const bandBottomY = 102;
