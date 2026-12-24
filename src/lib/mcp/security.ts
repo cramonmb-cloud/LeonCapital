@@ -68,19 +68,53 @@ export function getClientIp(request: Request): string {
   return request.headers.get('x-real-ip')?.trim() || 'unknown';
 }
 
-export function validateMcpBearerToken(request: Request):
-  | { ok: true; keyHash: string }
-  | { ok: false; status: number; code: string; message: string } {
-  const expectedKey = process.env.MCP_API_KEY?.trim();
-  if (!expectedKey) {
-    return {
-      ok: false,
-      status: 401,
-      code: 'MCP_API_KEY_NOT_CONFIGURED',
-      message: 'Autenticación no configurada en el servidor (falta MCP_API_KEY).',
-    };
+const MCP_SECRET_CACHE_TTL_MS = 20_000;
+
+export interface McpSecretDoc {
+  keyHash: string;
+  keyPrefix: string;
+  enabled: boolean;
+  createdAt: string;
+  rotatedAt: string;
+  createdBy: string;
+  updatedAt?: string;
+  updatedBy?: string;
+}
+
+let cachedMcpSecret: { data: McpSecretDoc | null; expiresAt: number } | null = null;
+
+export function generateMcpApiKey(): string {
+  return `cc_${crypto.randomBytes(24).toString('hex')}`;
+}
+
+export function hashMcpApiKey(rawKey: string): string {
+  return crypto.createHash('sha256').update(Buffer.from(rawKey, 'utf8')).digest('hex');
+}
+
+export function getMcpKeyPrefix(rawKey: string): string {
+  return rawKey.slice(0, 11);
+}
+
+export function invalidateMcpSecretCache(): void {
+  cachedMcpSecret = null;
+}
+
+export async function getMcpSecretDoc(bypassCache = false): Promise<McpSecretDoc | null> {
+  const now = Date.now();
+  if (!bypassCache && cachedMcpSecret && cachedMcpSecret.expiresAt > now) {
+    return cachedMcpSecret.data;
   }
 
+  const snap = await getDoc(doc(db, 'systemSecrets', 'mcp'));
+  const data = snap.exists() ? (snap.data() as McpSecretDoc) : null;
+  cachedMcpSecret = { data, expiresAt: now + MCP_SECRET_CACHE_TTL_MS };
+  return data;
+}
+
+export async function validateMcpBearerToken(request: Request): Promise<
+  | { ok: true; keyHash: string; source: 'env' | 'firestore' }
+  | { ok: false; status: number; code: string; message: string }
+> {
   const authHeader = request.headers.get('authorization') || '';
   const match = authHeader.match(/^Bearer\s+(.+)$/i);
   if (!match) {
@@ -88,17 +122,74 @@ export function validateMcpBearerToken(request: Request):
       ok: false,
       status: 401,
       code: 'UNAUTHORIZED',
-      message: 'Se requiere encabezado Authorization: Bearer <MCP_API_KEY>.',
+      message: 'Se requiere encabezado Authorization: Bearer <CLAVE_MCP>.',
     };
   }
 
   const provided = match[1].trim();
-  const a = Buffer.from(provided, 'utf8');
-  const b = Buffer.from(expectedKey, 'utf8');
-  const hashA = crypto.createHash('sha256').update(a).digest();
-  const hashB = crypto.createHash('sha256').update(b).digest();
+  const providedDigest = crypto.createHash('sha256').update(Buffer.from(provided, 'utf8')).digest();
 
-  if (a.length !== b.length || !crypto.timingSafeEqual(hashA, hashB)) {
+  const envKey = process.env.MCP_API_KEY?.trim();
+  if (envKey) {
+    const expectedDigest = crypto.createHash('sha256').update(Buffer.from(envKey, 'utf8')).digest();
+    if (!crypto.timingSafeEqual(providedDigest, expectedDigest)) {
+      return {
+        ok: false,
+        status: 401,
+        code: 'INVALID_API_KEY',
+        message: 'API key inválida.',
+      };
+    }
+    return {
+      ok: true,
+      keyHash: providedDigest.toString('hex').slice(0, 12),
+      source: 'env',
+    };
+  }
+
+  let secretDoc: McpSecretDoc | null = null;
+  try {
+    secretDoc = await getMcpSecretDoc();
+  } catch (err) {
+    console.error('Failed to read MCP secret from Firestore:', err);
+    return {
+      ok: false,
+      status: 503,
+      code: 'MCP_AUTH_UNAVAILABLE',
+      message: 'No se pudo validar la clave MCP en este momento.',
+    };
+  }
+
+  if (!secretDoc?.keyHash) {
+    return {
+      ok: false,
+      status: 401,
+      code: 'MCP_API_KEY_NOT_CONFIGURED',
+      message: 'Autenticación MCP no configurada. Genera una clave en Ajustes → Agente IA (MCP) o define MCP_API_KEY.',
+    };
+  }
+
+  if (!secretDoc.enabled) {
+    return {
+      ok: false,
+      status: 401,
+      code: 'MCP_DISABLED',
+      message: 'La integración MCP está desactivada en Ajustes.',
+    };
+  }
+
+  const storedHashHex = String(secretDoc.keyHash).trim().toLowerCase();
+  if (!/^[0-9a-f]{64}$/.test(storedHashHex)) {
+    return {
+      ok: false,
+      status: 401,
+      code: 'MCP_KEY_CORRUPTED',
+      message: 'La clave MCP almacenada no es válida. Genera una nueva desde Ajustes.',
+    };
+  }
+
+  const storedDigest = Buffer.from(storedHashHex, 'hex');
+  if (!crypto.timingSafeEqual(providedDigest, storedDigest)) {
     return {
       ok: false,
       status: 401,
@@ -109,7 +200,8 @@ export function validateMcpBearerToken(request: Request):
 
   return {
     ok: true,
-    keyHash: hashA.toString('hex').slice(0, 12),
+    keyHash: storedHashHex.slice(0, 12),
+    source: 'firestore',
   };
 }
 

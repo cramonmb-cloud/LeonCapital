@@ -33,7 +33,7 @@ function jsonError(status: number, code: string, message: string, extraHeaders?:
 }
 
 async function handleMcpRequest(request: Request): Promise<Response> {
-  const auth = validateMcpBearerToken(request);
+  const auth = await validateMcpBearerToken(request);
   if (!auth.ok) {
     return jsonError(auth.status, auth.code, auth.message, {
       'WWW-Authenticate': 'Bearer realm="credicontrol-mcp"',
@@ -76,7 +76,7 @@ export async function POST(request: Request): Promise<Response> {
 }
 
 export async function GET(request: Request): Promise<Response> {
-  const auth = validateMcpBearerToken(request);
+  const auth = await validateMcpBearerToken(request);
   if (!auth.ok) {
     return jsonError(auth.status, auth.code, auth.message, {
       'WWW-Authenticate': 'Bearer realm="credicontrol-mcp"',
@@ -86,7 +86,7 @@ export async function GET(request: Request): Promise<Response> {
 }
 
 export async function DELETE(request: Request): Promise<Response> {
-  const auth = validateMcpBearerToken(request);
+  const auth = await validateMcpBearerToken(request);
   if (!auth.ok) {
     return jsonError(auth.status, auth.code, auth.message, {
       'WWW-Authenticate': 'Bearer realm="credicontrol-mcp"',

@@ -6,6 +6,13 @@ import { revalidatePath, revalidateTag } from 'next/cache';
 import { CACHE_TAG_METADATA, CACHE_TAG_CLIENTS } from '@/lib/server-cache';
 import type { Plaza, Localidad, Promotora, AppUser, AppConfig, Loan, LoanPlan, Client, WalletTransaction, WhatsAppTemplates } from '@/lib/types';
 import { getCurrentLoanWeekNumber, parseLocalDate } from '@/lib/utils';
+import {
+    generateMcpApiKey,
+    getMcpKeyPrefix,
+    getMcpSecretDoc,
+    hashMcpApiKey,
+    invalidateMcpSecretCache,
+} from '@/lib/mcp/security';
 
 // Helper to handle Firestore dates consistently in server actions
 const parseFirestoreDate = (date: any): Date => parseLocalDate(date);
@@ -1069,5 +1076,152 @@ export async function mergeDuplicateClientsAction() {
     } catch (error: any) {
         console.error('Error merging duplicate clients:', error);
         return { success: false, message: `Error al unificar clientes duplicados: ${error.message}` };
+    }
+}
+
+// MCP API Key Management Actions (stored separately in systemSecrets/mcp; only SHA-256 hash is persisted)
+export interface McpKeyStatus {
+    configured: boolean;
+    enabled: boolean;
+    keyPrefix: string | null;
+    createdAt: string | null;
+    rotatedAt: string | null;
+    createdBy: string | null;
+    envOverrideActive: boolean;
+}
+
+export async function getMcpKeyStatusAction(): Promise<{
+    success: boolean;
+    status?: McpKeyStatus;
+    message?: string;
+}> {
+    try {
+        const envOverrideActive = Boolean(process.env.MCP_API_KEY?.trim());
+        const secretDoc = await getMcpSecretDoc(true);
+        return {
+            success: true,
+            status: {
+                configured: Boolean(secretDoc?.keyHash),
+                enabled: Boolean(secretDoc?.enabled),
+                keyPrefix: secretDoc?.keyPrefix || null,
+                createdAt: secretDoc?.createdAt || null,
+                rotatedAt: secretDoc?.rotatedAt || null,
+                createdBy: secretDoc?.createdBy || null,
+                envOverrideActive,
+            },
+        };
+    } catch (error: any) {
+        console.error('Error reading MCP key status:', error);
+        return {
+            success: false,
+            message: `Error al consultar estado MCP: ${error.message}`,
+        };
+    }
+}
+
+export async function generateMcpApiKeyAction(username?: string): Promise<{
+    success: boolean;
+    apiKey?: string;
+    status?: McpKeyStatus;
+    message: string;
+}> {
+    try {
+        const nowIso = new Date().toISOString();
+        const actor = (username || 'ADMIN').trim().toUpperCase();
+        const existing = await getMcpSecretDoc(true);
+
+        const apiKey = generateMcpApiKey();
+        const keyHash = hashMcpApiKey(apiKey);
+        const keyPrefix = getMcpKeyPrefix(apiKey);
+        const createdAt = existing?.createdAt || nowIso;
+
+        await setDoc(doc(db, 'systemSecrets', 'mcp'), {
+            keyHash,
+            keyPrefix,
+            enabled: true,
+            createdAt,
+            rotatedAt: nowIso,
+            createdBy: actor,
+            updatedAt: nowIso,
+            updatedBy: actor,
+        });
+
+        invalidateMcpSecretCache();
+        revalidatePath('/inicio/ajustes');
+
+        return {
+            success: true,
+            apiKey,
+            status: {
+                configured: true,
+                enabled: true,
+                keyPrefix,
+                createdAt,
+                rotatedAt: nowIso,
+                createdBy: actor,
+                envOverrideActive: Boolean(process.env.MCP_API_KEY?.trim()),
+            },
+            message: existing?.keyHash
+                ? 'Clave MCP rotada correctamente. La clave anterior dejó de funcionar.'
+                : 'Clave MCP generada correctamente.',
+        };
+    } catch (error: any) {
+        console.error('Error generating MCP key:', error);
+        return {
+            success: false,
+            message: `Error al generar la clave MCP: ${error.message}`,
+        };
+    }
+}
+
+export async function toggleMcpEnabledAction(enabled: boolean, username?: string): Promise<{
+    success: boolean;
+    status?: McpKeyStatus;
+    message: string;
+}> {
+    try {
+        const existing = await getMcpSecretDoc(true);
+        if (!existing?.keyHash) {
+            return {
+                success: false,
+                message: 'Primero debes generar una clave MCP antes de activar la integración.',
+            };
+        }
+
+        const nowIso = new Date().toISOString();
+        const actor = (username || 'ADMIN').trim().toUpperCase();
+
+        await setDoc(
+            doc(db, 'systemSecrets', 'mcp'),
+            {
+                enabled: Boolean(enabled),
+                updatedAt: nowIso,
+                updatedBy: actor,
+            },
+            { merge: true }
+        );
+
+        invalidateMcpSecretCache();
+        revalidatePath('/inicio/ajustes');
+
+        return {
+            success: true,
+            status: {
+                configured: true,
+                enabled: Boolean(enabled),
+                keyPrefix: existing.keyPrefix || null,
+                createdAt: existing.createdAt || null,
+                rotatedAt: existing.rotatedAt || null,
+                createdBy: existing.createdBy || null,
+                envOverrideActive: Boolean(process.env.MCP_API_KEY?.trim()),
+            },
+            message: enabled ? 'Integración MCP activada.' : 'Integración MCP desactivada.',
+        };
+    } catch (error: any) {
+        console.error('Error toggling MCP enabled state:', error);
+        return {
+            success: false,
+            message: `Error al actualizar el estado MCP: ${error.message}`,
+        };
     }
 }

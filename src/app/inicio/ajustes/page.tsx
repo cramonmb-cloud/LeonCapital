@@ -8,8 +8,9 @@ import { PlanManagement } from "@/components/plan-management";
 import { MigrationManagement } from "@/components/migration-management";
 import { SupervisorAppSync } from "@/components/supervisor-app-sync";
 import { MonitoreoManagement } from "@/components/monitoreo-management";
+import { McpSettingsCard } from "@/components/mcp-settings-card";
 import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
-import { Users, MapPin, Settings as SettingsIcon, Wrench, FileText, ArrowRightLeft, CloudDownload, Activity } from "lucide-react";
+import { Users, MapPin, Settings as SettingsIcon, Wrench, FileText, ArrowRightLeft, CloudDownload, Activity, Bot } from "lucide-react";
 import { useAuth } from "@/hooks/use-auth";
 import Loading from "../loading";
 import { useMemo, Fragment } from "react";
@@ -97,6 +98,12 @@ export default function SettingsPage() {
             });
         }
         if (permissions.monitoreo) {
+            tabs.push({
+                value: "mcp",
+                label: "Agente IA (MCP)",
+                icon: <Bot className="h-4 w-4" />,
+                className: "text-emerald-700 dark:text-emerald-400 data-[state=active]:text-white",
+            });
             tabs.push({
                 value: "monitoreo",
                 label: "Monitoreo",
@@ -212,6 +219,14 @@ export default function SettingsPage() {
                     <TabsContent value="system" className="mt-0 focus-visible:outline-none">
                         <div className="animate-in fade-in-50 duration-500">
                             <SettingsClientPage initialConfig={config} mode="system" />
+                        </div>
+                    </TabsContent>
+                )}
+
+                {permissions.monitoreo && (
+                    <TabsContent value="mcp" className="mt-0 focus-visible:outline-none">
+                        <div className="animate-in fade-in-50 duration-500">
+                            <McpSettingsCard />
                         </div>
                     </TabsContent>
                 )}
