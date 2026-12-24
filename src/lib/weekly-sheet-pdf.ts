@@ -2,7 +2,7 @@ import type jsPDF from 'jspdf';
 import type { UserOptions } from 'jspdf-autotable';
 import type { Client, Loan, LoanPlan } from '@/lib/types';
 import { loadJsPDF } from '@/lib/export-utils';
-import { getSaturdayOfWeek, parseEndorsement, parseLocalDate } from '@/lib/utils';
+import { getPaymentCollectionDate, getSaturdayOfWeek, parseEndorsement, parseLocalDate } from '@/lib/utils';
 
 export interface JsPDFWithAutoTable extends jsPDF {
   autoTable: (options: UserOptions) => jsPDF;
@@ -25,10 +25,90 @@ export interface PdfLogoData {
   aspectRatio: number;
 }
 
+function parsePngDimensions(buf: Buffer): { width: number; height: number } | null {
+  if (buf.length < 24) return null;
+  if (buf[0] !== 0x89 || buf[1] !== 0x50 || buf[2] !== 0x4e || buf[3] !== 0x47) return null;
+  const width = buf.readUInt32BE(16);
+  const height = buf.readUInt32BE(20);
+  return width > 0 && height > 0 ? { width, height } : null;
+}
+
+function parseJpegDimensions(buf: Buffer): { width: number; height: number } | null {
+  if (buf.length < 4 || buf[0] !== 0xff || buf[1] !== 0xd8) return null;
+  let offset = 2;
+  while (offset + 9 < buf.length) {
+    if (buf[offset] !== 0xff) {
+      offset += 1;
+      continue;
+    }
+    const marker = buf[offset + 1];
+    // SOF0..SOF3, SOF5..SOF7, SOF9..SOF11, SOF13..SOF15
+    if (
+      (marker >= 0xc0 && marker <= 0xc3) ||
+      (marker >= 0xc5 && marker <= 0xc7) ||
+      (marker >= 0xc9 && marker <= 0xcb) ||
+      (marker >= 0xcd && marker <= 0xcf)
+    ) {
+      const height = buf.readUInt16BE(offset + 5);
+      const width = buf.readUInt16BE(offset + 7);
+      return width > 0 && height > 0 ? { width, height } : null;
+    }
+    if (marker === 0xd8 || marker === 0xd9 || (marker >= 0xd0 && marker <= 0xd7)) {
+      offset += 2;
+      continue;
+    }
+    const segLen = buf.readUInt16BE(offset + 2);
+    if (segLen < 2) return null;
+    offset += 2 + segLen;
+  }
+  return null;
+}
+
+async function loadPdfLogoDataNode(trimmed: string): Promise<PdfLogoData | null> {
+  try {
+    let format: 'PNG' | 'JPEG' | null = null;
+    let buf: Buffer | null = null;
+    let dataUrl = trimmed;
+
+    const pngDataMatch = trimmed.match(/^data:image\/png;base64,(.+)$/i);
+    const jpegDataMatch = trimmed.match(/^data:image\/jpe?g;base64,(.+)$/i);
+
+    if (pngDataMatch) {
+      format = 'PNG';
+      buf = Buffer.from(pngDataMatch[1], 'base64');
+    } else if (jpegDataMatch) {
+      format = 'JPEG';
+      buf = Buffer.from(jpegDataMatch[1], 'base64');
+    } else if (/^https?:\/\//i.test(trimmed)) {
+      const res = await fetch(trimmed, { signal: AbortSignal.timeout(5000) });
+      if (!res.ok) return null;
+      const ab = await res.arrayBuffer();
+      buf = Buffer.from(ab);
+      if (buf.length >= 4 && buf[0] === 0x89 && buf[1] === 0x50 && buf[2] === 0x4e && buf[3] === 0x47) {
+        format = 'PNG';
+        dataUrl = `data:image/png;base64,${buf.toString('base64')}`;
+      } else if (buf.length >= 2 && buf[0] === 0xff && buf[1] === 0xd8) {
+        format = 'JPEG';
+        dataUrl = `data:image/jpeg;base64,${buf.toString('base64')}`;
+      }
+    }
+
+    if (!format || !buf) return null;
+    const dims = format === 'PNG' ? parsePngDimensions(buf) : parseJpegDimensions(buf);
+    const aspectRatio = dims ? dims.width / dims.height : 1;
+    return { dataUrl, format, aspectRatio };
+  } catch {
+    return null;
+  }
+}
+
 export async function loadPdfLogoData(logoUrl?: string): Promise<PdfLogoData | null> {
-  if (!logoUrl || typeof window === 'undefined') return null;
+  if (!logoUrl) return null;
   const trimmed = logoUrl.trim();
   if (!trimmed) return null;
+  if (typeof window === 'undefined') {
+    return loadPdfLogoDataNode(trimmed);
+  }
 
   return new Promise((resolve) => {
     const img = new Image();
@@ -655,6 +735,579 @@ export async function buildWeeklySheetDesign2Doc(
     doc.setTextColor(0, 0, 0);
     doc.text(footerLabel, margin, footerTextY);
   }
+
+  return doc;
+}
+
+export interface WeeklySheetDesign1Params {
+  loans: Loan[];
+  loanPlans: LoanPlan[];
+  selectedWeek: string;
+  activePlazaWeekDate: Date;
+  plazaName: string;
+  localidadName: string;
+  promotoraName: string;
+  showLogo?: boolean;
+  logoUrl?: string;
+  totalAmount: number;
+  latestVencimientoDate: Date;
+  loansWithPenalty: Record<string, boolean>;
+  getClient: (clientId: string) => Client | undefined;
+  getWeeklyPaymentAmount: (loan: Loan) => number;
+  getWeekPaymentStatus: (loan: Loan, weekNumber: number, currentLoanWeek: number) => WeekStatusResult;
+  getCurrentLoanWeekNumberForLoan: (loan: Loan) => number;
+  isLoanHighlighted?: (loan: Loan) => boolean;
+}
+
+function formatCurrencyMXN(amount: number): string {
+  return new Intl.NumberFormat('es-MX', {
+    style: 'currency',
+    currency: 'MXN',
+  }).format(amount);
+}
+
+function formatCurrencySimpleMXN(amount: number): string {
+  return new Intl.NumberFormat('es-MX', {
+    style: 'currency',
+    currency: 'MXN',
+    minimumFractionDigits: 0,
+    maximumFractionDigits: 0,
+  }).format(amount);
+}
+
+function formatCurrencySimplePDFVal(amount: number): string {
+  return new Intl.NumberFormat('es-MX', {
+    style: 'decimal',
+    minimumFractionDigits: 0,
+    maximumFractionDigits: 0,
+  }).format(amount);
+}
+
+function formatDateDMY2(dateString: string): string {
+  const date = parseLocalDate(dateString);
+  return date.toLocaleDateString('es-MX', { day: '2-digit', month: '2-digit', year: '2-digit' });
+}
+
+/**
+ * Shared week payment status calculation matching LoansClientPage (used by MCP PDF generator).
+ */
+export function computeWeekPaymentStatus(params: {
+  loan: Loan;
+  loanPlans: LoanPlan[];
+  loansWithPenalty: Record<string, boolean>;
+  weeklyPaymentAmount: number;
+  activePlazaWeekDate: Date;
+  weekNumber: number;
+  currentLoanWeek: number;
+}): WeekStatusResult {
+  const { loan, loanPlans, loansWithPenalty, weeklyPaymentAmount, activePlazaWeekDate, weekNumber, currentLoanWeek } = params;
+  const loanPlan = loanPlans.find((p) => p.id === loan.loanPlanId);
+  if (!loanPlan) return { status: 'pending', date: new Date(), amountPaid: 0, isAssumedPaid: false };
+
+  const loanStartDate = parseLocalDate(loan.startDate);
+  const weekDate = new Date(loanStartDate);
+  weekDate.setDate(weekDate.getDate() + weekNumber * 7);
+  const targetWeekSat = getSaturdayOfWeek(weekDate).getTime();
+
+  const hasPenalty = loansWithPenalty[loan.id] || false;
+  const termInWeeks = loanPlan.termInWeeks + (hasPenalty ? 1 : 0);
+
+  const paymentForWeek = loan.payments?.find((p) => p.weekNumber === weekNumber);
+
+  if (paymentForWeek && paymentForWeek.isReverted) {
+    return { status: 'pending', date: weekDate, amountPaid: 0, isAssumedPaid: false, isRecovered: false };
+  }
+
+  if (paymentForWeek) {
+    const totalPaidForWeek = paymentForWeek.amount;
+    const pCollectionDate = getPaymentCollectionDate(paymentForWeek);
+    const regTime = pCollectionDate ? getSaturdayOfWeek(pCollectionDate).getTime() : targetWeekSat;
+    const isAdvance = Boolean(
+      paymentForWeek.isAdvance ||
+      paymentForWeek.paymentType === 'adelanto_entrante' ||
+      regTime < targetWeekSat ||
+      (weekNumber > currentLoanWeek && totalPaidForWeek > 0)
+    );
+    const isAccumulated = paymentForWeek.isAccumulated || false;
+    const isAssumed = paymentForWeek.paymentType === 'assumed';
+
+    if (isAssumed) {
+      return {
+        status: 'paid',
+        date: weekDate,
+        amountPaid: totalPaidForWeek > 0 ? totalPaidForWeek : weeklyPaymentAmount,
+        isAssumedPaid: true,
+        isRecovered: false,
+        isAdvance: false,
+        isAccumulated,
+      };
+    }
+
+    if (totalPaidForWeek >= weeklyPaymentAmount) {
+      return {
+        status: 'paid',
+        date: weekDate,
+        amountPaid: totalPaidForWeek,
+        isAssumedPaid: false,
+        isRecovered: paymentForWeek.isRecovered,
+        isAdvance,
+        isAccumulated,
+      };
+    } else if (totalPaidForWeek > 0) {
+      return {
+        status: 'partial',
+        date: weekDate,
+        amountPaid: totalPaidForWeek,
+        isAssumedPaid: false,
+        isRecovered: paymentForWeek.isRecovered,
+        isAdvance,
+        isAccumulated,
+      };
+    } else {
+      return {
+        status: 'missed',
+        date: weekDate,
+        amountPaid: 0,
+        isAssumedPaid: false,
+        isRecovered: paymentForWeek.isRecovered,
+        isAdvance,
+        isAccumulated,
+      };
+    }
+  }
+
+  if ((loan.status === 'Paid Off' || loan.status === 'Pagado desde CV') && weekNumber <= termInWeeks) {
+    const existingPayment = loan.payments?.find((p) => p.weekNumber === weekNumber);
+    const pCollectionDate = getPaymentCollectionDate(existingPayment);
+    const regTime = pCollectionDate ? getSaturdayOfWeek(pCollectionDate).getTime() : targetWeekSat;
+    const isAdvance = existingPayment
+      ? Boolean(
+          existingPayment.isAdvance ||
+          existingPayment.paymentType === 'adelanto_entrante' ||
+          regTime < targetWeekSat ||
+          weekNumber > currentLoanWeek
+        )
+      : weekNumber > currentLoanWeek;
+    return {
+      status: 'paid',
+      date: weekDate,
+      amountPaid: existingPayment?.amount ?? weeklyPaymentAmount,
+      isAssumedPaid: false,
+      isRecovered: existingPayment?.isRecovered ?? false,
+      isAdvance,
+      isAccumulated: true,
+    };
+  }
+
+  const isFuture = activePlazaWeekDate < weekDate;
+  if (isFuture) {
+    return { status: 'pending', date: weekDate, amountPaid: 0, isAssumedPaid: false };
+  }
+
+  if (weekNumber < currentLoanWeek) {
+    return { status: 'paid', date: weekDate, amountPaid: 0, isAssumedPaid: true };
+  }
+
+  return { status: 'pending', date: weekDate, amountPaid: 0, isAssumedPaid: false };
+}
+
+/**
+ * Generates Diseño 1 of the weekly sale/collection sheet (Letter Landscape).
+ * Reused verbatim by LoansClientPage and the MCP hoja_venta_pdf tool.
+ */
+export async function buildWeeklySheetDesign1Doc(
+  params: WeeklySheetDesign1Params
+): Promise<JsPDFWithAutoTable> {
+  const {
+    loans: filteredLoans,
+    loanPlans,
+    selectedWeek,
+    plazaName,
+    localidadName,
+    promotoraName,
+    showLogo = false,
+    logoUrl = '',
+    totalAmount,
+    latestVencimientoDate,
+    loansWithPenalty,
+    getClient,
+    getWeeklyPaymentAmount,
+    getWeekPaymentStatus,
+    getCurrentLoanWeekNumberForLoan,
+    isLoanHighlighted = () => false,
+  } = params;
+
+  const groupStartDate = parseLocalDate(selectedWeek);
+  const JsPDFCtor = await loadJsPDF();
+  const doc = new JsPDFCtor({ orientation: 'landscape', unit: 'pt', format: 'letter' }) as JsPDFWithAutoTable;
+  const pageWidth = doc.internal.pageSize.getWidth();
+  const topMargin = 60;
+  const margin = 30;
+  const maxWeeksToShow = 15;
+
+  const pdfLogoData = showLogo && logoUrl ? await loadPdfLogoData(logoUrl) : null;
+  if (pdfLogoData) {
+    const bandTopY = 44;
+    const bandBottomY = 102;
+    const logoBoxW = 148;
+    const div1X = margin + logoBoxW + 12;
+    const div2X = 520;
+
+    drawPdfLogoFit(doc, pdfLogoData, margin, bandTopY + 3, logoBoxW, bandBottomY - bandTopY - 6, 'left');
+
+    doc.setDrawColor(203, 213, 225);
+    doc.setLineWidth(0.6);
+    doc.line(div1X, bandTopY + 2, div1X, bandBottomY - 2);
+    doc.line(div2X, bandTopY + 2, div2X, bandBottomY - 2);
+
+    const leftLabelX = div1X + 14;
+    const leftValueX = leftLabelX + 60;
+    const leftValMaxW = div2X - leftValueX - 10;
+    const lRowY = [56, 69.5, 83, 96.5];
+
+    doc.setFontSize(7.5);
+    doc.setFont('helvetica', 'bold');
+    doc.setTextColor(71, 85, 105);
+    doc.text('FECHA', leftLabelX, lRowY[0]);
+    doc.text('PROMOTORA', leftLabelX, lRowY[1]);
+    doc.text('LOCALIDAD', leftLabelX, lRowY[2]);
+    doc.text('PLAZA', leftLabelX, lRowY[3]);
+
+    doc.setFontSize(8.2);
+    doc.setFont('helvetica', 'normal');
+    doc.setTextColor(0, 0, 0);
+    doc.text(formatDateDMY2(groupStartDate.toISOString()), leftValueX, lRowY[0], { maxWidth: leftValMaxW });
+    doc.setFont('helvetica', 'bold');
+    doc.text(promotoraName.toUpperCase(), leftValueX, lRowY[1], { maxWidth: leftValMaxW });
+    doc.setFont('helvetica', 'normal');
+    doc.text(localidadName.toUpperCase(), leftValueX, lRowY[2], { maxWidth: leftValMaxW });
+    doc.text(plazaName.toUpperCase(), leftValueX, lRowY[3], { maxWidth: leftValMaxW });
+
+    const rightLabelX = div2X + 14;
+    const rightValueX = rightLabelX + 54;
+    const rightValMaxW = pageWidth - margin - rightValueX;
+    const rRowY = [60, 74.5, 89];
+
+    doc.setFontSize(7.5);
+    doc.setFont('helvetica', 'bold');
+    doc.setTextColor(71, 85, 105);
+    doc.text('VENCE', rightLabelX, rRowY[0]);
+    doc.text('PLAZA', rightLabelX, rRowY[1]);
+    doc.text('CANTIDAD', rightLabelX, rRowY[2]);
+
+    doc.setFontSize(8.2);
+    doc.setFont('helvetica', 'normal');
+    doc.setTextColor(0, 0, 0);
+    doc.text(
+      latestVencimientoDate > new Date(0) ? formatDateDMY2(latestVencimientoDate.toISOString()) : 'N/A',
+      rightValueX,
+      rRowY[0],
+      { maxWidth: rightValMaxW }
+    );
+    doc.text(plazaName.toUpperCase(), rightValueX, rRowY[1], { maxWidth: rightValMaxW });
+    doc.setFont('helvetica', 'bold');
+    doc.setFontSize(9.5);
+    doc.text(formatCurrencyMXN(totalAmount), rightValueX, rRowY[2], { maxWidth: rightValMaxW });
+
+    doc.setDrawColor(0, 0, 0);
+    doc.setLineWidth(0.9);
+    doc.line(margin, bandBottomY + 6, pageWidth - margin, bandBottomY + 6);
+    doc.setLineWidth(0.5);
+  } else {
+    doc.setFontSize(8);
+    doc.setFont('helvetica', 'bold');
+    doc.text('Fecha', margin, topMargin + 10);
+    doc.text('Promotora', margin, topMargin + 22);
+    doc.text('Localidad', margin, topMargin + 34);
+    doc.text('Plaza', margin, topMargin + 46);
+
+    doc.setFont('helvetica', 'normal');
+    doc.text(formatDateDMY2(groupStartDate.toISOString()), margin + 50, topMargin + 10);
+    doc.text(promotoraName.toUpperCase(), margin + 50, topMargin + 22);
+    doc.text(localidadName.toUpperCase(), margin + 50, topMargin + 34);
+    doc.text(plazaName.toUpperCase(), margin + 50, topMargin + 46);
+
+    const rightColumnX = pageWidth - margin - 100;
+    doc.setFont('helvetica', 'bold');
+    doc.text('Vence', rightColumnX, topMargin + 10);
+    doc.text('Plaza', rightColumnX, topMargin + 22);
+    doc.text('Cantidad', rightColumnX, topMargin + 34);
+
+    doc.setFont('helvetica', 'normal');
+    doc.text(
+      latestVencimientoDate > new Date(0) ? formatDateDMY2(latestVencimientoDate.toISOString()) : 'N/A',
+      rightColumnX + 50,
+      topMargin + 10
+    );
+    doc.text(plazaName.toUpperCase(), rightColumnX + 50, topMargin + 22);
+    doc.text(formatCurrencyMXN(totalAmount), rightColumnX + 50, topMargin + 34);
+  }
+
+  const weekDatesHeader = Array.from({ length: maxWeeksToShow }).map((_, i) => {
+    const weekNumber = i + 1;
+    const satStart = getSaturdayOfWeek(new Date(selectedWeek));
+    const firstPaymentSaturday = new Date(satStart);
+    firstPaymentSaturday.setUTCDate(satStart.getUTCDate() + 7);
+    const headerDate = new Date(firstPaymentSaturday);
+    headerDate.setUTCDate(firstPaymentSaturday.getUTCDate() + (weekNumber - 1) * 7);
+
+    const day = String(headerDate.getUTCDate()).padStart(2, '0');
+    const month = String(headerDate.getUTCMonth() + 1).padStart(2, '0');
+    const year = headerDate.getUTCFullYear().toString().slice(-2);
+
+    return `${day}\n${month}\n${year}`;
+  });
+
+  const tableHeaders: any[] = [
+    [
+      { content: '', colSpan: 3, styles: { fillColor: [220, 220, 220] } },
+      ...Array.from({ length: maxWeeksToShow }).map((_, i) => ({
+        content: `S${i + 1}`,
+        styles: { halign: 'center', valign: 'middle', fontSize: 9, minCellHeight: 20 },
+      })),
+      { content: '', colSpan: 1, styles: { fillColor: [220, 220, 220] } },
+    ],
+    [
+      { content: 'CLIENTE', styles: { valign: 'middle', halign: 'center', fontSize: 8 } },
+      { content: 'P\nR\nE\nS\nT\n.', styles: { valign: 'middle', halign: 'center', fontSize: 7, fontStyle: 'bold' } },
+      { content: 'A\nB\nO\nN\nA', styles: { valign: 'middle', halign: 'center', fontSize: 7, fontStyle: 'bold' } },
+      ...weekDatesHeader.map((dateStr) => ({
+        content: dateStr,
+        styles: { minCellHeight: 50, halign: 'center', valign: 'middle', fontSize: 7, textColor: [0, 0, 0] },
+      })),
+      { content: 'AVAL', styles: { valign: 'middle', halign: 'center', fontSize: 8 } },
+    ],
+  ];
+
+  const tableData = filteredLoans.map((loan) => {
+    const client = getClient(loan.clientId);
+    let clientText = '';
+    if (client) {
+      const guaranteeStr = client.guarantee ? `\nGARANTÍA: ${client.guarantee.toUpperCase()}` : '';
+      clientText = `${client.name.toUpperCase()}\n${client.street || ''}, ${client.neighborhood || ''}\n${client.phone || ''}${guaranteeStr}`;
+    }
+
+    let avalText = '';
+    if (client?.endorsement) {
+      const match = client.endorsement.match(/(.*) \((.*)\)/);
+      if (match) {
+        avalText = `${match[1].toUpperCase()}\n${match[2]}`;
+      } else {
+        avalText = client.endorsement.toUpperCase();
+      }
+    }
+
+    return [
+      clientText,
+      { content: formatCurrencySimpleMXN(loan.amount), styles: { fontSize: 6.5, textColor: [0, 0, 0] } },
+      { content: formatCurrencySimpleMXN(getWeeklyPaymentAmount(loan)), styles: { fontSize: 6.5, fontStyle: 'bold', textColor: [0, 0, 0] } },
+      ...Array(maxWeeksToShow).fill(''),
+      avalText,
+    ];
+  });
+
+  const weeklyFailuresPDF = Array.from({ length: maxWeeksToShow }).map((_, i) => {
+    const weekNumber = i + 1;
+    return filteredLoans.reduce((total, loan) => {
+      const weeklyPayment = getWeeklyPaymentAmount(loan);
+      const paymentForWeek = loan.payments.find((p) => p.weekNumber === weekNumber);
+      if (paymentForWeek && !paymentForWeek.isReverted && paymentForWeek.amount < weeklyPayment) {
+        return total + (weeklyPayment - paymentForWeek.amount);
+      }
+      return total;
+    }, 0);
+  });
+
+  const weeklyCollectedPDF = Array.from({ length: maxWeeksToShow }).map((_, i) => {
+    const weekNumber = i + 1;
+    return filteredLoans.reduce((total, loan) => {
+      const currentLoanWeek = getCurrentLoanWeekNumberForLoan(loan);
+      const weekStatus = getWeekPaymentStatus(loan, weekNumber, currentLoanWeek);
+      const weeklyPayment = getWeeklyPaymentAmount(loan);
+
+      if (weekStatus.status === 'paid' || weekStatus.status === 'partial') {
+        if (!weekStatus.isAssumedPaid) {
+          return total + weekStatus.amountPaid;
+        }
+      }
+      if (weekStatus.isAssumedPaid) {
+        return total + weeklyPayment;
+      }
+      return total;
+    }, 0);
+  });
+
+  const totalAbonos = filteredLoans.reduce((sum, loan) => sum + getWeeklyPaymentAmount(loan), 0);
+
+  const footerRow1: any[] = [
+    { content: `TOT. CLIENTES: ${filteredLoans.length}`, styles: { fontStyle: 'bold' as const, halign: 'right' } },
+    { content: '', styles: {} },
+    { content: `TOTALES: ${formatCurrencySimpleMXN(totalAbonos)}`, styles: { fontStyle: 'bold' as const, halign: 'right' } },
+  ];
+  const footerRow2: any[] = [{ content: 'FALLA', colSpan: 3, styles: { halign: 'right', fontStyle: 'bold' as const, fillColor: '#e0e0e0' } }];
+  const footerRow3: any[] = [{ content: 'COBRADO', colSpan: 3, styles: { halign: 'right', fontStyle: 'bold' as const } }];
+
+  Array.from({ length: maxWeeksToShow }).forEach((_, i) => {
+    const weeklyTotal = filteredLoans.reduce((total, loan) => {
+      const loanPlan = loanPlans.find((p) => p.id === loan.loanPlanId);
+      if (loanPlan && i + 1 <= loanPlan.termInWeeks + (loansWithPenalty[loan.id] ? 1 : 0)) {
+        return total + getWeeklyPaymentAmount(loan);
+      }
+      return total;
+    }, 0);
+    footerRow1.push({
+      content: weeklyTotal > 0 ? formatCurrencySimpleMXN(weeklyTotal) : '',
+      styles: {
+        fontStyle: 'bold' as const,
+        halign: 'center',
+        fontSize: 5.8,
+        cellPadding: { top: 4, right: 1, bottom: 4, left: 1 },
+      },
+    });
+    footerRow2.push({
+      content: weeklyFailuresPDF[i] > 0 ? formatCurrencySimplePDFVal(weeklyFailuresPDF[i]) : '',
+      styles: {
+        fontStyle: 'bold' as const,
+        halign: 'center',
+        fillColor: '#e0e0e0',
+        fontSize: 5.8,
+        cellPadding: { top: 4, right: 1, bottom: 4, left: 1 },
+      },
+    });
+    footerRow3.push({
+      content: weeklyCollectedPDF[i] > 0 ? formatCurrencySimplePDFVal(weeklyCollectedPDF[i]) : '',
+      styles: {
+        fontStyle: 'bold' as const,
+        halign: 'center',
+        fontSize: 5.8,
+        cellPadding: { top: 4, right: 1, bottom: 4, left: 1 },
+      },
+    });
+  });
+  footerRow1.push({ content: '', styles: { fontStyle: 'bold' as const, halign: 'right' } });
+  footerRow2.push({ content: '', colSpan: 1 });
+  footerRow3.push({ content: '', colSpan: 1 });
+
+  const footerRows = [footerRow1, footerRow2, footerRow3];
+
+  const clientColWidth = 142;
+  const prestamoColWidth = 32;
+  const abonaColWidth = 28;
+  const avalColWidth = 143;
+  const availableWidth = pageWidth - margin * 2 - clientColWidth - prestamoColWidth - abonaColWidth - avalColWidth;
+  const weekColumnWidth = availableWidth / maxWeeksToShow;
+
+  doc.autoTable({
+    startY: topMargin + 60,
+    head: tableHeaders,
+    body: tableData,
+    foot: footerRows,
+    theme: 'grid',
+    margin: { left: margin, right: margin },
+    styles: {
+      lineWidth: 0.5,
+      lineColor: [0, 0, 0],
+      fontSize: 6.5,
+      cellPadding: { top: 4, right: 4, bottom: 4, left: 4 },
+      valign: 'middle',
+    },
+    headStyles: {
+      fillColor: [220, 220, 220],
+      textColor: [0, 0, 0],
+      fontStyle: 'bold',
+      halign: 'center',
+      valign: 'middle',
+    },
+    footStyles: {
+      fillColor: [220, 220, 220],
+      textColor: [0, 0, 0],
+      fontStyle: 'bold',
+      valign: 'middle',
+      fontSize: 6.5,
+    },
+    columnStyles: {
+      0: { cellWidth: clientColWidth, fontSize: 6.5 },
+      1: { cellWidth: prestamoColWidth, halign: 'right', fontSize: 6.5 },
+      2: { cellWidth: abonaColWidth, fontSize: 8, halign: 'center' },
+      ...Object.fromEntries(
+        Array.from({ length: maxWeeksToShow }).map((_, i) => [
+          i + 3,
+          { cellWidth: weekColumnWidth, halign: 'center', fontSize: 5.5, noWrap: true, cellPadding: { top: 4, right: 1, bottom: 4, left: 1 } },
+        ])
+      ),
+      [maxWeeksToShow + 3]: { cellWidth: avalColWidth, fontSize: 6.5 },
+    },
+    didParseCell: (data) => {
+      if (data.row.section === 'body') {
+        const loan = filteredLoans[data.row.index];
+        if (loan && isLoanHighlighted(loan)) {
+          data.cell.styles.fillColor = [254, 243, 199];
+        }
+      }
+    },
+    didDrawCell: (data) => {
+      const loan = filteredLoans[data.row.index];
+      if (!loan || data.row.section !== 'body') return;
+
+      const currentWeekForLoan = getCurrentLoanWeekNumberForLoan(loan);
+
+      if (data.column.index >= 3 && data.column.index < 3 + maxWeeksToShow) {
+        const loanPlan = loanPlans.find((p) => p.id === loan.loanPlanId);
+        const weekNumber = data.column.index - 2;
+        const hasPenalty = loansWithPenalty[loan.id] || false;
+        const termInWeeks = loanPlan ? loanPlan.termInWeeks + (hasPenalty ? 1 : 0) : 0;
+
+        if (!loanPlan || weekNumber > termInWeeks) return;
+
+        const weeklyPayment = getWeeklyPaymentAmount(loan);
+        const status = getWeekPaymentStatus(loan, weekNumber, currentWeekForLoan);
+
+        let text = '';
+        let subtext = '';
+        if (status.isAdvance) {
+          text = 'Adelanto';
+          subtext = formatCurrencySimplePDFVal(status.amountPaid);
+          doc.setFillColor(224, 242, 254);
+          doc.rect(data.cell.x, data.cell.y, data.cell.width, data.cell.height, 'F');
+        } else if (status.status === 'paid' && !status.isAssumedPaid) {
+          text = status.isRecovered ? 'Recuperado' : 'Abono';
+          subtext = formatCurrencySimplePDFVal(status.amountPaid);
+          if (status.isRecovered) {
+            doc.setFillColor(243, 232, 255);
+            doc.rect(data.cell.x, data.cell.y, data.cell.width, data.cell.height, 'F');
+          }
+        } else if (status.status === 'paid' && status.isAssumedPaid) {
+          text = 'Abono';
+          subtext = formatCurrencySimplePDFVal(weeklyPayment);
+        } else if (status.status === 'partial' || status.status === 'missed') {
+          const fallo = weeklyPayment - status.amountPaid;
+          if (fallo > 0) {
+            text = status.isRecovered ? 'Recup. Parcial' : 'Falla';
+            subtext = formatCurrencySimplePDFVal(fallo);
+            if (status.isRecovered) {
+              doc.setFillColor(243, 232, 255);
+              doc.rect(data.cell.x, data.cell.y, data.cell.width, data.cell.height, 'F');
+            } else {
+              doc.setFillColor(224, 224, 224);
+              doc.rect(data.cell.x, data.cell.y, data.cell.width, data.cell.height, 'F');
+            }
+          }
+        }
+
+        if (text) {
+          const centerX = data.cell.x + data.cell.width / 2;
+          const centerY = data.cell.y + data.cell.height / 2;
+          doc.setFontSize(5);
+          doc.setTextColor(0, 0, 0);
+          doc.text(text, centerX, centerY - 2, { align: 'center' });
+          if (subtext) {
+            doc.setFontSize(6);
+            doc.text(subtext, centerX, centerY + 5, { align: 'center' });
+          }
+        }
+      }
+    },
+  });
 
   return doc;
 }
