@@ -27,7 +27,7 @@ interface RemoveExtraWeekDialogProps {
   onSuccess?: () => void;
 }
 
-const AUTH_PASSWORD = "Lacrimosa_12";
+const AUTH_PASSWORD = "0120";
 
 export function RemoveExtraWeekDialog({
   isOpen,

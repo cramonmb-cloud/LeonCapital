@@ -176,7 +176,7 @@ export async function accumulateAllSystemPaymentsAction(userId?: string, onlyPri
 
         if (paymentsAccumulatedCount > 0) {
             const walletRef = doc(db, 'wallet', 'main');
-            batch.update(walletRef, { balance: increment(totalAccumulatedAmount) });
+            batch.set(walletRef, { balance: increment(totalAccumulatedAmount) }, { merge: true });
             await batch.commit();
         }
 
@@ -611,7 +611,7 @@ export async function revertExtraWeekPaymentsAction() {
 
         if (totalToRevert > 0) {
             const walletRef = doc(db, 'wallet', 'main');
-            batch.update(walletRef, { balance: increment(-totalToRevert) });
+            batch.set(walletRef, { balance: increment(-totalToRevert) }, { merge: true });
             
             // Auditoría: Registrar la salida de dinero
             const auditTxRef = doc(collection(db, 'walletTransactions'));

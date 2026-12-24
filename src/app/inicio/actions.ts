@@ -267,7 +267,7 @@ export async function deleteLoanAction(
 
             if (totalPaid > 0) {
                 const walletRef = doc(db, 'wallet', 'main');
-                transaction.update(walletRef, { balance: increment(-totalPaid) });
+                transaction.set(walletRef, { balance: increment(-totalPaid) }, { merge: true });
             }
 
             if (authorizedBy?.code) {
@@ -614,7 +614,7 @@ export async function registerPaymentAction(loanId: string, paymentStartDate: Da
                     userId: userId || null,
                 });
                 
-                transaction.update(walletRef, { balance: increment(walletAdjustment) });
+                transaction.set(walletRef, { balance: increment(walletAdjustment) }, { merge: true });
             }
 
             // REGLA DINÁMICA DE CARTERA VENCIDA Y PENALIZACIÓN
@@ -867,7 +867,7 @@ export async function manualAdjustPaymentAction(
                     userId: userId || null,
                 });
                 
-                transaction.update(walletRef, { balance: increment(walletAdjustment) });
+                transaction.set(walletRef, { balance: increment(walletAdjustment) }, { merge: true });
             }
 
             const baseTerm = loanPlan.termInWeeks;
@@ -929,7 +929,7 @@ export async function manualAdjustPaymentAction(
     }
 }
 
-const AUTH_PASSWORD = "Lacrimosa_12";
+const AUTH_PASSWORD = "0120";
 
 /**
  * Elimina la semana extra de penalización a un préstamo,
@@ -1507,7 +1507,7 @@ export async function payOffLoanAction(loanId: string, userId?: string) {
                 clientId: loan.clientId,
                 userId: userId || null,
             });
-            transaction.update(walletRef, { balance: increment(settlementAmount) });
+            transaction.set(walletRef, { balance: increment(settlementAmount) }, { merge: true });
 
             transaction.update(loanRef, cleanFirestoreData({
                 payments: newPayments,
@@ -1892,7 +1892,7 @@ export async function accumulateAssumedPaymentsAction(
                 });
 
                 if (chunkAccumulated > 0) {
-                    transaction.update(walletRef, { balance: increment(chunkAccumulated) });
+                    transaction.set(walletRef, { balance: increment(chunkAccumulated) }, { merge: true });
                 }
 
                 totalAccumulated += chunkAccumulated;
@@ -1983,7 +1983,7 @@ export async function revertPaymentsForWeekAction(loanIds: string[], weekNumber:
                     userId: userId || null
                 });
                 
-                transaction.update(walletRef, { balance: increment(-totalToSubtract) });
+                transaction.set(walletRef, { balance: increment(-totalToSubtract) }, { merge: true });
             }
         });
 
