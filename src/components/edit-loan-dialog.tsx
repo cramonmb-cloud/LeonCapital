@@ -42,6 +42,7 @@ import {
   SelectValue,
 } from '@/components/ui/select';
 import { Badge } from '@/components/ui/badge';
+import { Switch } from '@/components/ui/switch';
 import type { Loan, LoanPlan, Plaza, Localidad, Promotora } from '@/lib/types';
 import { 
   Loader2, 
@@ -57,7 +58,7 @@ import {
   Ban
 } from 'lucide-react';
 import { useToast } from '@/hooks/use-toast';
-import { updateLoanAction, deleteLoanAction } from '@/app/inicio/actions';
+import { updateLoanAction, deleteLoanAction, updateLoanCondonationVisibilityAction } from '@/app/inicio/actions';
 import { useAuth } from '@/hooks/use-auth';
 import { useRealtimeData } from '@/hooks/use-realtime-data';
 import { cn, getExtraWeekThreshold, getSaturdayOfWeek } from '@/lib/utils';
@@ -100,6 +101,8 @@ export function EditLoanDialog({
   const [isDeleting, setIsDeleting] = useState(false);
   const [deleteAuthCode, setDeleteAuthCode] = useState('');
   const [isCondonarOpen, setIsCondonarOpen] = useState(false);
+  const [hideFromSheetsState, setHideFromSheetsState] = useState(false);
+  const [isUpdatingVisibility, setIsUpdatingVisibility] = useState(false);
   const { toast } = useToast();
   const { appUser } = useAuth();
   const { data: realtimeData } = useRealtimeData(undefined, { enabledCollections: ['personal', 'config'] });
@@ -136,6 +139,7 @@ export function EditLoanDialog({
         status: loan.status,
       });
       setDeleteAuthCode('');
+      setHideFromSheetsState(Boolean(loan.condonedHideFromSheets));
     }
   }, [loan, isOpen, form, promotoras, localidades, plazas]);
 
@@ -535,28 +539,63 @@ export function EditLoanDialog({
 
             {/* INFO O ACCIÓN DE CONDONACIÓN */}
             {isCondonado ? (
-              <div className="rounded-xl border border-slate-300 dark:border-slate-700 bg-slate-50 dark:bg-slate-900/50 p-3.5 space-y-1 text-xs">
-                <h4 className="font-black uppercase text-slate-800 dark:text-slate-100 flex items-center gap-1.5">
-                  <Ban className="h-3.5 w-3.5" />
-                  Préstamo Condonado — Sin Adeudo ($0.00)
-                </h4>
-                <p className="text-slate-700 dark:text-slate-300">
-                  <strong>Motivo:</strong> {loan.condonedReason || 'No especificado'}
-                  {loan.condonedAmount !== undefined && (
-                    <> • <strong>Saldo condonado:</strong> {formatCurrency(loan.condonedAmount)}</>
-                  )}
-                  {loan.condonedAt && (
-                    <> • <strong>Fecha:</strong> {formatDate(loan.condonedAt)}</>
-                  )}
-                  {loan.condonedBy && (
-                    <> • <strong>Autorizó:</strong> {loan.condonedBy}</>
-                  )}
-                </p>
-                {loan.condonedNotes && (
-                  <p className="text-muted-foreground">
-                    <strong>Observaciones:</strong> {loan.condonedNotes}
+              <div className="rounded-xl border border-slate-300 dark:border-slate-700 bg-slate-50 dark:bg-slate-900/50 p-3.5 space-y-2.5 text-xs">
+                <div className="space-y-1">
+                  <h4 className="font-black uppercase text-slate-800 dark:text-slate-100 flex items-center gap-1.5">
+                    <Ban className="h-3.5 w-3.5" />
+                    Préstamo Condonado — Sin Adeudo ($0.00)
+                  </h4>
+                  <p className="text-slate-700 dark:text-slate-300">
+                    <strong>Motivo:</strong> {loan.condonedReason || 'No especificado'}
+                    {loan.condonedAmount !== undefined && (
+                      <> • <strong>Saldo condonado:</strong> {formatCurrency(loan.condonedAmount)}</>
+                    )}
+                    {loan.condonedAt && (
+                      <> • <strong>Fecha:</strong> {formatDate(loan.condonedAt)}</>
+                    )}
+                    {loan.condonedBy && (
+                      <> • <strong>Autorizó:</strong> {loan.condonedBy}</>
+                    )}
                   </p>
-                )}
+                  {loan.condonedNotes && (
+                    <p className="text-muted-foreground">
+                      <strong>Observaciones:</strong> {loan.condonedNotes}
+                    </p>
+                  )}
+                </div>
+                <div className="flex items-center justify-between gap-3 pt-2 border-t border-slate-200 dark:border-slate-700">
+                  <div className="space-y-0.5">
+                    <p className="font-bold text-[11px] text-slate-800 dark:text-slate-200">
+                      Ocultar de hojas de semana, PDF de venta y Debe
+                    </p>
+                    <p className="text-[10px] text-muted-foreground">
+                      {hideFromSheetsState
+                        ? 'Oculto: no sale en hojas de semana, PDFs ni afecta el Debe.'
+                        : 'Visible: aparece en su hoja con saldo $0 y sin fallas futuras.'}
+                    </p>
+                  </div>
+                  <Switch
+                    checked={hideFromSheetsState}
+                    disabled={isUpdatingVisibility}
+                    onCheckedChange={async (checked) => {
+                      setIsUpdatingVisibility(true);
+                      try {
+                        const res = await updateLoanCondonationVisibilityAction(loan.id, checked, {
+                          userId: appUser?.id,
+                          userName: appUser?.username,
+                        });
+                        if (res.success) {
+                          setHideFromSheetsState(checked);
+                          toast({ title: 'Visibilidad actualizada', description: res.message });
+                        } else {
+                          toast({ variant: 'destructive', title: 'Error', description: res.message });
+                        }
+                      } finally {
+                        setIsUpdatingVisibility(false);
+                      }
+                    }}
+                  />
+                </div>
               </div>
             ) : !isPaid && (
               <div className="rounded-xl border border-slate-200 dark:border-slate-800 bg-slate-50/70 dark:bg-slate-900/30 p-3 flex flex-col sm:flex-row items-start sm:items-center justify-between gap-3">

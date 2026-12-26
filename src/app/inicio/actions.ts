@@ -424,6 +424,7 @@ export async function registerPaymentAction(loanId: string, paymentStartDate: Da
                     isAccumulated?: boolean; 
                     paymentType?: 'regular' | 'recovered' | 'adelanto_entrante' | 'assumed';
                     registeredWeekDate?: string;
+                    recoveredAmount?: number;
                 }>();
 
                 // Inicializar el mapa con los pagos existentes excluyendo la semana de inicio
@@ -437,7 +438,8 @@ export async function registerPaymentAction(loanId: string, paymentStartDate: Da
                             isAdvance: p.isAdvance,
                             isAccumulated: p.isAccumulated,
                             paymentType: p.paymentType,
-                            registeredWeekDate: p.registeredWeekDate
+                            registeredWeekDate: p.registeredWeekDate,
+                            recoveredAmount: p.recoveredAmount
                         });
                     }
                 });
@@ -501,7 +503,8 @@ export async function registerPaymentAction(loanId: string, paymentStartDate: Da
                                 isAdvance: false,
                                 isAccumulated: true,
                                 paymentType: 'recovered',
-                                registeredWeekDate: paymentWeekDateStr
+                                registeredWeekDate: paymentWeekDateStr,
+                                recoveredAmount: Math.round(needed * 100) / 100
                             });
                             remaining -= needed;
                         } else {
@@ -511,7 +514,8 @@ export async function registerPaymentAction(loanId: string, paymentStartDate: Da
                                 isAdvance: false,
                                 isAccumulated: true,
                                 paymentType: 'recovered',
-                                registeredWeekDate: paymentWeekDateStr
+                                registeredWeekDate: paymentWeekDateStr,
+                                recoveredAmount: Math.round(remaining * 100) / 100
                             });
                             remaining = 0;
                         }
@@ -787,16 +791,26 @@ export async function manualAdjustPaymentAction(
                         ? toWeekStr(registeredWeekDate)
                         : paymentWeekDateStr;
                     newRegisteredWeekDate = recWeekDate;
+                    const finalAmount = amountPaid > 0 ? amountPaid : weeklyPayment;
+                    const prevAmt = (existingP && !existingP.isReverted) ? (Number(existingP.amount) || 0) : 0;
+                    let recoveredDelta: number | undefined;
+                    if (prevAmt > 0 && !existingP?.isRecovered && finalAmount > prevAmt) {
+                        recoveredDelta = Math.round((finalAmount - prevAmt) * 100) / 100;
+                    } else if (existingP?.isRecovered && typeof existingP.recoveredAmount === 'number') {
+                        const priorBase = Math.max(0, prevAmt - existingP.recoveredAmount);
+                        recoveredDelta = Math.max(0, Math.round((finalAmount - priorBase) * 100) / 100);
+                    }
                     newPayment = {
                         date: targetSatIso,
-                        amount: amountPaid > 0 ? amountPaid : weeklyPayment,
+                        amount: finalAmount,
                         weekNumber: Number(weekNumber),
                         isRecovered: true,
                         isReverted: false,
                         isAdvance: false,
                         isAccumulated: true,
                         paymentType: 'recovered',
-                        registeredWeekDate: recWeekDate
+                        registeredWeekDate: recWeekDate,
+                        ...(recoveredDelta !== undefined ? { recoveredAmount: recoveredDelta } : {}),
                     };
                 } else if (tag === 'asumido') {
                     newPayment = {
@@ -1557,7 +1571,7 @@ export async function payOffLoanAction(loanId: string, userId?: string) {
 
 export async function condoneLoanAction(
     loanId: string,
-    params: { reason: string; notes?: string; userId?: string; userName?: string }
+    params: { reason: string; notes?: string; hideFromSheets?: boolean; userId?: string; userName?: string }
 ) {
     try {
         const cleanReason = (params.reason || '').trim();
@@ -1625,6 +1639,7 @@ export async function condoneLoanAction(
             const actor = (params.userName || params.userId || 'ADMIN').trim().toUpperCase();
             const nowIso = new Date().toISOString();
             const condonedWeekDate = activeWeekInfo.activeWeekStr;
+            const hideFromSheets = Boolean(params.hideFromSheets);
 
             // NO se modifican pagos ni wallet/main: no entra efectivo a caja por condonación.
             transaction.update(loanRef, cleanFirestoreData({
@@ -1636,18 +1651,20 @@ export async function condoneLoanAction(
                 condonedNotes: cleanNotes || undefined,
                 condonedAmount,
                 condonedWeekDate,
+                condonedHideFromSheets: hideFromSheets,
             }));
 
             const amountLabel = new Intl.NumberFormat('es-MX', {
                 style: 'currency',
                 currency: 'MXN',
             }).format(condonedAmount);
+            const visibilityNote = hideFromSheets ? 'Oculto de hojas, PDF y Debe.' : 'Visible en hoja de semana con saldo $0.';
             const auditRef = doc(collection(db, 'walletTransactions'));
             transaction.set(auditRef, {
                 type: 'credit',
                 amount: 0,
                 date: new Date(),
-                description: `Condonación de préstamo (sin movimiento de caja) de ${client?.name || 'N/A'} — Motivo: ${cleanReason}. Saldo condonado: ${amountLabel}.${cleanNotes ? ` Observaciones: ${cleanNotes}.` : ''} Autorizado por: ${actor}.`,
+                description: `Condonación de préstamo (sin movimiento de caja) de ${client?.name || 'N/A'} — Motivo: ${cleanReason}. Saldo condonado: ${amountLabel}. ${visibilityNote}${cleanNotes ? ` Observaciones: ${cleanNotes}.` : ''} Autorizado por: ${actor}.`,
                 loanId,
                 clientId: loan.clientId,
                 userId: params.userId || null,
@@ -1681,6 +1698,53 @@ export async function condoneLoanAction(
     } catch (error: any) {
         console.error('Error condoning loan:', error);
         return { success: false, message: `Error al condonar el préstamo: ${error.message}` };
+    }
+}
+
+export async function updateLoanCondonationVisibilityAction(
+    loanId: string,
+    hideFromSheets: boolean,
+    actor?: { userId?: string; userName?: string }
+) {
+    try {
+        const loanRef = doc(db, 'loans', loanId);
+        const snap = await getDoc(loanRef);
+        if (!snap.exists()) {
+            return { success: false, message: 'Préstamo no encontrado.' };
+        }
+        const loan = snap.data() as Loan;
+        if (loan.status !== 'Condonado') {
+            return { success: false, message: 'Este préstamo no está condonado.' };
+        }
+
+        await updateDoc(loanRef, {
+            condonedHideFromSheets: Boolean(hideFromSheets),
+        });
+
+        const activeWeekInfo = await resolveActiveWeekForLoanId(loanId);
+        if (loan.promotoraId && activeWeekInfo.activeWeekStr) {
+            await syncPromotoraSettlementsFromWeek(loan.promotoraId, activeWeekInfo.activeWeekStr);
+        }
+
+        revalidatePath('/inicio/prestamos');
+        revalidatePath('/inicio/clientes');
+        revalidatePath(`/inicio/clientes/${loan.clientId}`);
+        revalidatePath('/inicio/debes');
+        revalidatePath('/inicio/resumen');
+        revalidatePath('/inicio/cierre-semanal');
+        revalidatePath('/inicio/precaptura');
+        revalidatePath('/inicio/control');
+
+        const who = (actor?.userName || actor?.userId || '').trim();
+        return {
+            success: true,
+            message: hideFromSheets
+                ? `Préstamo ocultado de hojas de semana, PDF y Debe${who ? ` (${who})` : ''}.`
+                : `Préstamo visible nuevamente en la hoja de semana con saldo $0${who ? ` (${who})` : ''}.`,
+        };
+    } catch (error: any) {
+        console.error('Error updating condonation visibility:', error);
+        return { success: false, message: `Error al actualizar visibilidad: ${error.message}` };
     }
 }
 

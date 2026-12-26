@@ -35,6 +35,7 @@ import {
   getMexicoNow,
   getPaymentCollectionDate,
   getSaturdayOfWeek,
+  isLoanHiddenFromSheets,
   parseEndorsement,
   parseLocalDate,
 } from '@/lib/utils';
@@ -927,6 +928,7 @@ export async function handleHojaVenta(rawArgs: unknown) {
 
   const weekLoans = loansSnap.docs
     .map((d) => normalizeLoan(d.id, d.data()))
+    .filter((l) => !isLoanHiddenFromSheets(l))
     .filter((l) => getSaturdayOfWeek(parseLocalDate(l.startDate)).getTime() === weekSatMs)
     .filter((l) => incluir_liquidados || l.status === 'Active' || l.status === 'Overdue')
     .sort((a, b) => (clientMap.get(a.clientId)?.name || '').localeCompare(clientMap.get(b.clientId)?.name || '', 'es'));
@@ -1132,7 +1134,10 @@ export async function handleHojaVentaPdf(rawArgs: unknown) {
     for (let i = 0; i < promIds.length; i += 30) {
       const chunk = promIds.slice(i, i + 30);
       const snap = await getDocs(query(collection(db, 'loans'), where('promotoraId', 'in', chunk)));
-      snap.docs.forEach((d) => allPlazaLoans.push(normalizeLoan(d.id, d.data())));
+      snap.docs.forEach((d) => {
+        const normalized = normalizeLoan(d.id, d.data());
+        if (!isLoanHiddenFromSheets(normalized)) allPlazaLoans.push(normalized);
+      });
     }
 
     const plazaWeekLoans = allPlazaLoans.filter(
@@ -1546,7 +1551,9 @@ export async function handleHojaVentaPdf(rawArgs: unknown) {
   const activeWeekDate = getWeekSaturdayDate(activeWeekStr);
 
   const loansSnap = await getDocs(query(collection(db, 'loans'), where('promotoraId', '==', prom.id)));
-  const allGroupLoans = loansSnap.docs.map((d) => normalizeLoan(d.id, d.data()));
+  const allGroupLoans = loansSnap.docs
+    .map((d) => normalizeLoan(d.id, d.data()))
+    .filter((l) => !isLoanHiddenFromSheets(l));
   const weekLoans = allGroupLoans.filter(
     (l) => getSaturdayOfWeek(parseLocalDate(l.startDate)).getTime() === weekSatMs
   );

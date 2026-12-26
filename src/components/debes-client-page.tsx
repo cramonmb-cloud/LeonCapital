@@ -10,7 +10,7 @@ import { useToast } from '@/hooks/use-toast';
 import { useRealtimeData } from '@/hooks/use-realtime-data';
 import { collection, query, where, onSnapshot, doc } from 'firebase/firestore';
 import { db } from '@/lib/firebase';
-import { cn, getSaturdayOfWeek, getMexicoNow, getExtraWeekThreshold, getLoanAbonoSalienteForWeek, isLoanInSemanaExtraForWeek, getLoanSemanaExtraPaidAmountForWeek, getPaymentCollectionDate, calculateLoanAdelantoEntranteForWeek, calculateLoanRecuperadoForWeek } from '@/lib/utils';
+import { cn, getSaturdayOfWeek, getMexicoNow, getExtraWeekThreshold, getLoanAbonoSalienteForWeek, isLoanInSemanaExtraForWeek, getLoanSemanaExtraPaidAmountForWeek, getPaymentCollectionDate, calculateLoanAdelantoEntranteForWeek, calculateLoanRecuperadoForWeek, isLoanHiddenFromSheets } from '@/lib/utils';
 import { getActiveOperationalWeekForPlaza, getClosureStartWeek, getMaxActiveOperationalWeekAcrossPlazas, getWeekSaturdayDate, toWeekStr } from '@/lib/closure-utils';
 import type { Client, LoanPlan, Loan, Plaza, Localidad, Promotora, PromotoraSettlement, AppConfig, WeeklyClosure } from '@/lib/types';
 import { saveSettlementAction, deleteSettlementAction, deleteGroupSettlementsAction } from '@/app/inicio/debes/actions';
@@ -499,6 +499,7 @@ export function DebesClientPage({
 
       const ventaByWeekTime = new Map<number, number>();
       for (const l of pLoans) {
+        if (isLoanHiddenFromSheets(l)) continue;
         const wTime = getSaturdayOfWeek(parseLocalDate(l.startDate)).getTime();
         ventaByWeekTime.set(wTime, (ventaByWeekTime.get(wTime) || 0) + l.amount);
       }
@@ -522,6 +523,7 @@ export function DebesClientPage({
         let realAdelEnt = 0;
 
         pLoans.forEach(loan => {
+          if (isLoanHiddenFromSheets(loan)) return;
           const plan = loanPlansMap.get(loan.loanPlanId);
           if (!plan) return;
 
@@ -593,8 +595,8 @@ export function DebesClientPage({
           // Sumar abonos de semanas anteriores marcados como recuperados cobrados en esta semana operativa
           realRecuperado += calculateLoanRecuperadoForWeek(loan, plan, week, targetWeekNumber, expectedForLoan);
 
-          // Cálculo automático de Adelantos Entrantes desde los abonos de los préstamos
-          realAdelEnt += calculateLoanAdelantoEntranteForWeek(loan, week, targetWeekNumber);
+          // Cálculo automático de Adelantos Entrantes desde los abonos de los préstamos (excluye Semana Extra)
+          realAdelEnt += calculateLoanAdelantoEntranteForWeek(loan, week, targetWeekNumber, plan.termInWeeks);
         });
 
         const ventaVal = ventaByWeekTime.get(weekTime) || 0;

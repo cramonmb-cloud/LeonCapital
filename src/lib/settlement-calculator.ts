@@ -1,6 +1,6 @@
 import type { Loan, LoanPlan, AppConfig, PromotoraSettlement, PrecapturaRow } from '@/lib/types';
 import { addWeeksToWeekStr } from '@/lib/closure-utils';
-import { getSaturdayOfWeek, getMexicoNow, parseLocalDate, getLoanAbonoSalienteForWeek, getLoanSemanaExtraPaidAmountForWeek, getPaymentCollectionDate, calculateLoanAdelantoEntranteForWeek, calculateLoanRecuperadoForWeek } from '@/lib/utils';
+import { getSaturdayOfWeek, getMexicoNow, parseLocalDate, getLoanAbonoSalienteForWeek, getLoanSemanaExtraPaidAmountForWeek, getPaymentCollectionDate, calculateLoanAdelantoEntranteForWeek, calculateLoanRecuperadoForWeek, isLoanHiddenFromSheets } from '@/lib/utils';
 
 const MIN_LOAN_START_MS = new Date(2026, 2, 1, 0, 0, 0, 0).getTime(); // 2026-03-01 local
 
@@ -96,6 +96,7 @@ export function computePromotoraWeekMetrics({
 
   for (let i = 0; i < pLoans.length; i++) {
     const loan = pLoans[i];
+    if (isLoanHiddenFromSheets(loan)) continue;
     if (getSaturdayOfWeek(parseLocalDate(loan.startDate)).getTime() === weekTime) {
       realVenta += Number(loan.amount) || 0;
     }
@@ -165,8 +166,8 @@ export function computePromotoraWeekMetrics({
     // Sumar abonos de semanas anteriores marcados como recuperados cobrados en esta semana operativa
     realRecuperado += calculateLoanRecuperadoForWeek(loan, plan, targetDate, targetWeekNumber, expectedForLoan);
 
-    // Adelantos entrantes
-    realAdelEnt += calculateLoanAdelantoEntranteForWeek(loan, targetDate, targetWeekNumber);
+    // Adelantos entrantes (excluye Semana Extra > termInWeeks)
+    realAdelEnt += calculateLoanAdelantoEntranteForWeek(loan, targetDate, targetWeekNumber, plan.termInWeeks);
 
     // Semana extra cobrada
     if (loan.status !== 'Overdue' && loan.status !== 'Paid Off' && loan.status !== 'Pagado desde CV' && loan.status !== 'Condonado') {

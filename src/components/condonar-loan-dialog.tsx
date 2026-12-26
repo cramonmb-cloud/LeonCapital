@@ -57,6 +57,7 @@ export function CondonarLoanDialog({
   const [reason, setReason] = useState<string>('Fallecimiento');
   const [customReason, setCustomReason] = useState('');
   const [notes, setNotes] = useState('');
+  const [hideFromSheets, setHideFromSheets] = useState<boolean>(true);
   const [isSubmitting, setIsSubmitting] = useState(false);
 
   useEffect(() => {
@@ -64,6 +65,7 @@ export function CondonarLoanDialog({
       setReason('Fallecimiento');
       setCustomReason('');
       setNotes('');
+      setHideFromSheets(true);
     }
   }, [isOpen, loan?.id]);
 
@@ -109,6 +111,7 @@ export function CondonarLoanDialog({
       const result = await condoneLoanAction(loan.id, {
         reason: finalReason,
         notes: notes.trim(),
+        hideFromSheets,
         userId: appUser?.id,
         userName: appUser?.username,
       });
@@ -215,10 +218,65 @@ export function CondonarLoanDialog({
             />
           </div>
 
+          <div className="space-y-2">
+            <Label className="text-xs font-bold">
+              ¿Qué hacer en la hoja de semana, PDF y Debe?
+            </Label>
+            <div className="grid gap-2">
+              <button
+                type="button"
+                onClick={() => setHideFromSheets(true)}
+                className={`w-full text-left rounded-xl border p-3 transition-colors ${
+                  hideFromSheets
+                    ? 'border-slate-900 bg-slate-100 dark:border-slate-200 dark:bg-slate-800/80'
+                    : 'border-slate-200 bg-background hover:bg-muted/40 dark:border-slate-800'
+                }`}
+              >
+                <div className="flex items-center justify-between gap-2">
+                  <span className="text-xs font-bold text-foreground">
+                    Quitar de hojas de semana, PDF de venta y Debe
+                  </span>
+                  <span
+                    className={`h-3.5 w-3.5 rounded-full border-2 shrink-0 ${
+                      hideFromSheets ? 'border-slate-900 bg-slate-900 dark:border-white dark:bg-white' : 'border-slate-400'
+                    }`}
+                  />
+                </div>
+                <p className="text-[11px] text-muted-foreground mt-0.5 leading-snug">
+                  No saldrá en la hoja de semana, PDFs ni afectará el Debe o totales. Su historial sigue guardado en el perfil del cliente y Bitácora.
+                </p>
+              </button>
+
+              <button
+                type="button"
+                onClick={() => setHideFromSheets(false)}
+                className={`w-full text-left rounded-xl border p-3 transition-colors ${
+                  !hideFromSheets
+                    ? 'border-slate-900 bg-slate-100 dark:border-slate-200 dark:bg-slate-800/80'
+                    : 'border-slate-200 bg-background hover:bg-muted/40 dark:border-slate-800'
+                }`}
+              >
+                <div className="flex items-center justify-between gap-2">
+                  <span className="text-xs font-bold text-foreground">
+                    Mantener visible en la hoja de semana (saldo $0)
+                  </span>
+                  <span
+                    className={`h-3.5 w-3.5 rounded-full border-2 shrink-0 ${
+                      !hideFromSheets ? 'border-slate-900 bg-slate-900 dark:border-white dark:bg-white' : 'border-slate-400'
+                    }`}
+                  />
+                </div>
+                <p className="text-[11px] text-muted-foreground mt-0.5 leading-snug">
+                  Seguirá apareciendo con sus abonos previos y etiqueta Condonado; ya no genera fallas ni cobros desde esta semana.
+                </p>
+              </button>
+            </div>
+          </div>
+
           <div className="flex items-start gap-2 rounded-lg border border-amber-200 bg-amber-50 dark:bg-amber-950/30 dark:border-amber-900/50 p-3 text-[11px] text-amber-900 dark:text-amber-200">
             <AlertCircle className="h-4 w-4 shrink-0 mt-0.5 text-amber-600" />
             <p className="leading-snug">
-              El crédito quedará como <strong>Condonado</strong> (deuda <strong>$0.00</strong>), dejará de aparecer en pendientes, cartera vencida, fallos y Debe desde esta semana. <strong>No suma dinero a caja</strong> y conserva el historial en Bitácora.
+              El crédito quedará como <strong>Condonado</strong> (deuda <strong>$0.00</strong>). <strong>No suma dinero a caja</strong> y podrás cambiar esta visibilidad después en <strong>Gestionar Préstamo</strong>.
             </p>
           </div>
         </div>

@@ -32,6 +32,7 @@ export type Payment = {
   isAccumulated?: boolean;
   paymentType?: 'regular' | 'recovered' | 'adelanto_entrante' | 'assumed';
   registeredWeekDate?: string;
+  recoveredAmount?: number;
 };
 
 export type Loan = {
@@ -54,6 +55,7 @@ export type Loan = {
   condonedNotes?: string;
   condonedAmount?: number;
   condonedWeekDate?: string;
+  condonedHideFromSheets?: boolean;
 };
 
 export type Wallet = {

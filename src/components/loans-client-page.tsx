@@ -71,7 +71,7 @@ import { RegisterPaymentDialog } from './register-payment-dialog';
 import { RemoveExtraWeekDialog } from './remove-extra-week-dialog';
 import { CondonarLoanDialog } from './condonar-loan-dialog';
 import { useRouter } from 'next/navigation';
-import { cn, getSaturdayOfWeek, getMexicoNow, getCurrentLoanWeekNumber, parseLocalDate, getExtraWeekThreshold, doesLoanHavePenalty, getPaymentCollectionDate, calculateLoanAdelantoEntranteForWeek, isLoanClosedStatus } from '@/lib/utils';
+import { cn, getSaturdayOfWeek, getMexicoNow, getCurrentLoanWeekNumber, parseLocalDate, getExtraWeekThreshold, doesLoanHavePenalty, getPaymentCollectionDate, calculateLoanAdelantoEntranteForWeek, calculateLoanSemanaExtraCollectedInWeek, isLoanClosedStatus, isLoanHiddenFromSheets } from '@/lib/utils';
 import {
   formatWeekLabelDMY,
   getActiveOperationalWeekForPlaza,
@@ -346,6 +346,7 @@ export function LoansClientPage({ initialClients, initialLoanPlans, initialPlaza
   // Lógica para determinar si un préstamo debe mostrarse en la hoja de semana activa:
   // Continúa mostrándose mientras su plazo en semanas no haya vencido, incluso si adelantó pagos o fue liquidado.
   const isLoanActive = (loan: Loan) => {
+    if (isLoanHiddenFromSheets(loan)) return false;
     const plan = loanPlans.find(p => p.id === loan.loanPlanId);
     if (!plan) return false;
 
@@ -510,11 +511,11 @@ export function LoansClientPage({ initialClients, initialLoanPlans, initialPlaza
 
   const promotoraActiveWeekSummary = useMemo(() => {
     if (!summaryDialogOpen || !selectedPromotora || !activePlazaWeekStr) {
-      return { venta: 0, falla: 0, adelEnt: 0, recuperado: 0 };
+      return { venta: 0, falla: 0, adelEnt: 0, recuperado: 0, semExt: 0 };
     }
     const minStartMs = new Date(2026, 2, 1, 0, 0, 0, 0).getTime();
     const promLoans = loans.filter(
-      (l) => l.promotoraId === selectedPromotora && parseLocalDate(l.startDate).getTime() >= minStartMs
+      (l) => l.promotoraId === selectedPromotora && !isLoanHiddenFromSheets(l) && parseLocalDate(l.startDate).getTime() >= minStartMs
     );
     const metrics = computePromotoraWeekMetrics({
       promotoraId: selectedPromotora,
@@ -527,11 +528,16 @@ export function LoansClientPage({ initialClients, initialLoanPlans, initialPlaza
       nowRef: activePlazaWeekDate,
       config: data?.config || initialConfig,
     });
+    const semExtCollected = promLoans.reduce((sum, loan) => {
+      const plan = loanPlansMap.get(loan.loanPlanId);
+      return sum + calculateLoanSemanaExtraCollectedInWeek(loan, plan, activePlazaWeekDate);
+    }, 0);
     return {
       venta: metrics.venta || 0,
       falla: metrics.falla || 0,
       adelEnt: metrics.adelEnt || 0,
       recuperado: metrics.recuperado || 0,
+      semExt: semExtCollected,
     };
   }, [
     summaryDialogOpen,
@@ -2799,6 +2805,14 @@ export function LoansClientPage({ initialClients, initialLoanPlans, initialPlaza
                             </TableCell>
                             <TableCell className="px-3 py-1.5 text-right text-xs font-semibold tabular-nums text-foreground">
                                 {formatCurrency(promotoraActiveWeekSummary.recuperado)}
+                            </TableCell>
+                        </TableRow>
+                        <TableRow className="h-9">
+                            <TableCell className="px-3 py-1.5 text-xs font-medium text-foreground">
+                                Semana Extra
+                            </TableCell>
+                            <TableCell className="px-3 py-1.5 text-right text-xs font-semibold tabular-nums text-foreground">
+                                {formatCurrency(promotoraActiveWeekSummary.semExt)}
                             </TableCell>
                         </TableRow>
                     </TableBody>

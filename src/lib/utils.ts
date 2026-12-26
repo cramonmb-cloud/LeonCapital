@@ -349,6 +349,12 @@ export function isLoanClosedStatus(status?: string): boolean {
   return status === 'Paid Off' || status === 'Pagado desde CV' || status === 'Condonado';
 }
 
+export function isLoanHiddenFromSheets(
+  loan?: { status?: string; condonedHideFromSheets?: boolean } | null
+): boolean {
+  return Boolean(loan && loan.status === 'Condonado' && loan.condonedHideFromSheets);
+}
+
 export function doesLoanHavePenalty(
   loan: { startDate: any; payments?: any[]; hasPenalty?: boolean; amount?: number; status?: string; extraWeekWaived?: boolean },
   baseTerm: number,
@@ -454,7 +460,10 @@ export function calculateLoanRecuperadoForWeek(
     if (pSatTime !== weekTime) return;
 
     if (!p.weekNumber || p.weekNumber !== targetWeekNumber || expectedForLoan === 0) {
-      recuperado += p.amount;
+      const recAmount = (typeof p.recoveredAmount === 'number' && p.recoveredAmount >= 0)
+        ? p.recoveredAmount
+        : p.amount;
+      recuperado += recAmount;
     }
   });
 
@@ -465,10 +474,12 @@ export function calculateLoanRecuperadoForWeek(
  * Calcula los adelantos entrantes recaudados para un préstamo en la semana operativa indicada.
  */
 export function calculateLoanAdelantoEntranteForWeek(
-  loan: { startDate: any; status?: string; payments?: any[] },
+  loan: { startDate: any; status?: string; payments?: any[]; condonedHideFromSheets?: boolean },
   targetWeekSaturdayDate: Date | string,
-  targetWeekNumber?: number
+  targetWeekNumber?: number,
+  baseTerm?: number
 ): number {
+  if (isLoanHiddenFromSheets(loan)) return 0;
   const targetDate = typeof targetWeekSaturdayDate === 'string'
     ? parseLocalDate(targetWeekSaturdayDate)
     : targetWeekSaturdayDate;
@@ -478,9 +489,12 @@ export function calculateLoanAdelantoEntranteForWeek(
     ? targetWeekNumber
     : getCurrentLoanWeekNumber(loan.startDate, targetDate);
 
+  const isExtraWeek = (w: any) =>
+    Boolean(baseTerm && baseTerm > 0 && typeof w === 'number' && w > baseTerm && w !== 999);
+
   if (loanSaturdayTime === weekTime) {
     const advPaymentsInStartWeek = (loan.payments || []).filter(p => {
-      if (p.isReverted || !(p.isAdvance || p.paymentType === 'adelanto_entrante')) return false;
+      if (p.isReverted || isExtraWeek(p.weekNumber) || !(p.isAdvance || p.paymentType === 'adelanto_entrante')) return false;
       const pCollectionDate = getPaymentCollectionDate(p);
       return pCollectionDate ? getSaturdayOfWeek(pCollectionDate).getTime() === weekTime : true;
     });
@@ -490,7 +504,7 @@ export function calculateLoanAdelantoEntranteForWeek(
     if (loan.status === 'Paid Off' || loan.status === 'Pagado desde CV') {
       return (loan.payments || [])
         .filter(p => {
-          if (p.isReverted) return false;
+          if (p.isReverted || isExtraWeek(p.weekNumber)) return false;
           const pCollectionDate = getPaymentCollectionDate(p);
           return pCollectionDate ? getSaturdayOfWeek(pCollectionDate).getTime() === weekTime : true;
         })
@@ -503,6 +517,7 @@ export function calculateLoanAdelantoEntranteForWeek(
   let adelEnt = 0;
   (loan.payments || []).forEach(p => {
     if (p.isReverted || p.paymentType === 'assumed') return;
+    if (isExtraWeek(p.weekNumber)) return;
 
     const pCollectionDate = getPaymentCollectionDate(p);
     const pSatTime = pCollectionDate ? getSaturdayOfWeek(pCollectionDate).getTime() : 0;
@@ -519,6 +534,39 @@ export function calculateLoanAdelantoEntranteForWeek(
   });
 
   return adelEnt;
+}
+
+/**
+ * Calcula los abonos a Semana Extra (weekNumber >= termInWeeks + 1, excluyendo 999)
+ * efectivamente ingresados en la semana operativa indicada, incluso si ese pago liquidó el crédito.
+ */
+export function calculateLoanSemanaExtraCollectedInWeek(
+  loan: { status?: string; condonedHideFromSheets?: boolean; payments?: any[] },
+  loanPlan: { termInWeeks: number } | undefined,
+  targetWeekSaturdayDate: Date | string
+): number {
+  if (isLoanHiddenFromSheets(loan)) return 0;
+  if (!loanPlan || !loan.payments || loan.payments.length === 0) return 0;
+  const targetDate = typeof targetWeekSaturdayDate === 'string'
+    ? parseLocalDate(targetWeekSaturdayDate)
+    : targetWeekSaturdayDate;
+  const weekTime = getSaturdayOfWeek(targetDate).getTime();
+  const extraWeekNumber = loanPlan.termInWeeks + 1;
+
+  let paidAmount = 0;
+  loan.payments.forEach((p) => {
+    if (p.isReverted || p.paymentType === 'assumed') return;
+    const isExtraWeekPayment = typeof p.weekNumber === 'number' && p.weekNumber >= extraWeekNumber && p.weekNumber !== 999;
+    if (!isExtraWeekPayment) return;
+    const amount = Number(p.amount) || 0;
+    if (amount <= 0) return;
+    const pDate = getPaymentCollectionDate(p);
+    if (!pDate) return;
+    if (getSaturdayOfWeek(pDate).getTime() === weekTime) {
+      paidAmount += amount;
+    }
+  });
+  return paidAmount;
 }
 
 /**
@@ -541,7 +589,7 @@ export function calculateWeeklyQuota(
 }
 
 export function getLoanAbonoSalienteForWeek(
-  loan: { startDate: any; amount: number; loanPlanId: string; payments?: any[]; hasPenalty?: boolean; status?: string; extraWeekWaived?: boolean; condonedWeekDate?: string },
+  loan: { startDate: any; amount: number; loanPlanId: string; payments?: any[]; hasPenalty?: boolean; status?: string; extraWeekWaived?: boolean; condonedWeekDate?: string; condonedHideFromSheets?: boolean },
   loanPlan: { termInWeeks: number; weeklyPaymentRate: number } | undefined,
   targetWeekSaturdayDate: Date | string,
   config?: { extraWeekMissedThreshold?: number; roundWeeklyQuota?: boolean } | null
@@ -555,10 +603,11 @@ export function getLoanAbonoSalienteForWeek(
     : targetWeekSaturdayDate;
   const targetSaturdayTime = getSaturdayOfWeek(targetDate).getTime();
 
-  // Si el préstamo fue condonado (ej. fallecimiento), deja de generar adeudo desde la semana de condonación en adelante
-  // manteniendo intactas las semanas históricas cerradas previas.
+  // Si el préstamo fue condonado:
+  // - condonedHideFromSheets=true: se excluye totalmente de todas las hojas/Debe.
+  // - condonedHideFromSheets=false: deja intactas las semanas históricas previas y quita el adeudo desde condonedWeekDate en adelante.
   if (loan.status === 'Condonado') {
-    if (!loan.condonedWeekDate) {
+    if (loan.condonedHideFromSheets || !loan.condonedWeekDate) {
       return { expectedQuota: 0, abonoSaliente: 0, netDebe: 0, isActive: false, targetWeekNumber: 0 };
     }
     const condonedSatTime = getSaturdayOfWeek(parseLocalDate(loan.condonedWeekDate)).getTime();
@@ -756,11 +805,11 @@ export function isLoanInSemanaExtraForWeek(
 export function calculatePromotoraWeeklyDebeAndAbonosSalientes(
   promotoraId: string,
   targetWeekSaturdayDate: Date | string,
-  loans: Array<{ promotoraId?: string; startDate: any; amount: number; loanPlanId: string; payments?: any[]; hasPenalty?: boolean; status?: string; extraWeekWaived?: boolean }>,
+  loans: Array<{ promotoraId?: string; startDate: any; amount: number; loanPlanId: string; payments?: any[]; hasPenalty?: boolean; status?: string; extraWeekWaived?: boolean; condonedWeekDate?: string; condonedHideFromSheets?: boolean }>,
   loanPlans: Array<{ id: string; termInWeeks: number; weeklyPaymentRate: number }>,
   config?: { extraWeekMissedThreshold?: number; roundWeeklyQuota?: boolean } | null
 ): { totalExpectedQuota: number; totalAbonosSalientes: number; totalDebeEntregar: number; totalSemExt: number; totalAbonosEntrantes: number } {
-  const pLoans = loans.filter(l => l.promotoraId === promotoraId);
+  const pLoans = loans.filter(l => l.promotoraId === promotoraId && !isLoanHiddenFromSheets(l));
   let totalExpectedQuota = 0;
   let totalAbonosSalientes = 0;
   let totalDebeEntregar = 0;
@@ -768,10 +817,10 @@ export function calculatePromotoraWeeklyDebeAndAbonosSalientes(
   let totalAbonosEntrantes = 0;
 
   pLoans.forEach(loan => {
-    // Cálculo automático de Adelantos Entrantes desde los abonos de los préstamos
-    totalAbonosEntrantes += calculateLoanAdelantoEntranteForWeek(loan, targetWeekSaturdayDate);
-
     const plan = loanPlans.find(lp => lp.id === loan.loanPlanId);
+    // Cálculo automático de Adelantos Entrantes desde los abonos de los préstamos
+    totalAbonosEntrantes += calculateLoanAdelantoEntranteForWeek(loan, targetWeekSaturdayDate, undefined, plan?.termInWeeks);
+
     const breakdown = getLoanAbonoSalienteForWeek(loan, plan, targetWeekSaturdayDate, config);
     if (breakdown.isActive) {
       totalExpectedQuota += breakdown.expectedQuota;

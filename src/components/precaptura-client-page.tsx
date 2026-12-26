@@ -14,7 +14,7 @@ import { useToast } from '@/hooks/use-toast';
 import { useRealtimeData } from '@/hooks/use-realtime-data';
 import { collection, query, where, doc, onSnapshot } from 'firebase/firestore';
 import { db } from '@/lib/firebase';
-import { cn, getSaturdayOfWeek, getMexicoNow, parseLocalDate, getLoanAbonoSalienteForWeek, getPaymentCollectionDate, calculateLoanAdelantoEntranteForWeek, calculateLoanRecuperadoForWeek } from '@/lib/utils';
+import { cn, getSaturdayOfWeek, getMexicoNow, parseLocalDate, getLoanAbonoSalienteForWeek, getPaymentCollectionDate, calculateLoanAdelantoEntranteForWeek, calculateLoanRecuperadoForWeek, isLoanHiddenFromSheets } from '@/lib/utils';
 import { getActiveOperationalWeekForPlaza, getClosureStartWeek, getMaxActiveOperationalWeekAcrossPlazas, getWeekSaturdayDate, toWeekStr } from '@/lib/closure-utils';
 import type { Client, LoanPlan, Loan, Plaza, Localidad, Promotora, AppConfig, Precaptura, PrecapturaRow, PrecapturaGasto, Personal, WeeklyClosure } from '@/lib/types';
 import { savePrecapturaAction, getGastoConceptsAction, saveGastoConceptAction } from '@/app/inicio/precaptura/actions';
@@ -747,6 +747,7 @@ export function PrecapturaClientPage({
       let realAdelEnt = 0;
 
       pLoans.forEach(loan => {
+        if (isLoanHiddenFromSheets(loan)) return;
         const plan = loanPlans.find(lp => lp.id === loan.loanPlanId);
         if (!plan) return;
 
@@ -816,7 +817,7 @@ export function PrecapturaClientPage({
         // Sumar abonos de semanas anteriores marcados como recuperados cobrados en esta semana operativa
         realRecuperado += calculateLoanRecuperadoForWeek(loan, plan, week, targetWeekNumber, expectedForLoan);
 
-        realAdelEnt += calculateLoanAdelantoEntranteForWeek(loan, week, targetWeekNumber);
+        realAdelEnt += calculateLoanAdelantoEntranteForWeek(loan, week, targetWeekNumber, plan.termInWeeks);
       });
 
       return {
