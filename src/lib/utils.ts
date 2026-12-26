@@ -345,6 +345,10 @@ export function isWeekMissedOrRecovered(
  * 2. Si el pago está pendiente o asumido, NO es fallo y por tanto no activa la semana extra.
  * 3. Si el préstamo está liquidado ('Paid Off'), NO tiene penalización.
  */
+export function isLoanClosedStatus(status?: string): boolean {
+  return status === 'Paid Off' || status === 'Pagado desde CV' || status === 'Condonado';
+}
+
 export function doesLoanHavePenalty(
   loan: { startDate: any; payments?: any[]; hasPenalty?: boolean; amount?: number; status?: string; extraWeekWaived?: boolean },
   baseTerm: number,
@@ -352,7 +356,7 @@ export function doesLoanHavePenalty(
   threshold: number = 2,
   referenceDate: Date = getMexicoNow()
 ): boolean {
-  if (loan.status === 'Paid Off') return false;
+  if (loan.status === 'Paid Off' || loan.status === 'Pagado desde CV' || loan.status === 'Condonado') return false;
   if (loan.extraWeekWaived) return false;
 
   const payments = loan.payments || [];
@@ -537,7 +541,7 @@ export function calculateWeeklyQuota(
 }
 
 export function getLoanAbonoSalienteForWeek(
-  loan: { startDate: any; amount: number; loanPlanId: string; payments?: any[]; hasPenalty?: boolean; status?: string; extraWeekWaived?: boolean },
+  loan: { startDate: any; amount: number; loanPlanId: string; payments?: any[]; hasPenalty?: boolean; status?: string; extraWeekWaived?: boolean; condonedWeekDate?: string },
   loanPlan: { termInWeeks: number; weeklyPaymentRate: number } | undefined,
   targetWeekSaturdayDate: Date | string,
   config?: { extraWeekMissedThreshold?: number; roundWeeklyQuota?: boolean } | null
@@ -550,6 +554,18 @@ export function getLoanAbonoSalienteForWeek(
     ? parseLocalDate(targetWeekSaturdayDate)
     : targetWeekSaturdayDate;
   const targetSaturdayTime = getSaturdayOfWeek(targetDate).getTime();
+
+  // Si el préstamo fue condonado (ej. fallecimiento), deja de generar adeudo desde la semana de condonación en adelante
+  // manteniendo intactas las semanas históricas cerradas previas.
+  if (loan.status === 'Condonado') {
+    if (!loan.condonedWeekDate) {
+      return { expectedQuota: 0, abonoSaliente: 0, netDebe: 0, isActive: false, targetWeekNumber: 0 };
+    }
+    const condonedSatTime = getSaturdayOfWeek(parseLocalDate(loan.condonedWeekDate)).getTime();
+    if (targetSaturdayTime >= condonedSatTime) {
+      return { expectedQuota: 0, abonoSaliente: 0, netDebe: 0, isActive: false, targetWeekNumber: 0 };
+    }
+  }
 
   const loanStartSat = getSaturdayOfWeek(parseLocalDate(loan.startDate));
   const loanStartSatTime = loanStartSat.getTime();
@@ -604,7 +620,7 @@ export function getLoanAbonoSalienteForWeek(
     }
   });
 
-  const isLiquidated = loan.status === 'Paid Off' || loan.status === 'Pagado desde CV';
+  const isLiquidated = loan.status === 'Paid Off' || loan.status === 'Pagado desde CV' || loan.status === 'Condonado';
 
   // Si el préstamo ya está liquidado (Paid Off o Pagado desde CV), NO tiene abono saliente ni cobro regular
   // recaudado en esta semana operativa, entonces ya no está activo en esta semana.
@@ -649,7 +665,7 @@ export function getLoanSemanaExtraPaidAmountForWeek(
   referenceNow?: Date
 ): number {
   if (!loanPlan || !loan.startDate || !loan.payments || loan.payments.length === 0) return 0;
-  if (loan.status === 'Overdue' || loan.status === 'Paid Off' || loan.status === 'Pagado desde CV') return 0;
+  if (loan.status === 'Overdue' || loan.status === 'Paid Off' || loan.status === 'Pagado desde CV' || loan.status === 'Condonado') return 0;
 
   const targetDate = typeof targetWeekSaturdayDate === 'string'
     ? parseLocalDate(targetWeekSaturdayDate)

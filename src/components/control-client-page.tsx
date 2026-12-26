@@ -114,7 +114,7 @@ export function ControlClientPage({ initialClients, initialLoanPlans, initialPla
         let globalTotalColocadoActive = 0;
 
         filteredLoans.forEach(loan => {
-            if (loan.status === 'Paid Off' || loan.status === 'Pagado desde CV') return;
+            if (loan.status === 'Paid Off' || loan.status === 'Pagado desde CV' || loan.status === 'Condonado') return;
 
             const promotora = promotoras.find(p => p.id === loan.promotoraId);
             const localidad = localidades.find(l => l.id === promotora?.localidadId);

@@ -142,7 +142,7 @@ export function ReportsSection({ loans, clients, loanPlans, plazas, localidades,
     if (reportType !== 'clients_list') {
       return loans
         .filter(loan => {
-          if (loan.status === 'Paid Off' || loan.status === 'Pagado desde CV') return false;
+          if (loan.status === 'Paid Off' || loan.status === 'Pagado desde CV' || loan.status === 'Condonado') return false;
 
           const plan = loanPlans.find(p => p.id === loan.loanPlanId);
           const promotora = promotoras.find(p => p.id === loan.promotoraId);
@@ -318,7 +318,7 @@ export function ReportsSection({ loans, clients, loanPlans, plazas, localidades,
         if (!matchHierarchy) return false;
 
         // Calculate active loans details
-        const activeLoans = clientLoans.filter(l => l.status !== 'Paid Off' && l.status !== 'Pagado desde CV');
+        const activeLoans = clientLoans.filter(l => l.status !== 'Paid Off' && l.status !== 'Pagado desde CV' && l.status !== 'Condonado');
 
         // Status Filter
         if (clientStatusFilter === 'with_debt') {
@@ -352,7 +352,7 @@ export function ReportsSection({ loans, clients, loanPlans, plazas, localidades,
         return true;
       })
       .map(client => {
-        const clientLoans = loans.filter(l => l.clientId === client.id && l.status !== 'Paid Off' && l.status !== 'Pagado desde CV');
+        const clientLoans = loans.filter(l => l.clientId === client.id && l.status !== 'Paid Off' && l.status !== 'Pagado desde CV' && l.status !== 'Condonado');
         let totalDebt = 0;
 
         clientLoans.forEach(loan => {

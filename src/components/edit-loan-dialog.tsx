@@ -53,20 +53,22 @@ import {
   Calendar, 
   Calculator,
   Lock,
-  Save
+  Save,
+  Ban
 } from 'lucide-react';
 import { useToast } from '@/hooks/use-toast';
 import { updateLoanAction, deleteLoanAction } from '@/app/inicio/actions';
 import { useAuth } from '@/hooks/use-auth';
 import { useRealtimeData } from '@/hooks/use-realtime-data';
-import { cn, getSaturdayOfWeek } from '@/lib/utils';
+import { cn, getExtraWeekThreshold, getSaturdayOfWeek } from '@/lib/utils';
+import { CondonarLoanDialog } from './condonar-loan-dialog';
 
 const formSchema = z.object({
   loanPlanId: z.string().min(1, 'Debes seleccionar un plan.'),
   amount: z.coerce.number().min(1, 'El monto debe ser mayor a 0.'),
   startDate: z.string().min(1, 'Debes seleccionar una fecha de inicio.'),
   promotoraId: z.string().min(1, 'Debes seleccionar una promotora.'),
-  status: z.enum(['Active', 'Overdue', 'Paid Off', 'Pagado desde CV']),
+  status: z.enum(['Active', 'Overdue', 'Paid Off', 'Pagado desde CV', 'Condonado']),
 });
 
 type EditLoanFormValues = z.infer<typeof formSchema>;
@@ -97,14 +99,16 @@ export function EditLoanDialog({
   const [isSubmitting, setIsSubmitting] = useState(false);
   const [isDeleting, setIsDeleting] = useState(false);
   const [deleteAuthCode, setDeleteAuthCode] = useState('');
+  const [isCondonarOpen, setIsCondonarOpen] = useState(false);
   const { toast } = useToast();
   const { appUser } = useAuth();
-  const { data: realtimeData } = useRealtimeData(undefined, { enabledCollections: ['personal'] });
+  const { data: realtimeData } = useRealtimeData(undefined, { enabledCollections: ['personal', 'config'] });
 
   const [selectedPlaza, setSelectedPlaza] = useState('');
   const [selectedLocalidad, setSelectedLocalidad] = useState('');
 
-  const isPaid = loan?.status === 'Paid Off' || loan?.status === 'Pagado desde CV';
+  const isCondonado = loan?.status === 'Condonado';
+  const isPaid = loan?.status === 'Paid Off' || loan?.status === 'Pagado desde CV' || isCondonado;
   const isCristobal = useMemo(() => appUser?.username?.toUpperCase() === 'CRISTOBAL', [appUser]);
 
   const form = useForm<EditLoanFormValues>({
@@ -253,6 +257,8 @@ export function EditLoanDialog({
         return <Badge variant="outline" className="bg-blue-50 text-blue-700 border-blue-200 text-[10px] font-bold uppercase">Pagado</Badge>;
       case 'Pagado desde CV':
         return <Badge variant="outline" className="bg-purple-50 text-purple-700 border-purple-200 text-[10px] font-bold uppercase">Pagado desde CV</Badge>;
+      case 'Condonado':
+        return <Badge variant="outline" className="bg-slate-100 text-slate-800 border-slate-300 text-[10px] font-bold uppercase">Condonado</Badge>;
       default:
         return <Badge variant="secondary" className="text-[10px] font-bold uppercase">{status}</Badge>;
     }
@@ -279,7 +285,12 @@ export function EditLoanDialog({
               </DialogDescription>
             </div>
 
-            {isPaid && (
+            {isCondonado ? (
+              <Badge variant="outline" className="bg-slate-100 text-slate-800 border-slate-300 dark:bg-slate-800 dark:text-slate-200 text-[10px] font-bold uppercase gap-1 shrink-0 self-start sm:self-auto py-1">
+                <Ban className="h-3 w-3" />
+                Condonado — Deuda $0
+              </Badge>
+            ) : isPaid && (
               <Badge variant="outline" className="bg-amber-50 text-amber-800 border-amber-200 dark:bg-amber-950/40 dark:text-amber-300 text-[10px] font-bold uppercase gap-1 shrink-0 self-start sm:self-auto py-1">
                 <Lock className="h-3 w-3" />
                 Préstamo Liquidado (Condiciones fijas)
@@ -391,7 +402,7 @@ export function EditLoanDialog({
                       <FormLabel className="text-[11px] font-bold text-zinc-700 dark:text-zinc-300">
                         Estado del Préstamo
                       </FormLabel>
-                      <Select onValueChange={field.onChange} value={field.value}>
+                      <Select onValueChange={field.onChange} value={field.value} disabled={isCondonado}>
                         <FormControl>
                           <SelectTrigger className="h-8 text-xs font-medium bg-white dark:bg-zinc-900">
                             <SelectValue placeholder="Selecciona un estado" />
@@ -402,6 +413,9 @@ export function EditLoanDialog({
                           <SelectItem value="Overdue" className="text-xs text-red-700 font-semibold">Vencido</SelectItem>
                           <SelectItem value="Paid Off" className="text-xs text-blue-700 font-semibold">Pagado</SelectItem>
                           <SelectItem value="Pagado desde CV" className="text-xs text-purple-700 font-semibold">Pagado desde CV</SelectItem>
+                          {isCondonado && (
+                            <SelectItem value="Condonado" disabled className="text-xs text-slate-700 font-semibold">Condonado</SelectItem>
+                          )}
                         </SelectContent>
                       </Select>
                       <FormMessage className="text-[10px]" />
@@ -519,6 +533,55 @@ export function EditLoanDialog({
               </div>
             </div>
 
+            {/* INFO O ACCIÓN DE CONDONACIÓN */}
+            {isCondonado ? (
+              <div className="rounded-xl border border-slate-300 dark:border-slate-700 bg-slate-50 dark:bg-slate-900/50 p-3.5 space-y-1 text-xs">
+                <h4 className="font-black uppercase text-slate-800 dark:text-slate-100 flex items-center gap-1.5">
+                  <Ban className="h-3.5 w-3.5" />
+                  Préstamo Condonado — Sin Adeudo ($0.00)
+                </h4>
+                <p className="text-slate-700 dark:text-slate-300">
+                  <strong>Motivo:</strong> {loan.condonedReason || 'No especificado'}
+                  {loan.condonedAmount !== undefined && (
+                    <> • <strong>Saldo condonado:</strong> {formatCurrency(loan.condonedAmount)}</>
+                  )}
+                  {loan.condonedAt && (
+                    <> • <strong>Fecha:</strong> {formatDate(loan.condonedAt)}</>
+                  )}
+                  {loan.condonedBy && (
+                    <> • <strong>Autorizó:</strong> {loan.condonedBy}</>
+                  )}
+                </p>
+                {loan.condonedNotes && (
+                  <p className="text-muted-foreground">
+                    <strong>Observaciones:</strong> {loan.condonedNotes}
+                  </p>
+                )}
+              </div>
+            ) : !isPaid && (
+              <div className="rounded-xl border border-slate-200 dark:border-slate-800 bg-slate-50/70 dark:bg-slate-900/30 p-3 flex flex-col sm:flex-row items-start sm:items-center justify-between gap-3">
+                <div className="space-y-0.5 min-w-0">
+                  <h4 className="text-xs font-black uppercase flex items-center gap-1.5 text-slate-800 dark:text-slate-200">
+                    <Ban className="h-3.5 w-3.5 shrink-0" />
+                    Condonar Préstamo
+                  </h4>
+                  <p className="text-[10px] text-muted-foreground">
+                    Úsalo en caso de fallecimiento u otro motivo autorizado. Deja la deuda en $0.00 sin afectar caja y registra el historial en Bitácora.
+                  </p>
+                </div>
+                <Button
+                  type="button"
+                  variant="outline"
+                  size="sm"
+                  onClick={() => setIsCondonarOpen(true)}
+                  className="h-8 text-[11px] font-bold px-3 shrink-0 gap-1.5 border-slate-300 hover:bg-slate-100 dark:border-slate-700"
+                >
+                  <Ban className="h-3.5 w-3.5" />
+                  Condonar Préstamo
+                </Button>
+              </div>
+            )}
+
             {/* ZONA DE AUTORIZACIÓN / ELIMINACIÓN (CRISTOBAL) */}
             {isCristobal && (
               <div className={cn(
@@ -626,6 +689,17 @@ export function EditLoanDialog({
           </form>
         </Form>
       </DialogContent>
+
+      {loan && !isPaid && !isCondonado && (
+        <CondonarLoanDialog
+          isOpen={isCondonarOpen}
+          onOpenChange={setIsCondonarOpen}
+          loan={loan}
+          loanPlan={activePlan}
+          penaltyThreshold={getExtraWeekThreshold(realtimeData?.config)}
+          onSuccess={() => onOpenChange(false)}
+        />
+      )}
     </Dialog>
   );
 }

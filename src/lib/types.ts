@@ -41,12 +41,19 @@ export type Loan = {
   promotoraId?: string;
   amount: number;
   startDate: string;
-  status: 'Active' | 'Overdue' | 'Paid Off' | 'Pagado desde CV';
+  status: 'Active' | 'Overdue' | 'Paid Off' | 'Pagado desde CV' | 'Condonado';
   payments: Payment[];
   createdAt?: string;
   gestor?: string;
   hasPenalty?: boolean;
   extraWeekWaived?: boolean;
+  previousStatus?: 'Active' | 'Overdue';
+  condonedAt?: string;
+  condonedBy?: string;
+  condonedReason?: string;
+  condonedNotes?: string;
+  condonedAmount?: number;
+  condonedWeekDate?: string;
 };
 
 export type Wallet = {

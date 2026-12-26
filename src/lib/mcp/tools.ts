@@ -57,6 +57,7 @@ const STATUS_ES: Record<Loan['status'], string> = {
   Overdue: 'VENCIDO',
   'Paid Off': 'LIQUIDADO',
   'Pagado desde CV': 'PAGADO_DESDE_CV',
+  Condonado: 'CONDONADO',
 };
 
 // Runtime Zod validation schemas (independent of SDK's internal zod v4 compat layer)
@@ -531,7 +532,7 @@ function computeLoanSummary(
   const activePayments = (loan.payments || []).filter((p) => !p.isReverted);
   const totalPaid = roundMoney(activePayments.reduce((sum, p) => sum + (Number(p.amount) || 0), 0));
   const totalExpected = roundMoney(totalTerm * weeklyQuota);
-  const saldo = roundMoney(Math.max(0, totalExpected - totalPaid));
+  const saldo = loan.status === 'Condonado' ? 0 : roundMoney(Math.max(0, totalExpected - totalPaid));
 
   const fallos: Array<{
     semana_numero: number;
@@ -541,19 +542,21 @@ function computeLoanSummary(
     monto_fallo: number;
   }> = [];
 
-  for (let w = 1; w <= Math.min(totalTerm, Math.max(0, currentWeek)); w++) {
-    const pay = activePayments.find((p) => Number(p.weekNumber) === w);
-    if (!pay || pay.paymentType === 'assumed') continue;
-    const paid = roundMoney(Number(pay.amount) || 0);
-    if (paid < weeklyQuota) {
-      const dueDateStr = addWeeksToWeekStr(loanStartWeek, w);
-      fallos.push({
-        semana_numero: w,
-        fecha_cuota: `${dueDateStr}T00:00:00.000Z`,
-        cuota_esperada: weeklyQuota,
-        pagado: paid,
-        monto_fallo: roundMoney(weeklyQuota - paid),
-      });
+  if (loan.status !== 'Condonado') {
+    for (let w = 1; w <= Math.min(totalTerm, Math.max(0, currentWeek)); w++) {
+      const pay = activePayments.find((p) => Number(p.weekNumber) === w);
+      if (!pay || pay.paymentType === 'assumed') continue;
+      const paid = roundMoney(Number(pay.amount) || 0);
+      if (paid < weeklyQuota) {
+        const dueDateStr = addWeeksToWeekStr(loanStartWeek, w);
+        fallos.push({
+          semana_numero: w,
+          fecha_cuota: `${dueDateStr}T00:00:00.000Z`,
+          cuota_esperada: weeklyQuota,
+          pagado: paid,
+          monto_fallo: roundMoney(weeklyQuota - paid),
+        });
+      }
     }
   }
 

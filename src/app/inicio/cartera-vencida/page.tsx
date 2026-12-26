@@ -49,7 +49,7 @@ export default async function CarteraVencidaPage() {
     const plazaMap = new Map(plazas.map(p => [p.id, p]));
 
     const overdueLoansDetails: OverdueLoanDetails[] = loans
-        .filter(loan => loan.status !== 'Paid Off' && loan.status !== 'Pagado desde CV')
+        .filter(loan => loan.status !== 'Paid Off' && loan.status !== 'Pagado desde CV' && loan.status !== 'Condonado')
         .map(loan => {
             const client = clientMap.get(loan.clientId);
             const loanPlan = planMap.get(loan.loanPlanId);

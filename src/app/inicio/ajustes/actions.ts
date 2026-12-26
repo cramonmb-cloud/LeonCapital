@@ -85,7 +85,7 @@ export async function accumulateAllSystemPaymentsAction(userId?: string, onlyPri
         const loans = loansSnap.docs.map(d => ({ id: d.id, ...d.data() } as any));
 
         // Note: Filter correctly including those that should be closed
-        const activeLoans = loans.filter(l => l.status !== 'Paid Off' && l.status !== 'Pagado desde CV');
+        const activeLoans = loans.filter(l => l.status !== 'Paid Off' && l.status !== 'Pagado desde CV' && l.status !== 'Condonado');
         
         if (activeLoans.length === 0) {
             return { success: true, message: 'No hay préstamos activos para procesar.' };

@@ -232,13 +232,27 @@ export async function createLoanAction(input: CreateLoanInput) {
 export async function updateLoanAction(loanId: string, data: { loanPlanId: string; amount: number; startDate: string; promotoraId: string; status?: Loan['status'] }) {
     try {
         const loanRef = doc(db, 'loans', loanId);
-        await updateDoc(loanRef, {
+        const existingSnap = await getDoc(loanRef);
+        const existingStatus = existingSnap.exists() ? (existingSnap.data() as Loan).status : undefined;
+
+        if (data.status === 'Condonado' && existingStatus !== 'Condonado') {
+            return {
+                success: false,
+                message: 'Para condonar un préstamo utiliza el botón "Condonar Préstamo" e indica el motivo.',
+            };
+        }
+
+        const updatePayload: Record<string, any> = {
             loanPlanId: data.loanPlanId,
             amount: data.amount,
             startDate: new Date(data.startDate),
             promotoraId: data.promotoraId,
-            status: data.status
-        });
+        };
+        if (data.status && existingStatus !== 'Condonado') {
+            updatePayload.status = data.status;
+        }
+
+        await updateDoc(loanRef, updatePayload);
 
         revalidatePath('/inicio/prestamos');
         revalidatePath('/inicio/clientes');
@@ -1538,6 +1552,135 @@ export async function payOffLoanAction(loanId: string, userId?: string) {
     } catch (error: any) {
         console.error('Error paying off loan:', error);
         return { success: false, message: `Error al liquidar el préstamo: ${error.message}` };
+    }
+}
+
+export async function condoneLoanAction(
+    loanId: string,
+    params: { reason: string; notes?: string; userId?: string; userName?: string }
+) {
+    try {
+        const cleanReason = (params.reason || '').trim();
+        if (!cleanReason) {
+            return { success: false, message: 'Debes seleccionar o escribir el motivo de condonación.' };
+        }
+        const cleanNotes = (params.notes || '').trim();
+
+        const activeWeekInfo = await resolveActiveWeekForLoanId(loanId);
+        let targetPromotoraId: string | undefined;
+        let targetClientId: string | undefined;
+        let condonedAmountResult = 0;
+
+        const result = await runTransaction(db, async (transaction) => {
+            const loanRef = doc(db, 'loans', loanId);
+            const loanDoc = await transaction.get(loanRef);
+            const configRef = doc(db, 'config', 'main');
+            const configSnap = await transaction.get(configRef);
+            const configData = configSnap.data() as AppConfig | undefined;
+            const penaltyThreshold = getExtraWeekThreshold(configData);
+
+            if (!loanDoc.exists()) {
+                throw new Error('Préstamo no encontrado.');
+            }
+
+            const loan = loanDoc.data() as Loan;
+            if (loan.status === 'Condonado') {
+                throw new Error('Este préstamo ya se encuentra condonado.');
+            }
+            if (loan.status === 'Paid Off' || loan.status === 'Pagado desde CV') {
+                throw new Error('Este préstamo ya está liquidado.');
+            }
+
+            targetPromotoraId = loan.promotoraId;
+            targetClientId = loan.clientId;
+            const client = await getClient(loan.clientId);
+            const loanPlan = await getLoanPlan(loan.loanPlanId);
+            if (!loanPlan) {
+                throw new Error('Plan de préstamo no encontrado.');
+            }
+
+            const weeklyPayment = (loan.amount / 1000) * loanPlan.weeklyPaymentRate;
+            const baseTerm = loanPlan.termInWeeks;
+            const currentPayments = (loan.payments || []).map((p) => ({
+                ...p,
+                date: parseFirestoreDate(p.date).toISOString(),
+            }));
+            const hasPenalty = doesLoanHavePenalty(
+                { ...loan, payments: currentPayments },
+                baseTerm,
+                weeklyPayment,
+                penaltyThreshold,
+                activeWeekInfo.activeWeekDate
+            );
+            const totalTerm = baseTerm + (hasPenalty ? 1 : 0);
+            const totalExpected = Math.round(totalTerm * weeklyPayment * 100) / 100;
+            const totalPaid = Math.round(
+                currentPayments
+                    .filter((p) => !p.isReverted)
+                    .reduce((sum, p) => sum + (Number(p.amount) || 0), 0) * 100
+            ) / 100;
+            const condonedAmount = Math.max(0, Math.round((totalExpected - totalPaid) * 100) / 100);
+            condonedAmountResult = condonedAmount;
+
+            const actor = (params.userName || params.userId || 'ADMIN').trim().toUpperCase();
+            const nowIso = new Date().toISOString();
+            const condonedWeekDate = activeWeekInfo.activeWeekStr;
+
+            // NO se modifican pagos ni wallet/main: no entra efectivo a caja por condonación.
+            transaction.update(loanRef, cleanFirestoreData({
+                status: 'Condonado',
+                previousStatus: loan.status === 'Overdue' ? 'Overdue' : 'Active',
+                condonedAt: nowIso,
+                condonedBy: actor,
+                condonedReason: cleanReason,
+                condonedNotes: cleanNotes || undefined,
+                condonedAmount,
+                condonedWeekDate,
+            }));
+
+            const amountLabel = new Intl.NumberFormat('es-MX', {
+                style: 'currency',
+                currency: 'MXN',
+            }).format(condonedAmount);
+            const auditRef = doc(collection(db, 'walletTransactions'));
+            transaction.set(auditRef, {
+                type: 'credit',
+                amount: 0,
+                date: new Date(),
+                description: `Condonación de préstamo (sin movimiento de caja) de ${client?.name || 'N/A'} — Motivo: ${cleanReason}. Saldo condonado: ${amountLabel}.${cleanNotes ? ` Observaciones: ${cleanNotes}.` : ''} Autorizado por: ${actor}.`,
+                loanId,
+                clientId: loan.clientId,
+                userId: params.userId || null,
+            });
+
+            return {
+                success: true,
+                condonedAmount,
+                message: `Préstamo condonado por "${cleanReason}". Saldo condonado: ${amountLabel} (el cliente ya no adeuda nada y no se afectó caja).`,
+            };
+        });
+
+        if (targetPromotoraId && activeWeekInfo.activeWeekStr) {
+            await syncPromotoraSettlementsFromWeek(targetPromotoraId, activeWeekInfo.activeWeekStr);
+        }
+
+        revalidatePath('/inicio/prestamos');
+        revalidatePath('/inicio/pendientes');
+        revalidatePath('/inicio/cartera-vencida');
+        revalidatePath('/inicio/clientes');
+        if (targetClientId) revalidatePath(`/inicio/clientes/${targetClientId}`);
+        revalidatePath('/inicio/bitacora');
+        revalidatePath('/inicio/debes');
+        revalidatePath('/inicio/resumen');
+        revalidatePath('/inicio/cierre-semanal');
+        revalidatePath('/inicio/precaptura');
+        revalidatePath('/inicio/avales');
+        revalidatePath('/inicio/control');
+
+        return { ...result, condonedAmount: condonedAmountResult };
+    } catch (error: any) {
+        console.error('Error condoning loan:', error);
+        return { success: false, message: `Error al condonar el préstamo: ${error.message}` };
     }
 }
 

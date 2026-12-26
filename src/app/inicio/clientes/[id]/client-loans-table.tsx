@@ -134,15 +134,17 @@ export function ClientLoansTable({ clientLoans, loanPlans, oldestLoanStartDate, 
       'Overdue': 'Vencido',
       'Paid Off': 'Pagado',
       'Pagado desde CV': 'Pagado desde CV',
+      'Condonado': 'Condonado',
     };
     return statusMap[status] || status;
   };
 
-  const getStatusVariant = (status: Loan['status']): 'destructive' | 'success' | 'default' | 'purple' => {
-    const variantMap: Record<string, 'destructive' | 'success' | 'default' | 'purple'> = {
+  const getStatusVariant = (status: Loan['status']): 'destructive' | 'success' | 'default' | 'purple' | 'secondary' => {
+    const variantMap: Record<string, 'destructive' | 'success' | 'default' | 'purple' | 'secondary'> = {
       'Overdue': 'destructive',
       'Paid Off': 'success',
       'Pagado desde CV': 'purple',
+      'Condonado': 'secondary',
     };
     return variantMap[status] || 'default';
   };
@@ -172,6 +174,7 @@ export function ClientLoansTable({ clientLoans, loanPlans, oldestLoanStartDate, 
       const hasPenalty = doesLoanHavePenalty(loanForDetails, baseTerm, weeklyPayment, penaltyThreshold);
       const termInWeeks = baseTerm + (hasPenalty ? 1 : 0);
       const isLiquidated = loanForDetails.status === 'Paid Off' || loanForDetails.status === 'Pagado desde CV';
+      const isCondonado = loanForDetails.status === 'Condonado';
       
       const validPayments = (loanForDetails.payments || []).filter(p => !p.isReverted && p.amount > 0 && p.weekNumber > 0);
       const maxPaidWeek = validPayments.length > 0 
@@ -218,6 +221,11 @@ export function ClientLoansTable({ clientLoans, loanPlans, oldestLoanStartDate, 
                   tag = 'pagado';
                   note = 'PARCIAL';
               }
+          } else if (isCondonado) {
+              received = 0;
+              tag = 'pendiente';
+              note = `CONDONADO${loanForDetails.condonedReason ? ` (${loanForDetails.condonedReason.toUpperCase()})` : ''}`;
+              dateStr = 'CONDONADO';
           } else if (isLiquidated) {
               received = weeklyPayment;
               tag = 'pagado';
@@ -304,9 +312,16 @@ export function ClientLoansTable({ clientLoans, loanPlans, oldestLoanStartDate, 
                     )}
                   </TableCell>
                   <TableCell className="py-2.5 px-3">
-                    <Badge variant={getStatusVariant(loan.status)} className="text-[10px] font-bold uppercase tracking-wider px-2 py-0.5">
-                      {translateStatus(loan.status)}
-                    </Badge>
+                    <div className="flex flex-col items-start gap-0.5">
+                      <Badge variant={getStatusVariant(loan.status)} className="text-[10px] font-bold uppercase tracking-wider px-2 py-0.5">
+                        {translateStatus(loan.status)}
+                      </Badge>
+                      {loan.status === 'Condonado' && loan.condonedReason && (
+                        <span className="text-[10px] text-muted-foreground font-medium">
+                          Motivo: {loan.condonedReason}
+                        </span>
+                      )}
+                    </div>
                   </TableCell>
                   <TableCell className="text-center py-2.5 px-3" onClick={(e) => e.stopPropagation()}>
                       <Button variant="outline" size="sm" className="h-7 text-xs px-2.5 font-medium border-zinc-200 dark:border-zinc-700 hover:border-blue-300 hover:text-blue-700 hover:bg-blue-50/50" onClick={() => handleRowClick(loan)}>
@@ -366,6 +381,11 @@ export function ClientLoansTable({ clientLoans, loanPlans, oldestLoanStartDate, 
                             </Button>
                           )}
                         </div>
+                      )}
+                      {loanForDetails.status === 'Condonado' && (
+                        <Badge variant="outline" className="text-[10px] font-bold border-slate-400 text-slate-800 bg-slate-100 mt-1">
+                          Préstamo Condonado ({loanForDetails.condonedReason || 'Sin motivo'}) — Deuda $0.00
+                        </Badge>
                       )}
                       {loanForDetails.extraWeekWaived && (
                         <Badge variant="outline" className="text-[10px] font-bold border-emerald-500 text-emerald-700 bg-emerald-50 mt-1">

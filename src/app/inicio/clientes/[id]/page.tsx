@@ -93,7 +93,7 @@ export default async function ClientDetailPage({ params }: { params: Promise<{ i
 
   // Cálculos financieros rápidos para el resumen ejecutivo
   const activeLoans = clientLoans.filter(l => l.status === 'Active' || l.status === 'Overdue');
-  const paidLoans = clientLoans.filter(l => l.status === 'Paid Off' || l.status === 'Pagado desde CV');
+  const paidLoans = clientLoans.filter(l => l.status === 'Paid Off' || l.status === 'Pagado desde CV' || l.status === 'Condonado');
   const hasOverdue = clientLoans.some(l => l.status === 'Overdue');
   const totalLent = clientLoans.reduce((sum, l) => sum + (l.amount || 0), 0);
 

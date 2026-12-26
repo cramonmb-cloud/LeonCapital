@@ -895,6 +895,10 @@ export function computeWeekPaymentStatus(params: {
     }
   }
 
+  if (loan.status === 'Condonado') {
+    return { status: 'pending', date: weekDate, amountPaid: 0, isAssumedPaid: false, isRecovered: false };
+  }
+
   if ((loan.status === 'Paid Off' || loan.status === 'Pagado desde CV') && weekNumber <= termInWeeks) {
     const existingPayment = loan.payments?.find((p) => p.weekNumber === weekNumber);
     const pCollectionDate = getPaymentCollectionDate(existingPayment);
@@ -1181,6 +1185,7 @@ export async function buildWeeklySheetDesign1Doc(
 
   Array.from({ length: maxWeeksToShow }).forEach((_, i) => {
     const weeklyTotal = filteredLoans.reduce((total, loan) => {
+      if (loan.status === 'Condonado') return total;
       const loanPlan = loanPlans.find((p) => p.id === loan.loanPlanId);
       if (loanPlan && i + 1 <= loanPlan.termInWeeks + (loansWithPenalty[loan.id] ? 1 : 0)) {
         return total + getWeeklyPaymentAmount(loan);

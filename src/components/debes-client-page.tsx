@@ -315,7 +315,7 @@ export function DebesClientPage({
     let total = 0;
 
     for (const loan of groupLoans) {
-      if (loan.status === 'Overdue' || loan.status === 'Paid Off' || loan.status === 'Pagado desde CV') {
+      if (loan.status === 'Overdue' || loan.status === 'Paid Off' || loan.status === 'Pagado desde CV' || loan.status === 'Condonado') {
         continue;
       }
       const plan = loanPlansMap.get(loan.loanPlanId);

@@ -169,7 +169,7 @@ export function computePromotoraWeekMetrics({
     realAdelEnt += calculateLoanAdelantoEntranteForWeek(loan, targetDate, targetWeekNumber);
 
     // Semana extra cobrada
-    if (loan.status !== 'Overdue' && loan.status !== 'Paid Off' && loan.status !== 'Pagado desde CV') {
+    if (loan.status !== 'Overdue' && loan.status !== 'Paid Off' && loan.status !== 'Pagado desde CV' && loan.status !== 'Condonado') {
       realSemExt += getLoanSemanaExtraPaidAmountForWeek(loan, plan, targetDate, config, effectiveNow);
     }
   }

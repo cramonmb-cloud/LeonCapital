@@ -69,8 +69,9 @@ import { Tooltip, TooltipProvider, TooltipContent, TooltipTrigger } from '@/comp
 import type { Client, Loan, LoanPlan, Payment, Plaza, Localidad, Promotora, AppUser, AppConfig, WeeklyClosure } from '@/lib/types';
 import { RegisterPaymentDialog } from './register-payment-dialog';
 import { RemoveExtraWeekDialog } from './remove-extra-week-dialog';
+import { CondonarLoanDialog } from './condonar-loan-dialog';
 import { useRouter } from 'next/navigation';
-import { cn, getSaturdayOfWeek, getMexicoNow, getCurrentLoanWeekNumber, parseLocalDate, getExtraWeekThreshold, doesLoanHavePenalty, getPaymentCollectionDate, calculateLoanAdelantoEntranteForWeek } from '@/lib/utils';
+import { cn, getSaturdayOfWeek, getMexicoNow, getCurrentLoanWeekNumber, parseLocalDate, getExtraWeekThreshold, doesLoanHavePenalty, getPaymentCollectionDate, calculateLoanAdelantoEntranteForWeek, isLoanClosedStatus } from '@/lib/utils';
 import {
   formatWeekLabelDMY,
   getActiveOperationalWeekForPlaza,
@@ -112,7 +113,7 @@ interface LoansClientPageProps {
 export function LoansClientPage({ initialClients, initialLoanPlans, initialPlazas, initialLocalidades, initialPromotoras, initialConfig, initialClosures = [] }: LoansClientPageProps) {
   const activeLoansQuery = useMemo(() => query(
     collection(db, 'loans'),
-    where('status', 'in', ['Active', 'Overdue', 'Paid Off', 'Pagado desde CV'])
+    where('status', 'in', ['Active', 'Overdue', 'Paid Off', 'Pagado desde CV', 'Condonado'])
   ), []);
 
   const { data, loading: dataLoading } = useRealtimeData({
@@ -174,6 +175,7 @@ export function LoansClientPage({ initialClients, initialLoanPlans, initialPlaza
   const [isChangingDate, setIsChangingDate] = useState(false);
   const [isPayingOff, setIsPayingOff] = useState(false);
   const [loanToPayOff, setLoanToPayOff] = useState<Loan | null>(null);
+  const [loanToCondone, setLoanToCondone] = useState<Loan | null>(null);
   const [loanToRemoveExtraWeek, setLoanToRemoveExtraWeek] = useState<Loan | null>(null);
   const [changeDateDialogOpen, setChangeDateDialogOpen] = useState(false);
   const [changePromotoraDialogOpen, setChangePromotoraDialogOpen] = useState(false);
@@ -415,9 +417,9 @@ export function LoansClientPage({ initialClients, initialLoanPlans, initialPlaza
 
   const targetLoansForAccumulation = useMemo(() => {
     if (accumulateScope === 'promotora' && selectedPromotora) {
-      return allPromotoraActiveLoans.filter(l => l.status !== 'Paid Off' && l.status !== 'Pagado desde CV');
+      return allPromotoraActiveLoans.filter(l => !isLoanClosedStatus(l.status));
     }
-    return allPlazaActiveLoans.filter(l => l.status !== 'Paid Off' && l.status !== 'Pagado desde CV');
+    return allPlazaActiveLoans.filter(l => !isLoanClosedStatus(l.status));
   }, [accumulateScope, selectedPromotora, allPromotoraActiveLoans, allPlazaActiveLoans]);
 
   const availableCutoffWeeks = useMemo(() => {
@@ -465,7 +467,7 @@ export function LoansClientPage({ initialClients, initialLoanPlans, initialPlaza
   const hasAssumedPaymentsInPromotora = useMemo(() => {
     if (allPromotoraActiveLoans.length === 0) return false;
     return allPromotoraActiveLoans.some(loan => {
-      if (loan.status === 'Paid Off' || loan.status === 'Pagado desde CV') return false;
+      if (isLoanClosedStatus(loan.status)) return false;
       const loanPlan = loanPlans.find(p => p.id === loan.loanPlanId);
       if (!loanPlan) return false;
 
@@ -486,7 +488,7 @@ export function LoansClientPage({ initialClients, initialLoanPlans, initialPlaza
   const hasAssumedPaymentsInPlaza = useMemo(() => {
     if (allPlazaActiveLoans.length === 0) return false;
     return allPlazaActiveLoans.some(loan => {
-      if (loan.status === 'Paid Off' || loan.status === 'Pagado desde CV') return false;
+      if (isLoanClosedStatus(loan.status)) return false;
       const loanPlan = loanPlans.find(p => p.id === loan.loanPlanId);
       if (!loanPlan) return false;
 
@@ -628,7 +630,7 @@ export function LoansClientPage({ initialClients, initialLoanPlans, initialPlaza
     if (!selectedPromotora) return [];
     return loans.filter(loan => {
       if (loan.promotoraId !== selectedPromotora) return false;
-      if (loan.status === 'Paid Off' || loan.status === 'Pagado desde CV') return false;
+      if (isLoanClosedStatus(loan.status)) return false;
       const plan = loanPlans.find(p => p.id === loan.loanPlanId);
       if (!plan) return false;
       const baseTerm = plan.termInWeeks;
@@ -742,12 +744,14 @@ export function LoansClientPage({ initialClients, initialLoanPlans, initialPlaza
         return 'Pagado';
       case 'Pagado desde CV':
         return 'Pagado desde CV';
+      case 'Condonado':
+        return 'Condonado';
       default:
         return status;
     }
   };
 
-  const getStatusVariant = (status: Loan['status']): 'destructive' | 'success' | 'default' | 'purple' => {
+  const getStatusVariant = (status: Loan['status']): 'destructive' | 'success' | 'default' | 'purple' | 'secondary' => {
     switch (status) {
         case 'Overdue':
             return 'destructive';
@@ -755,6 +759,8 @@ export function LoansClientPage({ initialClients, initialLoanPlans, initialPlaza
             return 'success';
         case 'Pagado desde CV':
             return 'purple';
+        case 'Condonado':
+            return 'secondary';
         default:
             return 'default';
     }
@@ -800,6 +806,20 @@ export function LoansClientPage({ initialClients, initialLoanPlans, initialPlaza
           const weeklyPaymentAmount = (loan.amount / 1000) * loanPlan.weeklyPaymentRate;
           const termInWeeks = loanPlan.termInWeeks + (penalty ? 1 : 0);
           
+          if (loan.status === 'Condonado') {
+              if (paymentForWeek) {
+                  const totalPaidForWeek = paymentForWeek.amount;
+                  const isAssumed = paymentForWeek.paymentType === 'assumed';
+                  if (isAssumed) {
+                      return { status: 'paid' as const, date: weekDate, amountPaid: totalPaidForWeek > 0 ? totalPaidForWeek : weeklyPaymentAmount, isAssumedPaid: true, isRecovered: false };
+                  }
+                  if (totalPaidForWeek >= weeklyPaymentAmount) {
+                      return { status: 'paid' as const, date: weekDate, amountPaid: totalPaidForWeek, isAssumedPaid: false, isRecovered: paymentForWeek.isRecovered };
+                  }
+                  return { status: 'partial' as const, date: weekDate, amountPaid: totalPaidForWeek, isAssumedPaid: false, isRecovered: paymentForWeek.isRecovered };
+              }
+              return { status: 'pending' as const, date: weekDate, amountPaid: 0, isAssumedPaid: false, isRecovered: false };
+          }
           if ((loan.status === 'Paid Off' || loan.status === 'Pagado desde CV') && weekNumber <= termInWeeks) {
               const paidAmount = paymentForWeek ? paymentForWeek.amount : weeklyPaymentAmount;
               return { status: 'paid' as const, date: weekDate, amountPaid: paidAmount, isAssumedPaid: false, isRecovered: false };
@@ -869,7 +889,7 @@ export function LoansClientPage({ initialClients, initialLoanPlans, initialPlaza
         const collected = calculateTotals(maxWeeks, 'collected');
 
         const hasAssumed = filteredLoans.some(loan => {
-            if (loan.status === 'Paid Off' || loan.status === 'Pagado desde CV') return false;
+            if (isLoanClosedStatus(loan.status)) return false;
             const loanPlan = loanPlans.find(p => p.id === loan.loanPlanId);
             if (!loanPlan) return false;
             
@@ -980,6 +1000,10 @@ export function LoansClientPage({ initialClients, initialLoanPlans, initialPlaza
                     isAccumulated
                 };
             }
+        }
+
+        if (loan.status === 'Condonado') {
+            return { status: 'pending' as const, date: weekDate, amountPaid: 0, isAssumedPaid: false, isRecovered: false };
         }
 
         if ((loan.status === 'Paid Off' || loan.status === 'Pagado desde CV') && weekNumber <= termInWeeks) {
@@ -1873,7 +1897,7 @@ export function LoansClientPage({ initialClients, initialLoanPlans, initialPlaza
                                 const weekStatus = getWeekPaymentStatus(loan, weekNumber, currentLoanWeek);
                                 const isAdvance = weekStatus.isAdvance || false;
                                 const isAccumulated = weekStatus.isAccumulated || false;
-                                const isLoanPaid = (loan.status === 'Paid Off' || loan.status === 'Pagado desde CV');
+                                const isLoanPaid = isLoanClosedStatus(loan.status);
 
                                 // Los campos de semanas adelantadas, semanas ya acumuladas o préstamos liquidados quedan bloqueados salvo si el préstamo está desbloqueado
                                 const isFieldBlocked = !isLoanUnlocked && (isAdvance || isAccumulated || isLoanPaid);
@@ -1955,7 +1979,7 @@ export function LoansClientPage({ initialClients, initialLoanPlans, initialPlaza
                                                 ) : isAccumulated ? (
                                                     <p className="text-xs text-amber-600 dark:text-amber-400 font-bold">Abono Acumulado (Definitivo - Bloqueado)</p>
                                                 ) : isLoanPaid ? (
-                                                    <p className="text-xs text-muted-foreground font-bold">Préstamo liquidado (Bloqueado)</p>
+                                                    <p className="text-xs text-muted-foreground font-bold">{loan.status === 'Condonado' ? `Préstamo condonado${loan.condonedReason ? ` (${loan.condonedReason})` : ''} — Deuda $0` : 'Préstamo liquidado (Bloqueado)'}</p>
                                                 ) : canRegisterPayment ? (
                                                     <p className="text-xs text-primary">Clic para registrar o editar abono</p>
                                                 ) : (
@@ -2006,10 +2030,18 @@ export function LoansClientPage({ initialClients, initialLoanPlans, initialPlaza
                                             <UserCog className="mr-2 h-4 w-4" />
                                             Mover Promotora
                                         </DropdownMenuItem>
-                                        <DropdownMenuItem onClick={() => setLoanToPayOff(loan)} className="text-blue-600 font-semibold cursor-pointer">
-                                            <BadgeDollarSign className="mr-2 h-4 w-4" />
-                                            Liquidar Préstamo
-                                        </DropdownMenuItem>
+                                        {!isLoanClosedStatus(loan.status) && (
+                                            <>
+                                                <DropdownMenuItem onClick={() => setLoanToPayOff(loan)} className="text-blue-600 font-semibold cursor-pointer">
+                                                    <BadgeDollarSign className="mr-2 h-4 w-4" />
+                                                    Liquidar Préstamo
+                                                </DropdownMenuItem>
+                                                <DropdownMenuItem onClick={() => setLoanToCondone(loan)} className="text-slate-700 dark:text-slate-300 font-semibold cursor-pointer">
+                                                    <CalendarX2 className="mr-2 h-4 w-4" />
+                                                    Condonar Préstamo
+                                                </DropdownMenuItem>
+                                            </>
+                                        )}
                                         {hasPenalty && (
                                             <DropdownMenuItem 
                                                 onClick={() => setLoanToRemoveExtraWeek(loan)} 
@@ -2042,6 +2074,7 @@ export function LoansClientPage({ initialClients, initialLoanPlans, initialPlaza
                                 const weekNumber = i + 1;
                                 const isCurrentWeek = weekNumber === currentGroupWeek;
                                 const weeklyTotal = filteredLoans.reduce((total, loan) => {
+                                    if (loan.status === 'Condonado') return total;
                                     const loanPlan = loanPlans.find(p => p.id === loan.loanPlanId);
                                     if(loanPlan && i + 1 <= (loanPlan.termInWeeks + (loansWithPenalty[loan.id] ? 1 : 0))) {
                                         return total + getWeeklyPaymentAmount(loan);
@@ -2686,6 +2719,18 @@ export function LoansClientPage({ initialClients, initialLoanPlans, initialPlaza
             </AlertDialogFooter>
         </AlertDialogContent>
     </AlertDialog>
+
+    {loanToCondone && (
+        <CondonarLoanDialog
+            isOpen={!!loanToCondone}
+            onOpenChange={(open) => !open && setLoanToCondone(null)}
+            loan={loanToCondone}
+            loanPlan={loanPlans.find(p => p.id === loanToCondone.loanPlanId)}
+            clientName={getClientName(loanToCondone.clientId)}
+            penaltyThreshold={penaltyThreshold}
+            onSuccess={() => setLoanToCondone(null)}
+        />
+    )}
 
     {loanToRemoveExtraWeek && (
         <RemoveExtraWeekDialog

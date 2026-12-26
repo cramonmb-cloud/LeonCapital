@@ -58,7 +58,7 @@ export function inspectLoanPendingAccumulation(
   activePlazaSat?: Date
 ): LoanPendingAccumulation | null {
   if (!plan) return null;
-  if (loan.status === 'Paid Off' || loan.status === 'Pagado desde CV') return null;
+  if (loan.status === 'Paid Off' || loan.status === 'Pagado desde CV' || loan.status === 'Condonado') return null;
 
   const cutoffSatDate = getSaturdayOfWeek(cutoffSat);
   const loanSat = getSaturdayOfWeek(loan.startDate);
