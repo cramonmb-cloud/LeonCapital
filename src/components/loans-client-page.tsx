@@ -71,7 +71,7 @@ import { RegisterPaymentDialog } from './register-payment-dialog';
 import { RemoveExtraWeekDialog } from './remove-extra-week-dialog';
 import { CondonarLoanDialog } from './condonar-loan-dialog';
 import { useRouter } from 'next/navigation';
-import { cn, getSaturdayOfWeek, getMexicoNow, getCurrentLoanWeekNumber, parseLocalDate, getExtraWeekThreshold, doesLoanHavePenalty, getPaymentCollectionDate, calculateLoanAdelantoEntranteForWeek, calculateLoanSemanaExtraCollectedInWeek, isLoanClosedStatus, isLoanHiddenFromSheets } from '@/lib/utils';
+import { cn, getSaturdayOfWeek, getMexicoNow, getCurrentLoanWeekNumber, parseLocalDate, getExtraWeekThreshold, doesLoanHavePenalty, getPaymentCollectionDate, calculateLoanAdelantoEntranteForWeek, calculateLoanRecuperadoForWeek, calculateLoanSemanaExtraCollectedInWeek, getLoanAbonoSalienteForWeek, isLoanClosedStatus, isLoanHiddenFromSheets } from '@/lib/utils';
 import {
   formatWeekLabelDMY,
   getActiveOperationalWeekForPlaza,
@@ -98,6 +98,95 @@ import { Label } from '@/components/ui/label';
 
 interface jsPDFWithAutoTable extends jsPDF {
   autoTable: (options: UserOptions) => jsPDF;
+}
+
+interface SummaryConceptRow {
+    loanId: string;
+    date: string;
+    sortDate: string;
+    name: string;
+    amount: number;
+}
+
+function SummaryConceptBox({
+    id,
+    title,
+    amountHeader,
+    rows,
+    total,
+    formatCurrency,
+}: {
+    id: string;
+    title: string;
+    amountHeader: string;
+    rows: SummaryConceptRow[];
+    total: number;
+    formatCurrency: (amount: number) => string;
+}) {
+    return (
+        <section className="rounded-lg border border-border overflow-hidden bg-background">
+            <div className="bg-muted/60 border-b border-border px-2.5 py-1.5 text-center">
+                <h3 id={id} className="text-[11px] font-bold uppercase tracking-wider text-foreground">
+                    {title}
+                </h3>
+            </div>
+            <div
+                tabIndex={0}
+                role="region"
+                aria-labelledby={id}
+                className="overflow-x-auto"
+            >
+                <table className="w-full border-collapse text-xs">
+                    <thead>
+                        <tr className="bg-muted/30 border-b border-border">
+                            <th scope="col" className="w-[74px] px-2 py-1 text-left text-[10px] font-bold uppercase tracking-wider text-muted-foreground whitespace-nowrap border-r border-border/70">
+                                Fecha
+                            </th>
+                            <th scope="col" className="px-2 py-1 text-left text-[10px] font-bold uppercase tracking-wider text-muted-foreground border-r border-border/70">
+                                Nombre
+                            </th>
+                            <th scope="col" className="w-[92px] px-2 py-1 text-right text-[10px] font-bold uppercase tracking-wider text-muted-foreground whitespace-nowrap">
+                                {amountHeader}
+                            </th>
+                        </tr>
+                    </thead>
+                    <tbody className="divide-y divide-border/70">
+                        {rows.length === 0 ? (
+                            <tr>
+                                <td colSpan={3} className="px-2 py-2.5 text-center text-[11px] text-muted-foreground">
+                                    Sin registros
+                                </td>
+                            </tr>
+                        ) : (
+                            rows.map((row) => (
+                                <tr key={row.loanId} className="hover:bg-muted/20">
+                                    <td className="px-2 py-1 text-[11px] tabular-nums text-muted-foreground whitespace-nowrap border-r border-border/60">
+                                        {row.date}
+                                    </td>
+                                    <td className="px-2 py-1 text-[11px] font-medium text-foreground uppercase leading-tight border-r border-border/60">
+                                        {row.name}
+                                    </td>
+                                    <td className="px-2 py-1 text-right text-[11px] font-semibold tabular-nums text-foreground whitespace-nowrap">
+                                        {formatCurrency(row.amount)}
+                                    </td>
+                                </tr>
+                            ))
+                        )}
+                    </tbody>
+                    <tfoot>
+                        <tr className="bg-muted/40 border-t border-border">
+                            <td colSpan={2} className="px-2 py-1.5 text-right text-[10px] font-bold uppercase tracking-wider text-foreground border-r border-border/70">
+                                Total:
+                            </td>
+                            <td className="px-2 py-1.5 text-right text-[11px] font-bold tabular-nums bg-black text-white whitespace-nowrap">
+                                {formatCurrency(total)}
+                            </td>
+                        </tr>
+                    </tfoot>
+                </table>
+            </div>
+        </section>
+    );
 }
 
 interface LoansClientPageProps {
@@ -510,13 +599,25 @@ export function LoansClientPage({ initialClients, initialLoanPlans, initialPlaza
   const loanPlansMap = useMemo(() => indexLoanPlans(loanPlans), [loanPlans]);
 
   const promotoraActiveWeekSummary = useMemo(() => {
+    const empty = {
+      venta: 0,
+      falla: 0,
+      adelEnt: 0,
+      recuperado: 0,
+      semExt: 0,
+      recuperadoRows: [] as SummaryConceptRow[],
+      entrantesRows: [] as SummaryConceptRow[],
+      semExtRows: [] as SummaryConceptRow[],
+      fallaRows: [] as SummaryConceptRow[],
+    };
     if (!summaryDialogOpen || !selectedPromotora || !activePlazaWeekStr) {
-      return { venta: 0, falla: 0, adelEnt: 0, recuperado: 0, semExt: 0 };
+      return empty;
     }
     const minStartMs = new Date(2026, 2, 1, 0, 0, 0, 0).getTime();
     const promLoans = loans.filter(
       (l) => l.promotoraId === selectedPromotora && !isLoanHiddenFromSheets(l) && parseLocalDate(l.startDate).getTime() >= minStartMs
     );
+    const activeConfig = data?.config || initialConfig;
     const metrics = computePromotoraWeekMetrics({
       promotoraId: selectedPromotora,
       promotoraName: selectedPromotoraObj?.name || '',
@@ -526,18 +627,120 @@ export function LoansClientPage({ initialClients, initialLoanPlans, initialPlaza
       loanPlans,
       loanPlansMap,
       nowRef: activePlazaWeekDate,
-      config: data?.config || initialConfig,
+      config: activeConfig,
     });
-    const semExtCollected = promLoans.reduce((sum, loan) => {
+
+    const clientsMap = new Map<string, string>();
+    for (let i = 0; i < clients.length; i++) {
+      clientsMap.set(clients[i].id, clients[i].name || 'N/A');
+    }
+    const weekTime = getSaturdayOfWeek(activePlazaWeekDate).getTime();
+    const recuperadoRows: SummaryConceptRow[] = [];
+    const entrantesRows: SummaryConceptRow[] = [];
+    const semExtRows: SummaryConceptRow[] = [];
+    const fallaRows: SummaryConceptRow[] = [];
+    let semExtCollected = 0;
+
+    for (let i = 0; i < promLoans.length; i++) {
+      const loan = promLoans[i];
       const plan = loanPlansMap.get(loan.loanPlanId);
-      return sum + calculateLoanSemanaExtraCollectedInWeek(loan, plan, activePlazaWeekDate);
-    }, 0);
+      if (!plan) continue;
+
+      const startDateObj = parseLocalDate(loan.startDate);
+      const dateLabel = formatDateFns(startDateObj, 'dd/MM/yy');
+      const clientName = clientsMap.get(loan.clientId) || 'N/A';
+
+      const breakdown = getLoanAbonoSalienteForWeek(loan, plan, activePlazaWeekDate, activeConfig);
+      const targetWeekNumber = breakdown.targetWeekNumber;
+      const expectedForLoan = breakdown.isActive ? breakdown.netDebe : 0;
+
+      const payments = loan.payments || [];
+      let hasManualPayment = false;
+      let manualPaid = 0;
+      if (expectedForLoan > 0) {
+        for (let j = 0; j < payments.length; j++) {
+          const p = payments[j];
+          if (p.isReverted || p.paymentType === 'assumed') continue;
+          if (p.isAdvance || p.paymentType === 'adelanto_entrante') continue;
+          const pCollectionDate = getPaymentCollectionDate(p);
+          const regTime = pCollectionDate ? getSaturdayOfWeek(pCollectionDate).getTime() : 0;
+          if (regTime !== weekTime) continue;
+          if (p.weekNumber && p.weekNumber > 0 && p.weekNumber !== targetWeekNumber) continue;
+          hasManualPayment = true;
+          manualPaid += p.amount;
+        }
+      }
+
+      let loanFalla = 0;
+      let loanRecuperado = 0;
+      if (expectedForLoan > 0 && hasManualPayment) {
+        if (manualPaid < expectedForLoan) {
+          loanFalla = expectedForLoan - manualPaid;
+        } else {
+          loanRecuperado = manualPaid - expectedForLoan;
+        }
+      }
+
+      loanRecuperado += calculateLoanRecuperadoForWeek(loan, plan, activePlazaWeekDate, targetWeekNumber, expectedForLoan);
+      const loanAdelEnt = calculateLoanAdelantoEntranteForWeek(loan, activePlazaWeekDate, targetWeekNumber, plan.termInWeeks);
+      const loanSemExt = calculateLoanSemanaExtraCollectedInWeek(loan, plan, activePlazaWeekDate);
+
+      if (loanRecuperado > 0.001) {
+        recuperadoRows.push({
+          loanId: loan.id,
+          date: dateLabel,
+          sortDate: loan.startDate,
+          name: clientName,
+          amount: Math.round(loanRecuperado * 100) / 100,
+        });
+      }
+      if (loanAdelEnt > 0.001) {
+        entrantesRows.push({
+          loanId: loan.id,
+          date: dateLabel,
+          sortDate: loan.startDate,
+          name: clientName,
+          amount: Math.round(loanAdelEnt * 100) / 100,
+        });
+      }
+      if (loanSemExt > 0.001) {
+        semExtCollected += loanSemExt;
+        semExtRows.push({
+          loanId: loan.id,
+          date: dateLabel,
+          sortDate: loan.startDate,
+          name: clientName,
+          amount: Math.round(loanSemExt * 100) / 100,
+        });
+      }
+      if (loanFalla > 0.001) {
+        fallaRows.push({
+          loanId: loan.id,
+          date: dateLabel,
+          sortDate: loan.startDate,
+          name: clientName,
+          amount: Math.round(loanFalla * 100) / 100,
+        });
+      }
+    }
+
+    const byDateThenName = (a: SummaryConceptRow, b: SummaryConceptRow) =>
+      a.sortDate.localeCompare(b.sortDate) || a.name.localeCompare(b.name);
+    recuperadoRows.sort(byDateThenName);
+    entrantesRows.sort(byDateThenName);
+    semExtRows.sort(byDateThenName);
+    fallaRows.sort(byDateThenName);
+
     return {
       venta: metrics.venta || 0,
       falla: metrics.falla || 0,
       adelEnt: metrics.adelEnt || 0,
       recuperado: metrics.recuperado || 0,
       semExt: semExtCollected,
+      recuperadoRows,
+      entrantesRows,
+      semExtRows,
+      fallaRows,
     };
   }, [
     summaryDialogOpen,
@@ -546,6 +749,7 @@ export function LoansClientPage({ initialClients, initialLoanPlans, initialPlaza
     activePlazaWeekStr,
     activePlazaWeekDate,
     loans,
+    clients,
     loanPlans,
     loanPlansMap,
     data?.config,
@@ -2752,71 +2956,65 @@ export function LoansClientPage({ initialClients, initialLoanPlans, initialPlaza
     )}
 
     <Dialog open={summaryDialogOpen} onOpenChange={setSummaryDialogOpen}>
-        <DialogContent className="sm:max-w-[380px] p-4 gap-3 rounded-xl">
+        <DialogContent className="sm:max-w-[780px] max-h-[85dvh] overflow-y-auto overscroll-contain p-4 gap-3 rounded-xl">
             <DialogHeader className="space-y-1 text-left pr-6">
-                <DialogTitle className="text-sm font-bold uppercase tracking-wide text-foreground">
-                    Resumen — {selectedPromotoraObj?.name || 'Grupo'}
-                </DialogTitle>
-                <DialogDescription className="text-[11px] text-muted-foreground">
-                    {activePlazaWeekStr ? `Semana activa: ${formatWeekLabelDMY(activePlazaWeekStr)}` : 'Semana activa en curso'}
-                </DialogDescription>
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                    <div>
+                        <DialogTitle className="text-sm font-bold uppercase tracking-wide text-foreground">
+                            Resumen — {selectedPromotoraObj?.name || 'Grupo'}
+                        </DialogTitle>
+                        <DialogDescription className="text-[11px] text-muted-foreground">
+                            {activePlazaWeekStr ? `Semana activa: ${formatWeekLabelDMY(activePlazaWeekStr)}` : 'Semana activa en curso'}
+                        </DialogDescription>
+                    </div>
+                    <div className="inline-flex items-center rounded border border-border overflow-hidden text-xs">
+                        <span className="px-2 py-1 bg-muted/40 text-[10px] font-bold uppercase tracking-wider text-muted-foreground border-r border-border">
+                            Venta
+                        </span>
+                        <span className="px-2.5 py-1 bg-black text-white text-[11px] font-bold tabular-nums">
+                            {formatCurrency(promotoraActiveWeekSummary.venta)}
+                        </span>
+                    </div>
+                </div>
             </DialogHeader>
 
-            <div className="border rounded-lg overflow-hidden">
-                <Table>
-                    <TableHeader>
-                        <TableRow className="bg-muted/40 hover:bg-muted/40 h-8">
-                            <TableHead className="h-8 px-3 py-1 text-[10px] font-bold uppercase tracking-wider text-muted-foreground">
-                                Concepto
-                            </TableHead>
-                            <TableHead className="h-8 px-3 py-1 text-right text-[10px] font-bold uppercase tracking-wider text-muted-foreground">
-                                Importe
-                            </TableHead>
-                        </TableRow>
-                    </TableHeader>
-                    <TableBody>
-                        <TableRow className="h-9">
-                            <TableCell className="px-3 py-1.5 text-xs font-medium text-foreground">
-                                Venta
-                            </TableCell>
-                            <TableCell className="px-3 py-1.5 text-right text-xs font-semibold tabular-nums text-foreground">
-                                {formatCurrency(promotoraActiveWeekSummary.venta)}
-                            </TableCell>
-                        </TableRow>
-                        <TableRow className="h-9">
-                            <TableCell className="px-3 py-1.5 text-xs font-medium text-foreground">
-                                Falla
-                            </TableCell>
-                            <TableCell className="px-3 py-1.5 text-right text-xs font-semibold tabular-nums text-foreground">
-                                {formatCurrency(promotoraActiveWeekSummary.falla)}
-                            </TableCell>
-                        </TableRow>
-                        <TableRow className="h-9">
-                            <TableCell className="px-3 py-1.5 text-xs font-medium text-foreground">
-                                Adelantos Entrantes
-                            </TableCell>
-                            <TableCell className="px-3 py-1.5 text-right text-xs font-semibold tabular-nums text-foreground">
-                                {formatCurrency(promotoraActiveWeekSummary.adelEnt)}
-                            </TableCell>
-                        </TableRow>
-                        <TableRow className="h-9">
-                            <TableCell className="px-3 py-1.5 text-xs font-medium text-foreground">
-                                Recuperados
-                            </TableCell>
-                            <TableCell className="px-3 py-1.5 text-right text-xs font-semibold tabular-nums text-foreground">
-                                {formatCurrency(promotoraActiveWeekSummary.recuperado)}
-                            </TableCell>
-                        </TableRow>
-                        <TableRow className="h-9">
-                            <TableCell className="px-3 py-1.5 text-xs font-medium text-foreground">
-                                Semana Extra
-                            </TableCell>
-                            <TableCell className="px-3 py-1.5 text-right text-xs font-semibold tabular-nums text-foreground">
-                                {formatCurrency(promotoraActiveWeekSummary.semExt)}
-                            </TableCell>
-                        </TableRow>
-                    </TableBody>
-                </Table>
+            <div className="grid grid-cols-1 md:grid-cols-2 gap-3 items-start">
+                <div className="flex flex-col gap-3 min-w-0">
+                    <SummaryConceptBox
+                        id="summary-box-recuperado"
+                        title="Recuperado"
+                        amountHeader="Abono"
+                        rows={promotoraActiveWeekSummary.recuperadoRows}
+                        total={promotoraActiveWeekSummary.recuperado}
+                        formatCurrency={formatCurrency}
+                    />
+                    <SummaryConceptBox
+                        id="summary-box-entrantes"
+                        title="Entrantes (Adelantos)"
+                        amountHeader="Abono"
+                        rows={promotoraActiveWeekSummary.entrantesRows}
+                        total={promotoraActiveWeekSummary.adelEnt}
+                        formatCurrency={formatCurrency}
+                    />
+                </div>
+                <div className="flex flex-col gap-3 min-w-0">
+                    <SummaryConceptBox
+                        id="summary-box-semanas-extras"
+                        title="Semanas Extras"
+                        amountHeader="Abono"
+                        rows={promotoraActiveWeekSummary.semExtRows}
+                        total={promotoraActiveWeekSummary.semExt}
+                        formatCurrency={formatCurrency}
+                    />
+                    <SummaryConceptBox
+                        id="summary-box-falla"
+                        title="Falla"
+                        amountHeader="Fallo"
+                        rows={promotoraActiveWeekSummary.fallaRows}
+                        total={promotoraActiveWeekSummary.falla}
+                        formatCurrency={formatCurrency}
+                    />
+                </div>
             </div>
 
             <DialogFooter className="pt-1">
