@@ -5,7 +5,7 @@ import Link from 'next/link';
 import { cn } from '@/lib/utils';
 import { useAuth } from '@/hooks/use-auth';
 import type { UserPermissions } from '@/lib/types';
-import { LayoutGrid, Users, Landmark, FileWarning, Wallet, Settings, Activity, Search, History, Coins, Megaphone, UserCheck, Printer, ShieldCheck, FileSpreadsheet, Lock, BarChart3, Gift, ReceiptText, Settings2, Briefcase, type LucideIcon } from 'lucide-react';
+import { LayoutGrid, Users, Landmark, FileWarning, Wallet, Settings, Activity, Search, History, Coins, Megaphone, UserCheck, Printer, ShieldCheck, FileSpreadsheet, Lock, BarChart3, Gift, ReceiptText, Settings2, Briefcase, FileCheck2, type LucideIcon } from 'lucide-react';
 
 import { useState, useEffect, useMemo } from 'react';
 
@@ -31,6 +31,7 @@ export const allLinks: { href: string; label: string; id: string, icon: LucideIc
   // Gestión
   { href: '/inicio/imprenta', label: 'Imprenta', id: 'imprenta', icon: Printer },
   { href: '/inicio/aguinaldos', label: 'Aguinaldos', id: 'aguinaldos', icon: Gift },
+  { href: '/inicio/prestamos-pagados', label: 'Prestamos Pag/Liq', id: 'prestamosPagLiq', icon: FileCheck2 },
   { href: '/inicio/precaptura', label: 'Precaptura', id: 'precaptura', icon: FileSpreadsheet },
   { href: '/inicio/gastos', label: 'Gastos', id: 'gastos', icon: ReceiptText },
   { href: '/inicio/cierre-semanal', label: 'Cierre Semanal', id: 'cierreSemanal', icon: Lock },
@@ -92,6 +93,7 @@ export function MainNav({
       // Gestión
       imprenta: 'gestion',
       aguinaldos: 'gestion',
+      prestamosPagLiq: 'gestion',
       precaptura: 'gestion',
       gastos: 'gestion',
       cierreSemanal: 'gestion',
@@ -123,6 +125,10 @@ export function MainNav({
 
     if (link.id === 'aguinaldos') {
         return appUser.permissions ? (appUser.permissions.aguinaldos ?? true) : true;
+    }
+
+    if (link.id === 'prestamosPagLiq') {
+        return appUser.permissions ? (appUser.permissions.prestamosPagLiq ?? true) : true;
     }
 
     if (link.id === 'gastos') {

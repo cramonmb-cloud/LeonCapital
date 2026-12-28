@@ -213,6 +213,7 @@ export type UserPermissions = {
     cierreSemanal: boolean;
     resumen: boolean;
     aguinaldos?: boolean;
+    prestamosPagLiq?: boolean;
     unlockLoans?: boolean;
     gastos?: boolean;
     // Granular settings

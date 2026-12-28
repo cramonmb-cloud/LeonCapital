@@ -72,6 +72,7 @@ export default function DashboardLayout({
       // Gestión
       imprenta: 'gestion',
       aguinaldos: 'gestion',
+      prestamosPagLiq: 'gestion',
       precaptura: 'gestion',
       gastos: 'gestion',
       cierreSemanal: 'gestion',

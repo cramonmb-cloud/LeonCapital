@@ -201,6 +201,7 @@ export function SettingsClientPage({ initialConfig, mode = 'system' }: SettingsC
             // Gestión
             imprenta: 'gestion',
             aguinaldos: 'gestion',
+            prestamosPagLiq: 'gestion',
             precaptura: 'gestion',
             gastos: 'gestion',
             cierreSemanal: 'gestion',
