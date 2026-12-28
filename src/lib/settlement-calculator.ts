@@ -1,6 +1,6 @@
 import type { Loan, LoanPlan, AppConfig, PromotoraSettlement, PrecapturaRow } from '@/lib/types';
 import { addWeeksToWeekStr } from '@/lib/closure-utils';
-import { getSaturdayOfWeek, getMexicoNow, parseLocalDate, getLoanAbonoSalienteForWeek, getLoanSemanaExtraPaidAmountForWeek, getPaymentCollectionDate, calculateLoanAdelantoEntranteForWeek, calculateLoanRecuperadoForWeek, isLoanHiddenFromSheets } from '@/lib/utils';
+import { getSaturdayOfWeek, getMexicoNow, parseLocalDate, getLoanAbonoSalienteForWeek, getLoanSemanaExtraPaidAmountForWeek, getPaymentCollectionDate, calculateLoanAdelantoEntranteForWeek, calculateLoanRecuperadoForWeek, isLoanHiddenFromSheets, shouldIncludeAbonosSalientesInDebe } from '@/lib/utils';
 
 const MIN_LOAN_START_MS = new Date(2026, 2, 1, 0, 0, 0, 0).getTime(); // 2026-03-01 local
 
@@ -85,7 +85,10 @@ export function computePromotoraWeekMetrics({
         parseLocalDate(l.startDate).getTime() >= MIN_LOAN_START_MS
       );
 
+  const includeSalientesInDebe = shouldIncludeAbonosSalientesInDebe(config);
+
   let realDebeEntregar = 0;
+  let realGrossDebeEntregar = 0;
   let realAdelSal = 0;
   let realFalla = 0;
   let realEfectivo = 0;
@@ -110,6 +113,7 @@ export function computePromotoraWeekMetrics({
     const expectedForLoan = breakdown.isActive ? breakdown.netDebe : 0;
     realDebeEntregar += expectedForLoan;
     if (breakdown.isActive) {
+      realGrossDebeEntregar += breakdown.expectedQuota;
       realAdelSal += breakdown.abonoSaliente;
     }
 
@@ -176,7 +180,8 @@ export function computePromotoraWeekMetrics({
   }
 
   const prevDebt = prevSettlement ? (Number(prevSettlement.deuda) || 0) : 0;
-  const abonoSemanal = realDebeEntregar;
+  const abonoSemanal = includeSalientesInDebe ? realGrossDebeEntregar : realDebeEntregar;
+  const netDebeForCash = prevDebt + realDebeEntregar;
 
   let debeEntregar = prevDebt + abonoSemanal;
   let falla = realFalla;
@@ -189,10 +194,13 @@ export function computePromotoraWeekMetrics({
   let supervisionPercent = 0;
   let comicion = 0;
   let supervision = 0;
-  let efectivo = Math.max(0, debeEntregar - falla);
+  let efectivo = Math.max(0, netDebeForCash - falla);
   let total = efectivo + recuperado;
-  let diferencia = total - debeEntregar;
-  let deuda = Math.max(0, debeEntregar - efectivo);
+  let diferencia = total - netDebeForCash;
+  let deuda = Math.max(0, netDebeForCash - efectivo);
+
+  const getNetBaseForCash = (debeVal: number, salVal: number) =>
+    includeSalientesInDebe ? Math.max(0, debeVal - salVal) : debeVal;
 
   // Apply precaptura row overrides if present
   if (precapturaRow) {
@@ -212,10 +220,11 @@ export function computePromotoraWeekMetrics({
     if (precapturaRow.adelantosSalientes !== undefined) adelSal = Number(precapturaRow.adelantosSalientes);
     if (precapturaRow.semanaExtra !== undefined) semExt = Number(precapturaRow.semanaExtra);
 
-    efectivo = Math.max(0, debeEntregar - falla);
+    const effNetBase = getNetBaseForCash(debeEntregar, adelSal);
+    efectivo = Math.max(0, effNetBase - falla);
     total = precapturaRow.totalEntregar !== undefined ? Number(precapturaRow.totalEntregar) : (efectivo + recuperado);
-    diferencia = precapturaRow.diferencia !== undefined ? Number(precapturaRow.diferencia) : (total - debeEntregar);
-    deuda = Math.max(0, debeEntregar - efectivo);
+    diferencia = precapturaRow.diferencia !== undefined ? Number(precapturaRow.diferencia) : (total - effNetBase);
+    deuda = Math.max(0, effNetBase - efectivo);
   } else if (savedSettlement) {
     if (savedSettlement.venta !== undefined && (Number(savedSettlement.venta) > 0 || realVenta === 0)) {
       venta = Number(savedSettlement.venta);
@@ -245,6 +254,8 @@ export function computePromotoraWeekMetrics({
       debeEntregar = prevDebt + abonoSemanal;
     }
 
+    const effNetBase = savedSettlement.isClosed ? getNetBaseForCash(debeEntregar, adelSal) : netDebeForCash;
+
     if (savedSettlement.falla !== undefined && savedSettlement.isClosed) {
       falla = Number(savedSettlement.falla);
     }
@@ -257,7 +268,7 @@ export function computePromotoraWeekMetrics({
     if (savedSettlement.efectivo !== undefined && savedSettlement.isClosed) {
       efectivo = Number(savedSettlement.efectivo);
     } else {
-      efectivo = Math.max(0, debeEntregar - falla);
+      efectivo = Math.max(0, effNetBase - falla);
     }
 
     if (savedSettlement.total !== undefined && savedSettlement.isClosed) {
@@ -269,13 +280,13 @@ export function computePromotoraWeekMetrics({
     if (savedSettlement.diferencia !== undefined && savedSettlement.isClosed) {
       diferencia = Number(savedSettlement.diferencia);
     } else {
-      diferencia = total - debeEntregar;
+      diferencia = total - effNetBase;
     }
 
     if (savedSettlement.deuda !== undefined && savedSettlement.isClosed) {
       deuda = Number(savedSettlement.deuda);
     } else {
-      deuda = Math.max(0, debeEntregar - efectivo);
+      deuda = Math.max(0, effNetBase - efectivo);
     }
 
     if (savedSettlement.semExt !== undefined) semExt = Number(savedSettlement.semExt);

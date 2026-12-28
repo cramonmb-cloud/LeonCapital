@@ -277,6 +277,7 @@ export type AppConfig = {
   guarantorAuthCodeUpdatedAt?: string;
   extraWeekMissedThreshold?: number;
   roundWeeklyQuota?: boolean;
+  debeIncludeAbonosSalientes?: boolean;
   closureStartWeek?: string;
   weeklySheetDesign?: 'design1' | 'design2';
   weeklySheetShowLogo?: boolean;

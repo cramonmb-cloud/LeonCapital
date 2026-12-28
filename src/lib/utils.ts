@@ -579,6 +579,10 @@ export function shouldRoundWeeklyQuota(config?: { roundWeeklyQuota?: boolean } |
   return config?.roundWeeklyQuota ?? true;
 }
 
+export function shouldIncludeAbonosSalientesInDebe(config?: { debeIncludeAbonosSalientes?: boolean } | null): boolean {
+  return Boolean(config?.debeIncludeAbonosSalientes);
+}
+
 export function calculateWeeklyQuota(
   amount: number | undefined,
   weeklyPaymentRate: number | undefined,
@@ -807,9 +811,10 @@ export function calculatePromotoraWeeklyDebeAndAbonosSalientes(
   targetWeekSaturdayDate: Date | string,
   loans: Array<{ promotoraId?: string; startDate: any; amount: number; loanPlanId: string; payments?: any[]; hasPenalty?: boolean; status?: string; extraWeekWaived?: boolean; condonedWeekDate?: string; condonedHideFromSheets?: boolean }>,
   loanPlans: Array<{ id: string; termInWeeks: number; weeklyPaymentRate: number }>,
-  config?: { extraWeekMissedThreshold?: number; roundWeeklyQuota?: boolean } | null
+  config?: { extraWeekMissedThreshold?: number; roundWeeklyQuota?: boolean; debeIncludeAbonosSalientes?: boolean } | null
 ): { totalExpectedQuota: number; totalAbonosSalientes: number; totalDebeEntregar: number; totalSemExt: number; totalAbonosEntrantes: number } {
   const pLoans = loans.filter(l => l.promotoraId === promotoraId && !isLoanHiddenFromSheets(l));
+  const includeSalientesInDebe = shouldIncludeAbonosSalientesInDebe(config);
   let totalExpectedQuota = 0;
   let totalAbonosSalientes = 0;
   let totalDebeEntregar = 0;
@@ -825,7 +830,7 @@ export function calculatePromotoraWeeklyDebeAndAbonosSalientes(
     if (breakdown.isActive) {
       totalExpectedQuota += breakdown.expectedQuota;
       totalAbonosSalientes += breakdown.abonoSaliente;
-      totalDebeEntregar += breakdown.netDebe;
+      totalDebeEntregar += includeSalientesInDebe ? breakdown.expectedQuota : breakdown.netDebe;
     }
     const extraPaid = getLoanSemanaExtraPaidAmountForWeek(loan, plan, targetWeekSaturdayDate, config);
     totalSemExt += extraPaid;

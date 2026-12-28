@@ -43,10 +43,10 @@ import { Input } from '@/components/ui/input';
 import { Textarea } from '@/components/ui/textarea';
 import { Switch } from '@/components/ui/switch';
 import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
-import { Trash2, Loader2, Image as ImageIcon, Pencil, History, ShieldAlert, Building2, MessageSquare, Sparkles, RefreshCcw, AlertTriangle, AlertCircle, CalendarClock, Download, Upload, FileJson, User, UserCheck, MapPin, Route, Building, ChevronUp, ChevronDown, Key, Printer, Users } from "lucide-react";
+import { Trash2, Loader2, Image as ImageIcon, Pencil, History, ShieldAlert, Building2, MessageSquare, Sparkles, RefreshCcw, AlertTriangle, AlertCircle, CalendarClock, Download, Upload, FileJson, User, UserCheck, MapPin, Route, Building, ChevronUp, ChevronDown, Key, Printer, Users, Calculator } from "lucide-react";
 import { ImageUploadButton } from "./image-upload-button";
 import { useToast } from "@/hooks/use-toast";
-import { deleteAllDataAction, saveLogoAction, saveAppNameAction, saveWeeklySheetDesignAction, saveGuarantorLimitAction, saveExtraWeekThresholdAction, rotateGuarantorAuthCodeNowAction, accumulateAllSystemPaymentsAction, saveWhatsAppTemplateAction, revertExtraWeekPaymentsAction, importBackupAction, savePlazaWhatsAppTemplatesAction, saveMenuConfigAction, saveMenuColorsAction, saveStaffTypesAction, saveImprentaUrlAction, mergeDuplicateClientsAction } from "@/app/inicio/ajustes/actions";
+import { deleteAllDataAction, saveLogoAction, saveAppNameAction, saveWeeklySheetDesignAction, saveGuarantorLimitAction, saveExtraWeekThresholdAction, saveDebeSettingsAction, rotateGuarantorAuthCodeNowAction, accumulateAllSystemPaymentsAction, saveWhatsAppTemplateAction, revertExtraWeekPaymentsAction, importBackupAction, savePlazaWhatsAppTemplatesAction, saveMenuConfigAction, saveMenuColorsAction, saveStaffTypesAction, saveImprentaUrlAction, mergeDuplicateClientsAction } from "@/app/inicio/ajustes/actions";
 import { useRouter } from "next/navigation";
 import type { AppConfig, WhatsAppTemplates } from "@/lib/types";
 import { Separator } from "./ui/separator";
@@ -291,6 +291,9 @@ export function SettingsClientPage({ initialConfig, mode = 'system' }: SettingsC
     const [roundWeeklyQuotaState, setRoundWeeklyQuotaState] = useState<boolean>(
         initialConfig?.roundWeeklyQuota ?? true
     );
+    const [debeIncludeSalientesState, setDebeIncludeSalientesState] = useState<boolean>(
+        Boolean(initialConfig?.debeIncludeAbonosSalientes)
+    );
     const [weeklySheetDesignState, setWeeklySheetDesignState] = useState<'design1' | 'design2'>(
         initialConfig?.weeklySheetDesign === 'design2' ? 'design2' : 'design1'
     );
@@ -313,6 +316,9 @@ export function SettingsClientPage({ initialConfig, mode = 'system' }: SettingsC
         if (initialConfig?.roundWeeklyQuota !== undefined) {
             setRoundWeeklyQuotaState(Boolean(initialConfig.roundWeeklyQuota));
         }
+        if (initialConfig?.debeIncludeAbonosSalientes !== undefined) {
+            setDebeIncludeSalientesState(Boolean(initialConfig.debeIncludeAbonosSalientes));
+        }
         if (initialConfig?.weeklySheetDesign) {
             setWeeklySheetDesignState(initialConfig.weeklySheetDesign === 'design2' ? 'design2' : 'design1');
         }
@@ -331,6 +337,9 @@ export function SettingsClientPage({ initialConfig, mode = 'system' }: SettingsC
         if (systemData?.config?.roundWeeklyQuota !== undefined) {
             setRoundWeeklyQuotaState(Boolean(systemData.config.roundWeeklyQuota));
         }
+        if (systemData?.config?.debeIncludeAbonosSalientes !== undefined) {
+            setDebeIncludeSalientesState(Boolean(systemData.config.debeIncludeAbonosSalientes));
+        }
         if (systemData?.config?.weeklySheetDesign) {
             setWeeklySheetDesignState(systemData.config.weeklySheetDesign === 'design2' ? 'design2' : 'design1');
         }
@@ -343,6 +352,7 @@ export function SettingsClientPage({ initialConfig, mode = 'system' }: SettingsC
     }, [
         systemData?.config?.extraWeekMissedThreshold,
         systemData?.config?.roundWeeklyQuota,
+        systemData?.config?.debeIncludeAbonosSalientes,
         systemData?.config?.weeklySheetDesign,
         systemData?.config?.weeklySheetShowLogo,
         systemData?.config?.weeklySheetLogoUrl,
@@ -456,6 +466,21 @@ export function SettingsClientPage({ initialConfig, mode = 'system' }: SettingsC
             const result = await saveExtraWeekThresholdAction(val, roundWeeklyQuotaState);
             if (result.success) {
                 toast({ title: 'Configuración Guardada', description: result.message });
+                router.refresh();
+            } else throw new Error(result.message);
+        } catch (error: any) {
+            toast({ variant: 'destructive', title: 'Error', description: error.message });
+        } finally {
+            setIsSaving(false);
+        }
+    };
+
+    const onSaveDebeSettings = async () => {
+        setIsSaving(true);
+        try {
+            const result = await saveDebeSettingsAction(debeIncludeSalientesState);
+            if (result.success) {
+                toast({ title: 'Regla de Debes Guardada', description: result.message });
                 router.refresh();
             } else throw new Error(result.message);
         } catch (error: any) {
@@ -1370,6 +1395,85 @@ export function SettingsClientPage({ initialConfig, mode = 'system' }: SettingsC
                                     <Button onClick={onSaveExtraWeekThreshold} disabled={isSaving} className="bg-primary hover:bg-primary/95 font-bold h-10 px-6 rounded-lg">
                                         {isSaving ? <Loader2 className="mr-2 h-4 w-4 animate-spin" /> : <Pencil className="mr-2 h-4 w-4" />}
                                         Guardar Regla de Semana Extra
+                                    </Button>
+                                </div>
+                            </CardContent>
+                        </Card>
+
+                        <Card className="shadow-lg border-primary/10">
+                            <CardHeader className="bg-primary/5 border-b mb-6">
+                                <CardTitle className="flex items-center gap-2 text-xl">
+                                    <Calculator className="h-5 w-5 text-primary" /> Reglas de Debes y Determinación
+                                </CardTitle>
+                                <CardDescription>
+                                    Define cómo se calcula la columna <strong>Debe Entregar</strong> en Debes, PDF de Borrador Debe (Determinación de Fondos), PDF Consolidado de Debes, Precaptura, Resumen Operativo y MCP.
+                                </CardDescription>
+                            </CardHeader>
+                            <CardContent className="space-y-6">
+                                <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
+                                    <button
+                                        type="button"
+                                        onClick={() => setDebeIncludeSalientesState(false)}
+                                        className={cn(
+                                            "flex flex-col items-start text-left p-4 rounded-2xl border-2 transition-all gap-2.5 bg-card",
+                                            !debeIncludeSalientesState
+                                                ? "border-primary bg-primary/5 shadow-sm"
+                                                : "border-border hover:border-foreground/25 text-muted-foreground hover:text-foreground"
+                                        )}
+                                    >
+                                        <div className="flex items-center justify-between w-full gap-2">
+                                            <span className="text-sm font-black text-foreground">Neto · Descontar adelantos salientes</span>
+                                            <span className="text-[10px] font-bold uppercase px-2 py-0.5 rounded-full bg-slate-100 dark:bg-zinc-800 text-slate-700 dark:text-zinc-300 shrink-0">
+                                                Por defecto
+                                            </span>
+                                        </div>
+                                        <p className="text-xs text-muted-foreground leading-relaxed">
+                                            Resta los abonos adelantados de semanas anteriores dentro del <strong>Debe Entregar</strong>.
+                                        </p>
+                                        <div className="w-full rounded-lg border bg-background/80 px-3 py-2 text-[11px] space-y-0.5 tabular-nums text-foreground">
+                                            <div className="flex justify-between"><span>Cuota base:</span><span className="font-semibold">$10,000</span></div>
+                                            <div className="flex justify-between"><span>Adelanto saliente:</span><span className="font-semibold">$1,000</span></div>
+                                            <div className="flex justify-between border-t pt-0.5 mt-0.5 font-bold"><span>Debe Entregar:</span><span>$9,000</span></div>
+                                            <div className="flex justify-between text-muted-foreground"><span>Efectivo (falla $500):</span><span>$8,500</span></div>
+                                        </div>
+                                    </button>
+
+                                    <button
+                                        type="button"
+                                        onClick={() => setDebeIncludeSalientesState(true)}
+                                        className={cn(
+                                            "flex flex-col items-start text-left p-4 rounded-2xl border-2 transition-all gap-2.5 bg-card",
+                                            debeIncludeSalientesState
+                                                ? "border-primary bg-primary/5 shadow-sm"
+                                                : "border-border hover:border-foreground/25 text-muted-foreground hover:text-foreground"
+                                        )}
+                                    >
+                                        <div className="flex items-center justify-between w-full gap-2">
+                                            <span className="text-sm font-black text-foreground">Bruto · Sumar todo el Debe</span>
+                                            <span className="text-[10px] font-bold uppercase px-2 py-0.5 rounded-full bg-zinc-900 text-white dark:bg-zinc-100 dark:text-zinc-900 shrink-0">
+                                                Sin descontar
+                                            </span>
+                                        </div>
+                                        <p className="text-xs text-muted-foreground leading-relaxed">
+                                            Muestra la suma completa del Debe en <strong>Debe Entregar</strong> y los adelantos salientes aparte, sin inflar Falla ni Deuda.
+                                        </p>
+                                        <div className="w-full rounded-lg border bg-background/80 px-3 py-2 text-[11px] space-y-0.5 tabular-nums text-foreground">
+                                            <div className="flex justify-between"><span>Cuota base:</span><span className="font-semibold">$10,000</span></div>
+                                            <div className="flex justify-between"><span>Adelanto saliente (aparte):</span><span className="font-semibold">$1,000</span></div>
+                                            <div className="flex justify-between border-t pt-0.5 mt-0.5 font-bold"><span>Debe Entregar:</span><span>$10,000</span></div>
+                                            <div className="flex justify-between text-muted-foreground"><span>Efectivo (falla $500):</span><span>$8,500</span></div>
+                                        </div>
+                                    </button>
+                                </div>
+
+                                <div className="rounded-xl border border-slate-200 dark:border-zinc-800 bg-muted/40 p-3 text-xs text-muted-foreground leading-relaxed">
+                                    Las semanas ya cerradas conservan su foto histórica guardada. Este ajuste solo aplica a cálculos abiertos, nuevos borradores y cierres futuros.
+                                </div>
+
+                                <div className="flex justify-end pt-4 border-t">
+                                    <Button onClick={onSaveDebeSettings} disabled={isSaving} className="bg-primary hover:bg-primary/95 font-bold h-10 px-6 rounded-lg">
+                                        {isSaving ? <Loader2 className="mr-2 h-4 w-4 animate-spin" /> : <Pencil className="mr-2 h-4 w-4" />}
+                                        Guardar Reglas de Debe
                                     </Button>
                                 </div>
                             </CardContent>

@@ -490,6 +490,29 @@ export async function saveExtraWeekThresholdAction(threshold: number, roundWeekl
     }
 }
 
+export async function saveDebeSettingsAction(debeIncludeAbonosSalientes: boolean) {
+    try {
+        const flag = Boolean(debeIncludeAbonosSalientes);
+        const configRef = doc(db, 'config', 'main');
+        await setDoc(configRef, { debeIncludeAbonosSalientes: flag }, { merge: true });
+        revalidateTag(CACHE_TAG_METADATA);
+        revalidatePath('/inicio/ajustes');
+        revalidatePath('/inicio/debes');
+        revalidatePath('/inicio/precaptura');
+        revalidatePath('/inicio/resumen');
+        revalidatePath('/inicio/cierre-semanal');
+        revalidatePath('/inicio/prestamos');
+        return {
+            success: true,
+            message: flag
+                ? 'Regla de Debe actualizada: se sumará TODO el Debe sin descontar adelantos salientes.'
+                : 'Regla de Debe actualizada: se descontarán los adelantos salientes del Debe Entregar.',
+        };
+    } catch (error: any) {
+        return { success: false, message: `Error al guardar la configuración de Debes: ${error.message}` };
+    }
+}
+
 export async function getOrRotateGuarantorAuthCodeAction(): Promise<{ code: string; updatedAt: string; rotated: boolean }> {
     try {
         const configRef = doc(db, 'config', 'main');

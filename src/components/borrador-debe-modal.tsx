@@ -15,7 +15,7 @@ import { Label } from '@/components/ui/label';
 import { RadioGroup, RadioGroupItem } from '@/components/ui/radio-group';
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from '@/components/ui/select';
 import { useToast } from '@/hooks/use-toast';
-import { getSaturdayOfWeek, calculatePromotoraWeeklyDebeAndAbonosSalientes } from '@/lib/utils';
+import { getSaturdayOfWeek, calculatePromotoraWeeklyDebeAndAbonosSalientes, shouldIncludeAbonosSalientesInDebe } from '@/lib/utils';
 import type { Plaza, Localidad, Promotora, Loan, LoanPlan } from '@/lib/types';
 import { FileText, Printer, Building, MapPin, Calendar, Layers, FileSpreadsheet, Loader2, CheckSquare, Square } from 'lucide-react';
 import { buildDeterminacionFondosDoc } from '@/lib/determinacion-fondos-pdf';
@@ -519,6 +519,14 @@ export function BorradorDebeModal({
                 </div>
               </div>
             </RadioGroup>
+          </div>
+
+          <div className="rounded-xl border border-slate-200 bg-slate-50 px-3 py-2 text-[11px] text-slate-600 leading-snug">
+            <span className="font-bold text-slate-800">Regla de Debe Entregar:</span>{' '}
+            {shouldIncludeAbonosSalientesInDebe(config)
+              ? 'Bruto (suma todo el Debe sin descontar adelantos salientes).'
+              : 'Neto (descuenta adelantos salientes del Debe Entregar).'}{' '}
+            <span className="text-slate-500">Configurable en Ajustes → Reglas de Debes y Determinación.</span>
           </div>
         </div>
 

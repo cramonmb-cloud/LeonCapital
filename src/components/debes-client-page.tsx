@@ -10,7 +10,7 @@ import { useToast } from '@/hooks/use-toast';
 import { useRealtimeData } from '@/hooks/use-realtime-data';
 import { collection, query, where, onSnapshot, doc } from 'firebase/firestore';
 import { db } from '@/lib/firebase';
-import { cn, getSaturdayOfWeek, getMexicoNow, getExtraWeekThreshold, getLoanAbonoSalienteForWeek, isLoanInSemanaExtraForWeek, getLoanSemanaExtraPaidAmountForWeek, getPaymentCollectionDate, calculateLoanAdelantoEntranteForWeek, calculateLoanRecuperadoForWeek, isLoanHiddenFromSheets } from '@/lib/utils';
+import { cn, getSaturdayOfWeek, getMexicoNow, getExtraWeekThreshold, getLoanAbonoSalienteForWeek, isLoanInSemanaExtraForWeek, getLoanSemanaExtraPaidAmountForWeek, getPaymentCollectionDate, calculateLoanAdelantoEntranteForWeek, calculateLoanRecuperadoForWeek, isLoanHiddenFromSheets, shouldIncludeAbonosSalientesInDebe } from '@/lib/utils';
 import { getActiveOperationalWeekForPlaza, getClosureStartWeek, getMaxActiveOperationalWeekAcrossPlazas, getWeekSaturdayDate, toWeekStr } from '@/lib/closure-utils';
 import type { Client, LoanPlan, Loan, Plaza, Localidad, Promotora, PromotoraSettlement, AppConfig, WeeklyClosure } from '@/lib/types';
 import { saveSettlementAction, deleteSettlementAction, deleteGroupSettlementsAction } from '@/app/inicio/debes/actions';
@@ -515,7 +515,11 @@ export function DebesClientPage({
         const local = (weekStr === selectedWeek) ? (overrides[pId] || {}) : {};
         const weekTime = week.getTime();
 
+        const activeCfg = realtime?.config || liveConfig || initialConfig;
+        const includeSalientesInDebe = shouldIncludeAbonosSalientesInDebe(activeCfg);
+
         let realDebeEntregar = 0;
+        let realGrossDebeEntregar = 0;
         let realAdelSal = 0;
         let realFalla = 0;
         let realEfectivo = 0;
@@ -527,12 +531,13 @@ export function DebesClientPage({
           const plan = loanPlansMap.get(loan.loanPlanId);
           if (!plan) return;
 
-          const breakdown = getLoanAbonoSalienteForWeek(loan, plan, week, realtime?.config);
+          const breakdown = getLoanAbonoSalienteForWeek(loan, plan, week, activeCfg);
           const targetWeekNumber = breakdown.targetWeekNumber;
 
           const expectedForLoan = breakdown.isActive ? breakdown.netDebe : 0;
           realDebeEntregar += expectedForLoan;
           if (breakdown.isActive) {
+            realGrossDebeEntregar += breakdown.expectedQuota;
             realAdelSal += breakdown.abonoSaliente;
           }
 
@@ -600,7 +605,8 @@ export function DebesClientPage({
         });
 
         const ventaVal = ventaByWeekTime.get(weekTime) || 0;
-        const abonoSemanalVal = realDebeEntregar;
+        const abonoSemanalVal = includeSalientesInDebe ? realGrossDebeEntregar : realDebeEntregar;
+        const prevDeuda = index === 0 ? 0 : computedChronoRows[index - 1].deuda;
 
         let debeEntregar = 0;
         if (index === 0) {
@@ -613,8 +619,7 @@ export function DebesClientPage({
           if (local.debeEntregar !== undefined) {
             debeEntregar = local.debeEntregar;
           } else {
-            const prevRow = computedChronoRows[index - 1];
-            debeEntregar = prevRow.deuda + abonoSemanalVal;
+            debeEntregar = prevDeuda + abonoSemanalVal;
           }
         }
 
@@ -646,18 +651,22 @@ export function DebesClientPage({
               ? saved.adelSal 
               : defaultAdelSal);
 
-        let efectivo = debeEntregar - falla;
+        const netBaseForCash = (local.debeEntregar !== undefined)
+          ? (includeSalientesInDebe ? Math.max(0, debeEntregar - adelSal) : debeEntregar)
+          : (prevDeuda + realDebeEntregar);
+
+        let efectivo = netBaseForCash - falla;
         if (local.efectivo !== undefined) {
           efectivo = local.efectivo;
         } else if (saved?.efectivo !== undefined && saved?.debeEntregar === debeEntregar) {
           efectivo = saved.efectivo;
         } else {
-          efectivo = Math.max(0, debeEntregar - falla);
+          efectivo = Math.max(0, netBaseForCash - falla);
         }
 
         const total = efectivo + recuperado;
-        const diferencia = total - debeEntregar;
-        const defaultDeudaCalc = Math.max(0, debeEntregar - efectivo);
+        const diferencia = total - netBaseForCash;
+        const defaultDeudaCalc = Math.max(0, netBaseForCash - efectivo);
         const deuda = local.deuda !== undefined ? local.deuda : (saved?.deuda !== undefined ? saved.deuda : defaultDeudaCalc);
 
         const defaultComicion = Math.round(ventaVal * (comicionPercent / 100));
@@ -723,7 +732,7 @@ export function DebesClientPage({
         isSavedInDb: false,
       };
     });
-  }, [selectedPlaza, selectedLocalidad, selectedWeek, filteredPromotoras, loansByPromotora, savedSettlementsMap, overrides, loanPlans, loanPlansMap, realtime?.config]);
+  }, [selectedPlaza, selectedLocalidad, selectedWeek, filteredPromotoras, loansByPromotora, savedSettlementsMap, overrides, loanPlans, loanPlansMap, realtime?.config, liveConfig, initialConfig]);
 
   const totals = useMemo(() => {
     let debeEntregar = 0;
@@ -773,7 +782,9 @@ export function DebesClientPage({
     };
   }, [rows]);
 
-  const handleCellChange = (pId: string, field: keyof PromotoraSettlement, value: number, debeEntregar: number) => {
+  const includeSalientesInDebe = shouldIncludeAbonosSalientesInDebe(realtime?.config || liveConfig || initialConfig);
+
+  const handleCellChange = (pId: string, field: keyof PromotoraSettlement, value: number, debeEntregar: number, adelSal = 0) => {
     const safeValue = isNaN(value) ? 0 : Math.max(0, value);
     setOverrides(prev => {
       const currentOverrides = prev[pId] || {};
@@ -781,14 +792,17 @@ export function DebesClientPage({
         ...currentOverrides,
         [field]: safeValue,
       };
+      const effAdelSal = updatedOverrides.adelSal !== undefined ? updatedOverrides.adelSal : adelSal;
+      const netBase = includeSalientesInDebe ? Math.max(0, debeEntregar - effAdelSal) : debeEntregar;
 
       if (field === 'falla') {
-        updatedOverrides.efectivo = Math.max(0, debeEntregar - safeValue);
+        updatedOverrides.efectivo = Math.max(0, netBase - safeValue);
       } else if (field === 'efectivo') {
-        updatedOverrides.falla = Math.max(0, debeEntregar - safeValue);
+        updatedOverrides.falla = Math.max(0, netBase - safeValue);
       } else if (field === 'debeEntregar') {
         const currentFalla = updatedOverrides.falla !== undefined ? updatedOverrides.falla : (rows.find(r => r.promotoraId === pId)?.falla || 0);
-        updatedOverrides.efectivo = Math.max(0, safeValue - currentFalla);
+        const nextNetBase = includeSalientesInDebe ? Math.max(0, safeValue - effAdelSal) : safeValue;
+        updatedOverrides.efectivo = Math.max(0, nextNetBase - currentFalla);
       }
 
       if (field === 'comicionPercent') {
@@ -1104,7 +1118,12 @@ export function DebesClientPage({
                     <TableHead className="font-black text-left text-[9px] md:text-[10px] uppercase text-slate-700 py-2 px-3 h-9 min-w-[130px]">Grupo (Promotora)</TableHead>
                     <TableHead className="font-black text-center text-[9px] md:text-[10px] uppercase text-slate-700 py-2 px-1 h-9 min-w-[55px]">% Com</TableHead>
                     <TableHead className="font-black text-center text-[9px] md:text-[10px] uppercase text-slate-700 py-2 px-1 h-9 min-w-[55px]">% Sup</TableHead>
-                    <TableHead className="font-black text-center text-[9px] md:text-[10px] uppercase text-slate-700 py-2 px-1 h-9 min-w-[85px]">Debe Entregar</TableHead>
+                    <TableHead className="font-black text-center text-[9px] md:text-[10px] uppercase text-slate-700 py-2 px-1 h-9 min-w-[85px]">
+                      <div className="leading-tight">Debe Entregar</div>
+                      {includeSalientesInDebe && (
+                        <div className="text-[8px] font-bold text-slate-500 normal-case">(Bruto)</div>
+                      )}
+                    </TableHead>
                     <TableHead className="font-black text-center text-[9px] md:text-[10px] uppercase text-slate-700 py-2 px-1 h-9 min-w-[70px]">Falla</TableHead>
                     <TableHead className="font-black text-center text-[9px] md:text-[10px] uppercase text-slate-700 py-2 px-1 h-9 min-w-[75px]">Efectivo</TableHead>
                     <TableHead className="font-black text-center text-[9px] md:text-[10px] uppercase text-slate-700 py-2 px-1 h-9 min-w-[70px]">Recuperado</TableHead>
@@ -1173,7 +1192,7 @@ export function DebesClientPage({
                         <TableCell className="text-center py-2 px-1">
                           <DebesNumericInput
                             value={row.falla}
-                            onCommit={(nextVal) => handleCellChange(row.promotoraId, 'falla', nextVal, row.debeEntregar)}
+                            onCommit={(nextVal) => handleCellChange(row.promotoraId, 'falla', nextVal, row.debeEntregar, row.adelSal)}
                             placeholder="0"
                             disabled={isRowDisabled(row)}
                             className="h-7 w-[65px] px-0.5 text-xs text-center mx-auto rounded-lg font-semibold tracking-tighter border focus-visible:ring-red-500 disabled:opacity-85"
@@ -1184,7 +1203,7 @@ export function DebesClientPage({
                         <TableCell className="text-center py-2 px-1">
                           <DebesNumericInput
                             value={row.efectivo}
-                            onCommit={(nextVal) => handleCellChange(row.promotoraId, 'efectivo', nextVal, row.debeEntregar)}
+                            onCommit={(nextVal) => handleCellChange(row.promotoraId, 'efectivo', nextVal, row.debeEntregar, row.adelSal)}
                             placeholder="0"
                             disabled={isRowDisabled(row)}
                             className="h-7 w-[70px] px-0.5 text-xs text-center mx-auto rounded-lg font-semibold tracking-tighter border focus-visible:ring-emerald-500 disabled:opacity-85"

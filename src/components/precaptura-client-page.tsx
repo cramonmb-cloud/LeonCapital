@@ -14,7 +14,7 @@ import { useToast } from '@/hooks/use-toast';
 import { useRealtimeData } from '@/hooks/use-realtime-data';
 import { collection, query, where, doc, onSnapshot } from 'firebase/firestore';
 import { db } from '@/lib/firebase';
-import { cn, getSaturdayOfWeek, getMexicoNow, parseLocalDate, getLoanAbonoSalienteForWeek, getPaymentCollectionDate, calculateLoanAdelantoEntranteForWeek, calculateLoanRecuperadoForWeek, isLoanHiddenFromSheets } from '@/lib/utils';
+import { cn, getSaturdayOfWeek, getMexicoNow, parseLocalDate, getLoanAbonoSalienteForWeek, getPaymentCollectionDate, calculateLoanAdelantoEntranteForWeek, calculateLoanRecuperadoForWeek, isLoanHiddenFromSheets, shouldIncludeAbonosSalientesInDebe } from '@/lib/utils';
 import { getActiveOperationalWeekForPlaza, getClosureStartWeek, getMaxActiveOperationalWeekAcrossPlazas, getWeekSaturdayDate, toWeekStr } from '@/lib/closure-utils';
 import type { Client, LoanPlan, Loan, Plaza, Localidad, Promotora, AppConfig, Precaptura, PrecapturaRow, PrecapturaGasto, Personal, WeeklyClosure } from '@/lib/types';
 import { savePrecapturaAction, getGastoConceptsAction, saveGastoConceptAction } from '@/app/inicio/precaptura/actions';
@@ -60,6 +60,7 @@ const formatPercent = (val: number) => {
 interface PrecapturaTableRowProps {
   row: PrecapturaRow;
   index: number;
+  includeSalientesInDebe?: boolean;
   onCommit: (pId: string, updatedRow: PrecapturaRow) => void;
   onRegisterLiveValues?: (pId: string, getLiveRow: () => PrecapturaRow) => void;
   onUnregisterLiveValues?: (pId: string) => void;
@@ -68,6 +69,7 @@ interface PrecapturaTableRowProps {
 const PrecapturaTableRow = memo(function PrecapturaTableRow({
   row,
   index,
+  includeSalientesInDebe = false,
   onCommit,
   onRegisterLiveValues,
   onUnregisterLiveValues,
@@ -148,8 +150,11 @@ const PrecapturaTableRow = memo(function PrecapturaTableRow({
   const numVenta = parseFloat(ventaStr) || 0;
   const numSemanaExtra = parseFloat(semanaExtraStr) || 0;
 
-  const totalEntregar = row.debeEntregar - numFalla + numRecuperado;
-  const diferencia = totalEntregar - row.debeEntregar;
+  const netBase = includeSalientesInDebe
+    ? Math.max(0, row.debeEntregar - (row.adelantosSalientes || 0))
+    : row.debeEntregar;
+  const totalEntregar = netBase - numFalla + numRecuperado;
+  const diferencia = totalEntregar - netBase;
   const porcentajeFalla = row.debeEntregar > 0 ? (numFalla / row.debeEntregar) * 100 : 0;
   const comision = Math.round(numVenta * (numCom / 100));
   const supervision = Math.round(numVenta * (numSup / 100));
@@ -163,7 +168,10 @@ const PrecapturaTableRow = memo(function PrecapturaTableRow({
     const curVenta = parseFloat(valuesRef.current.ventaStr) || 0;
     const curAdelEnt = parseFloat(valuesRef.current.adelantosEntrantesStr) || 0;
     const curSemExt = parseFloat(valuesRef.current.semanaExtraStr) || 0;
-    const curTotalEntregar = row.debeEntregar - curFalla + curRec;
+    const curNetBase = includeSalientesInDebe
+      ? Math.max(0, row.debeEntregar - (row.adelantosSalientes || 0))
+      : row.debeEntregar;
+    const curTotalEntregar = curNetBase - curFalla + curRec;
 
     return {
       ...row,
@@ -175,12 +183,12 @@ const PrecapturaTableRow = memo(function PrecapturaTableRow({
       adelantosEntrantes: curAdelEnt,
       semanaExtra: curSemExt,
       totalEntregar: curTotalEntregar,
-      diferencia: curTotalEntregar - row.debeEntregar,
+      diferencia: curTotalEntregar - curNetBase,
       porcentajeFalla: row.debeEntregar > 0 ? (curFalla / row.debeEntregar) * 100 : 0,
       comision: Math.round(curVenta * (curCom / 100)),
       supervision: Math.round(curVenta * (curSup / 100)),
     };
-  }, [row]);
+  }, [row, includeSalientesInDebe]);
 
   // Register live getter for parent actions (e.g. Save, Export PDF)
   useEffect(() => {
@@ -405,6 +413,7 @@ const PrecapturaTableRow = memo(function PrecapturaTableRow({
   const p = prevProps.row;
   const n = nextProps.row;
   return (
+    prevProps.includeSalientesInDebe === nextProps.includeSalientesInDebe &&
     p.promotoraId === n.promotoraId &&
     p.promotoraName === n.promotoraName &&
     p.comicionPercent === n.comicionPercent &&
@@ -561,6 +570,8 @@ export function PrecapturaClientPage({
     },
     deps: [plazaPromotoraIds, selectedWeek]
   });
+
+  const includeSalientesInDebe = shouldIncludeAbonosSalientesInDebe(realtime?.config || liveConfig || initialConfig);
 
   const plazas = useMemo(() => realtime?.plazas || initialPlazas, [realtime?.plazas, initialPlazas]);
   const localidades = useMemo(() => realtime?.localidades || initialLocalidades, [realtime?.localidades, initialLocalidades]);
@@ -740,23 +751,27 @@ export function PrecapturaClientPage({
       const pLoans = loansByPromotora[pId] || [];
       const weekTime = week.getTime();
       let realDebeEntregar = 0;
+      let realGrossDebeEntregar = 0;
       let realAdelSal = 0;
       let realFalla = 0;
       let realEfectivo = 0;
       let realRecuperado = 0;
       let realAdelEnt = 0;
+      const activeCfg = realtime?.config || liveConfig || initialConfig;
+      const includeSalientesLocal = shouldIncludeAbonosSalientesInDebe(activeCfg);
 
       pLoans.forEach(loan => {
         if (isLoanHiddenFromSheets(loan)) return;
         const plan = loanPlans.find(lp => lp.id === loan.loanPlanId);
         if (!plan) return;
 
-        const breakdown = getLoanAbonoSalienteForWeek(loan, plan, week, realtime?.config);
+        const breakdown = getLoanAbonoSalienteForWeek(loan, plan, week, activeCfg);
         const targetWeekNumber = breakdown.targetWeekNumber;
 
         const expectedForLoan = breakdown.isActive ? breakdown.netDebe : 0;
         realDebeEntregar += expectedForLoan;
         if (breakdown.isActive) {
+          realGrossDebeEntregar += breakdown.expectedQuota;
           realAdelSal += breakdown.abonoSaliente;
         }
 
@@ -821,7 +836,8 @@ export function PrecapturaClientPage({
       });
 
       return {
-        abonoSemanal: realDebeEntregar,
+        abonoSemanal: includeSalientesLocal ? realGrossDebeEntregar : realDebeEntregar,
+        abonoSemanalNeto: realDebeEntregar,
         realAdelSal,
         realFalla,
         realEfectivo,
@@ -909,8 +925,11 @@ export function PrecapturaClientPage({
         }
 
         const effectiveFalla = (saved?.falla !== undefined) ? saved.falla : metrics.realFalla;
-        const effectiveEfectivo = (saved?.efectivo !== undefined) ? saved.efectivo : Math.max(0, currentDebeEntregar - effectiveFalla);
-        const currentDeuda = (saved?.deuda !== undefined) ? saved.deuda : Math.max(0, currentDebeEntregar - effectiveEfectivo);
+        const effNetBase = (saved?.debeEntregar !== undefined)
+          ? (includeSalientesInDebe ? Math.max(0, currentDebeEntregar - ((saved?.isClosed && saved?.adelSal !== undefined && saved.adelSal > 0) ? saved.adelSal : metrics.realAdelSal)) : currentDebeEntregar)
+          : (prevDeuda + metrics.abonoSemanalNeto);
+        const effectiveEfectivo = (saved?.efectivo !== undefined) ? saved.efectivo : Math.max(0, effNetBase - effectiveFalla);
+        const currentDeuda = (saved?.deuda !== undefined) ? saved.deuda : Math.max(0, effNetBase - effectiveEfectivo);
         prevDeuda = currentDeuda;
 
         if (weekStr === selectedWeek) {
@@ -933,7 +952,7 @@ export function PrecapturaClientPage({
     });
 
     return resultMap;
-  }, [selectedPlaza, selectedWeek, promotorasNeedingCalc, loansByPromotora, loanPlans, savedSettlements, realtime?.config]);
+  }, [selectedPlaza, selectedWeek, promotorasNeedingCalc, loansByPromotora, loanPlans, savedSettlements, realtime?.config, liveConfig, initialConfig]);
 
   // Combine Debes data + snapshot overrides to build table rows
   const tableRows: PrecapturaRow[] = useMemo(() => {
@@ -999,16 +1018,6 @@ export function PrecapturaClientPage({
         ? override.supervision 
         : Math.round(venta * (supervisionPercent / 100));
 
-      const totalEntregar = override.totalEntregar !== undefined
-        ? override.totalEntregar
-        : (debeEntregar - falla + recuperado);
-
-      const diferencia = override.diferencia !== undefined
-        ? override.diferencia
-        : (totalEntregar - debeEntregar);
-
-      const porcentajeFalla = debeEntregar > 0 ? (falla / debeEntregar) * 100 : 0;
-
       const adelantosEntrantes = override.adelantosEntrantes !== undefined 
         ? override.adelantosEntrantes 
         : debeData.adelEnt;
@@ -1016,6 +1025,20 @@ export function PrecapturaClientPage({
       const adelantosSalientes = override.adelantosSalientes !== undefined 
         ? override.adelantosSalientes 
         : debeData.adelSal;
+
+      const netBase = includeSalientesInDebe
+        ? Math.max(0, debeEntregar - adelantosSalientes)
+        : debeEntregar;
+
+      const totalEntregar = override.totalEntregar !== undefined
+        ? override.totalEntregar
+        : (netBase - falla + recuperado);
+
+      const diferencia = override.diferencia !== undefined
+        ? override.diferencia
+        : (totalEntregar - netBase);
+
+      const porcentajeFalla = debeEntregar > 0 ? (falla / debeEntregar) * 100 : 0;
 
       return {
         promotoraId: pId,
@@ -1036,7 +1059,7 @@ export function PrecapturaClientPage({
         semanaExtra,
       };
     });
-  }, [plazaPromotoras, rowsOverrides, computedDebesMap]);
+  }, [plazaPromotoras, rowsOverrides, computedDebesMap, includeSalientesInDebe]);
 
   // Compute table totals
   const totals = useMemo(() => {
@@ -1791,6 +1814,7 @@ export function PrecapturaClientPage({
                     key={row.promotoraId}
                     row={row}
                     index={index}
+                    includeSalientesInDebe={includeSalientesInDebe}
                     onCommit={handleRowCommit}
                     onRegisterLiveValues={handleRegisterLiveValues}
                     onUnregisterLiveValues={handleUnregisterLiveValues}
