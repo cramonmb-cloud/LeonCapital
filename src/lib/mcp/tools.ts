@@ -1,13 +1,17 @@
 import crypto from 'node:crypto';
 import { Server } from '@modelcontextprotocol/sdk/server/index.js';
 import { CallToolRequestSchema, ListToolsRequestSchema } from '@modelcontextprotocol/sdk/types.js';
-import { addDoc, collection, doc, getDoc, getDocs, query, updateDoc, where, writeBatch } from 'firebase/firestore';
+import { addDoc, collection, doc, documentId, getDoc, getDocs, query, updateDoc, where, writeBatch } from 'firebase/firestore';
 import { z } from 'zod';
 import { db } from '@/lib/firebase';
 import { registerPaymentAction, manualAdjustPaymentAction } from '@/app/inicio/actions';
 import { addGastoAction } from '@/app/inicio/gastos/actions';
-import { executePlazaClosureAction, reopenPlazaClosureAction } from '@/app/inicio/cierre-semanal/actions';
-import { summarizePlazaPendingAccumulation } from '@/lib/accumulation-utils';
+import {
+  accumulatePlazaPaymentsUntilWeekAction,
+  executePlazaClosureAction,
+  reopenPlazaClosureAction,
+} from '@/app/inicio/cierre-semanal/actions';
+import { inspectLoanPendingAccumulation, summarizePlazaPendingAccumulation } from '@/lib/accumulation-utils';
 import {
   addWeeksToWeekStr,
   formatWeekLabelDMY,
@@ -176,6 +180,13 @@ const registrarGastoSchema = z.object({
 });
 
 const cerrarSemanaSchema = z.object({
+  plaza: z.string().min(1),
+  semana: z.string().min(10),
+  idempotency_key: z.string().min(4).max(128),
+  confirmar: z.boolean(),
+});
+
+const acumularPagosSchema = z.object({
   plaza: z.string().min(1),
   semana: z.string().min(10),
   idempotency_key: z.string().min(4).max(128),
@@ -401,6 +412,24 @@ export const MCP_TOOLS_CATALOG = [
         idempotency_key: { type: 'string', minLength: 4, maxLength: 128 },
       },
       required: ['grupo', 'semana', 'concepto', 'importe', 'idempotency_key'],
+      additionalProperties: false,
+    },
+  },
+  {
+    name: 'acumular_pagos',
+    title: 'Acumular Pagos de Plaza',
+    description:
+      'Ejecuta exactamente la misma acumulación de pagos de Operación > Cierre Semanal para una plaza hasta la semana indicada (paso previo obligatorio antes de cerrar_semana cuando hay PAGOS_PENDIENTES_POR_ACUMULAR). Con confirmar=false (dry-run) no modifica nada y devuelve resumen previo con conteos, monto y si quedará lista para cerrar_semana. Con confirmar=true acumula en lotes, verifica pendientes restantes y deja registro en bitácora indicando MCP. Soporta idempotency_key sin duplicar abonos.',
+    annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: true },
+    inputSchema: {
+      type: 'object',
+      properties: {
+        plaza: { type: 'string', description: 'Nombre exacto de la plaza.' },
+        semana: { type: 'string', description: 'Fecha ISO hasta la que se acumula (YYYY-MM-DD).' },
+        idempotency_key: { type: 'string', minLength: 4, maxLength: 128, description: 'Llave única por operación.' },
+        confirmar: { type: 'boolean', description: 'false = resumen previo (dry-run) sin cambios; true = ejecutar acumulación real.' },
+      },
+      required: ['plaza', 'semana', 'idempotency_key', 'confirmar'],
       additionalProperties: false,
     },
   },
@@ -2764,6 +2793,312 @@ export async function handleRegistrarGasto(rawArgs: unknown, context: { clientIp
   });
 }
 
+export async function handleAcumularPagos(rawArgs: unknown, context: { clientIp: string; rateLimitKey: string }) {
+  const args = parseOrThrow(acumularPagosSchema, rawArgs);
+
+  const parseStrictWeekInput = (weekInput: string): string => {
+    const trimmed = String(weekInput || '').trim();
+    const match = trimmed.match(/^(\d{4})-(\d{2})-(\d{2})(?:$|T)/);
+    if (!match) {
+      throw new McpToolError('SEMANA_INVALIDA', `Fecha de semana inválida "${trimmed}". Usa formato ISO YYYY-MM-DD.`);
+    }
+    const y = Number(match[1]);
+    const m = Number(match[2]);
+    const d = Number(match[3]);
+    const check = new Date(Date.UTC(y, m - 1, d));
+    if (
+      isNaN(check.getTime()) ||
+      check.getUTCFullYear() !== y ||
+      check.getUTCMonth() !== m - 1 ||
+      check.getUTCDate() !== d
+    ) {
+      throw new McpToolError('SEMANA_INVALIDA', `La fecha "${trimmed}" no es una fecha de calendario válida.`);
+    }
+    return toWeekStr(trimmed);
+  };
+
+  const inspectAccumulationState = async () => {
+    const weekStr = parseStrictWeekInput(args.semana);
+    const { config, plazas, localidades, promotoras, loanPlans, closures } = await fetchMetadata();
+    const plazaObj = resolvePlazaExact(plazas, args.plaza);
+    const closureStartWeek = getClosureStartWeek(config);
+    const nowMx = getMexicoNow();
+    const calendarSatStr = toWeekStr(getSaturdayOfWeek(nowMx));
+    const maxClosableWeek = addWeeksToWeekStr(calendarSatStr, 1);
+
+    if (weekStr > maxClosableWeek) {
+      throw new McpToolError(
+        'SEMANA_INVALIDA',
+        `No se pueden acumular pagos para la semana futura ${weekStr} (${formatWeekLabelDMY(weekStr)}) en la plaza "${plazaObj.name}". Máximo permitido: ${maxClosableWeek} (${formatWeekLabelDMY(maxClosableWeek)}).`,
+        { plaza: plazaObj.name, semana_solicitada: weekStr, maximo_permitido: maxClosableWeek }
+      );
+    }
+
+    const plazaActiveWeekStr = getActiveOperationalWeekForPlaza(plazaObj.id, closures, nowMx, closureStartWeek);
+    if (weekStr > plazaActiveWeekStr) {
+      throw new McpToolError(
+        'SEMANA_INVALIDA',
+        `La semana ${weekStr} (${formatWeekLabelDMY(weekStr)}) es futura respecto a la semana activa de la plaza "${plazaObj.name}" (${plazaActiveWeekStr}, ${formatWeekLabelDMY(plazaActiveWeekStr)}). Primero debes cerrar la semana activa.`,
+        { plaza: plazaObj.name, semana_solicitada: weekStr, semana_activa_actual: plazaActiveWeekStr }
+      );
+    }
+
+    const plazaProms = getPlazaPromotorasScoped(plazaObj.id, localidades, promotoras);
+    const promById = new Map(plazaProms.map((p) => [p.id, p]));
+    const promIds = plazaProms.map((p) => p.id);
+    const loans = await fetchLoansForPromotoras(promIds);
+    const loanPlansMap = indexLoanPlans(loanPlans);
+    const penaltyThreshold = getExtraWeekThreshold(config);
+    const cutoffSat = getWeekSaturdayDate(weekStr);
+    const activePlazaSat = getWeekSaturdayDate(plazaActiveWeekStr);
+
+    let pendingLoansCount = 0;
+    let pendingPaymentsCount = 0;
+    let missingAssumedTotal = 0;
+    let unflaggedExistingTotal = 0;
+    let pendingAssumedAmount = 0;
+    let hasLaterPendingAtActiveWeek = false;
+    const omittedLoans: Loan[] = [];
+
+    for (const loan of loans) {
+      const plan = loanPlansMap.get(loan.loanPlanId);
+      if (!plan) {
+        if (
+          loan.status !== 'Paid Off' &&
+          loan.status !== 'Pagado desde CV' &&
+          loan.status !== 'Condonado' &&
+          getSaturdayOfWeek(loan.startDate).getTime() <= cutoffSat.getTime()
+        ) {
+          omittedLoans.push(loan);
+        }
+        continue;
+      }
+
+      const pending = inspectLoanPendingAccumulation(loan, plan, cutoffSat, penaltyThreshold, activePlazaSat);
+      if (pending) {
+        pendingLoansCount++;
+        pendingPaymentsCount += pending.totalPendingCount;
+        missingAssumedTotal += pending.missingAssumedCount;
+        unflaggedExistingTotal += pending.unflaggedExistingCount;
+        pendingAssumedAmount += pending.assumedAmount;
+      }
+
+      if (weekStr < plazaActiveWeekStr && !hasLaterPendingAtActiveWeek) {
+        const pendingAtActive = inspectLoanPendingAccumulation(
+          loan,
+          plan,
+          activePlazaSat,
+          penaltyThreshold,
+          activePlazaSat
+        );
+        if (pendingAtActive) {
+          const targetAtCutoff = pending?.currentWeekToFill ?? 0;
+          if (pendingAtActive.currentWeekToFill > targetAtCutoff) {
+            hasLaterPendingAtActiveWeek = true;
+          }
+        }
+      }
+    }
+
+    const omitidos: Array<{ loan_id: string; cliente: string; grupo: string; motivo: string }> = [];
+    if (omittedLoans.length > 0) {
+      const omittedClientIds = Array.from(new Set(omittedLoans.map((l) => l.clientId).filter(Boolean)));
+      const clientNamesById = new Map<string, string>();
+      for (let i = 0; i < omittedClientIds.length; i += 30) {
+        const chunk = omittedClientIds.slice(i, i + 30);
+        if (chunk.length === 0) continue;
+        const cSnap = await getDocs(query(collection(db, 'clients'), where(documentId(), 'in', chunk)));
+        cSnap.docs.forEach((d) => {
+          const data = d.data() as Client;
+          clientNamesById.set(d.id, data?.name || 'N/A');
+        });
+      }
+      for (const l of omittedLoans) {
+        omitidos.push({
+          loan_id: l.id,
+          cliente: clientNamesById.get(l.clientId) || l.clientId || 'N/A',
+          grupo: promById.get(l.promotoraId || '')?.name || l.promotoraId || 'N/A',
+          motivo: `Plan de préstamo no encontrado (${l.loanPlanId || 'sin plan'}). Se omite igual que en la interfaz.`,
+        });
+      }
+    }
+
+    const listaParaCerrarDespues = weekStr === plazaActiveWeekStr ? true : !hasLaterPendingAtActiveWeek;
+
+    return {
+      weekStr,
+      plazaObj,
+      plazaActiveWeekStr,
+      config,
+      promIds,
+      loanPlansMap,
+      cutoffSat,
+      activePlazaSat,
+      pendingLoansCount,
+      pendingPaymentsCount,
+      missingAssumedTotal,
+      unflaggedExistingTotal,
+      pendingAssumedAmount: roundMoney(pendingAssumedAmount),
+      listaParaCerrarDespues,
+      omitidos,
+    };
+  };
+
+  if (!args.confirmar) {
+    return runRateLimitedAuditOnly('acumular_pagos', args, args.idempotency_key, context, async () => {
+      const state = await inspectAccumulationState();
+      const yaAcumulado = state.pendingLoansCount === 0;
+      const mensaje = yaAcumulado
+        ? `Todos los pagos de "${state.plazaObj.name}" hasta el ${formatWeekLabelDMY(state.weekStr)} ya estaban acumulados.`
+        : `Resumen previo listo. Se acumularán ${state.pendingLoansCount} préstamo(s) (${state.missingAssumedTotal} abono(s) asumido(s) nuevo(s) y ${state.unflaggedExistingTotal} abono(s) existente(s) por marcar) por $${state.pendingAssumedAmount.toLocaleString('es-MX')}. Envía confirmar=true para ejecutar.`;
+
+      return {
+        ok: true,
+        dry_run: true,
+        confirmado: false,
+        plaza: state.plazaObj.name,
+        plaza_id: state.plazaObj.id,
+        semana: state.weekStr,
+        semana_activa_plaza: state.plazaActiveWeekStr,
+        ya_estaba_acumulado: yaAcumulado,
+        prestamos_a_acumular: state.pendingLoansCount,
+        abonos_a_acumular: state.pendingPaymentsCount,
+        abonos_asumidos_nuevos: state.missingAssumedTotal,
+        abonos_existentes_por_marcar: state.unflaggedExistingTotal,
+        monto_total_a_acumular: state.pendingAssumedAmount,
+        lista_para_cerrar_despues: state.listaParaCerrarDespues,
+        ...(state.omitidos.length > 0 ? { omitidos: state.omitidos } : {}),
+        mensaje,
+      };
+    });
+  }
+
+  return runWriteTool('acumular_pagos', args, args.idempotency_key, context, async () => {
+    const state = await inspectAccumulationState();
+    const completedAtIso = new Date().toISOString();
+
+    if (state.pendingLoansCount === 0) {
+      const bitacoraOk = await writeSystemBitacoraMcpEntry(
+        `ACUMULACIÓN DE PAGOS VÍA MCP — Plaza: ${state.plazaObj.name} (${state.plazaObj.id}) | Semana: ${state.weekStr} | Préstamos acumulados: 0 | Abonos asumidos acumulados: 0 | Abonos existentes marcados: 0 | Monto total acumulado: $0 | Pendientes restantes: 0 (ya estaba acumulado) | Fecha/Hora: ${completedAtIso} | IdempotencyKey: ${args.idempotency_key}.`
+      );
+      return {
+        ok: true,
+        plaza: state.plazaObj.name,
+        plaza_id: state.plazaObj.id,
+        semana: state.weekStr,
+        prestamos_acumulados: 0,
+        abonos_acumulados: 0,
+        abonos_existentes_marcados: 0,
+        monto_total_acumulado: 0,
+        pagos_pendientes_restantes: 0,
+        abonos_pendientes_restantes: 0,
+        lista_para_cerrar: state.listaParaCerrarDespues,
+        ...(state.omitidos.length > 0 ? { omitidos: state.omitidos } : {}),
+        fecha_hora: completedAtIso,
+        bitacora_registrada: bitacoraOk,
+        mensaje: `Todos los pagos hasta el ${formatWeekLabelDMY(state.weekStr)} ya estaban acumulados.`,
+      };
+    }
+
+    const MAX_CHUNKS = 25;
+    let totalLoansProcessed = 0;
+    let totalPaymentsAccumulated = 0;
+    let totalAccumulated = 0;
+    let prevRemaining = state.pendingLoansCount;
+    let lastMessage = '';
+
+    for (let iter = 0; iter < MAX_CHUNKS; iter++) {
+      const chunkRes = await accumulatePlazaPaymentsUntilWeekAction({
+        plazaId: state.plazaObj.id,
+        weekDate: state.weekStr,
+        userId: 'mcp',
+        maxLoansPerCall: 160,
+      });
+
+      if (!chunkRes.success) {
+        throw new McpToolError(
+          'ACCUMULATION_FAILED',
+          chunkRes.message || 'Error al acumular pagos de la plaza.',
+          {
+            plaza: state.plazaObj.name,
+            semana: state.weekStr,
+            progreso_parcial: {
+              prestamos_acumulados: totalLoansProcessed,
+              abonos_acumulados: totalPaymentsAccumulated,
+              monto_total_acumulado: roundMoney(totalAccumulated),
+              pendientes_reportados: chunkRes.remainingLoansCount,
+            },
+          }
+        );
+      }
+
+      totalLoansProcessed += Number(chunkRes.loansProcessed) || 0;
+      totalPaymentsAccumulated += Number(chunkRes.paymentsAccumulated) || 0;
+      totalAccumulated += Number(chunkRes.totalAccumulated) || 0;
+      lastMessage = chunkRes.message || lastMessage;
+
+      if (!chunkRes.hasMore) break;
+
+      if (chunkRes.loansProcessed === 0 && chunkRes.remainingLoansCount >= prevRemaining) {
+        throw new McpToolError(
+          'ACCUMULATION_FAILED',
+          `La acumulación se detuvo sin avanzar (${chunkRes.remainingLoansCount} préstamo(s) pendiente(s)).`,
+          {
+            plaza: state.plazaObj.name,
+            semana: state.weekStr,
+            progreso_parcial: {
+              prestamos_acumulados: totalLoansProcessed,
+              abonos_acumulados: totalPaymentsAccumulated,
+              monto_total_acumulado: roundMoney(totalAccumulated),
+            },
+          }
+        );
+      }
+      prevRemaining = chunkRes.remainingLoansCount;
+    }
+
+    // Re-verify remaining pending payments directly against Firestore
+    const loansAfter = await fetchLoansForPromotoras(state.promIds);
+    const remainingAfter = summarizePlazaPendingAccumulation(
+      loansAfter,
+      state.loanPlansMap,
+      state.cutoffSat,
+      state.config,
+      state.activePlazaSat
+    );
+    const finalCompletedAtIso = new Date().toISOString();
+    const roundedTotal = roundMoney(totalAccumulated);
+
+    const bitacoraOk = await writeSystemBitacoraMcpEntry(
+      `ACUMULACIÓN DE PAGOS VÍA MCP — Plaza: ${state.plazaObj.name} (${state.plazaObj.id}) | Semana: ${state.weekStr} | Préstamos acumulados: ${totalLoansProcessed} | Abonos asumidos acumulados: ${totalPaymentsAccumulated} | Abonos existentes marcados: ${state.unflaggedExistingTotal} | Monto total acumulado: $${roundedTotal.toLocaleString('es-MX')} | Pendientes restantes: ${remainingAfter.pendingLoansCount} | Fecha/Hora: ${finalCompletedAtIso} | IdempotencyKey: ${args.idempotency_key}.`
+    );
+
+    const readyToClose =
+      state.weekStr === state.plazaActiveWeekStr && remainingAfter.pendingLoansCount === 0;
+
+    return {
+      ok: true,
+      plaza: state.plazaObj.name,
+      plaza_id: state.plazaObj.id,
+      semana: state.weekStr,
+      prestamos_acumulados: totalLoansProcessed,
+      abonos_acumulados: totalPaymentsAccumulated,
+      abonos_existentes_marcados: state.unflaggedExistingTotal,
+      monto_total_acumulado: roundedTotal,
+      pagos_pendientes_restantes: remainingAfter.pendingLoansCount,
+      abonos_pendientes_restantes: remainingAfter.pendingPaymentsCount,
+      lista_para_cerrar: readyToClose,
+      ...(state.omitidos.length > 0 ? { omitidos: state.omitidos } : {}),
+      fecha_hora: finalCompletedAtIso,
+      bitacora_registrada: bitacoraOk,
+      mensaje:
+        remainingAfter.pendingLoansCount === 0
+          ? `Se acumularon ${totalLoansProcessed} préstamo(s) (${totalPaymentsAccumulated} abono(s) asumido(s) por $${roundedTotal.toLocaleString('es-MX')} y ${state.unflaggedExistingTotal} abono(s) existente(s) marcado(s)) hasta el ${formatWeekLabelDMY(state.weekStr)}. Sin pendientes restantes.`
+          : `${lastMessage} Quedan ${remainingAfter.pendingLoansCount} préstamo(s) pendiente(s) por acumular.`,
+    };
+  });
+}
+
 export async function handleCerrarSemana(rawArgs: unknown, context: { clientIp: string; rateLimitKey: string }) {
   const args = parseOrThrow(cerrarSemanaSchema, rawArgs);
 
@@ -3142,6 +3477,8 @@ export function createMcpServer(context: { clientIp: string; rateLimitKey: strin
           return await handleRegistrarRecuperado(args, context);
         case 'registrar_gasto':
           return await handleRegistrarGasto(args, context);
+        case 'acumular_pagos':
+          return await handleAcumularPagos(args, context);
         case 'cerrar_semana':
           return await handleCerrarSemana(args, context);
         case 'reabrir_semana':
