@@ -846,6 +846,22 @@ export function calculatePromotoraWeeklyDebeAndAbonosSalientes(
 }
 
 /**
+ * Normaliza nombres de personas (clientes / avales) para comparación consistente:
+ * - Quita acentos y diacríticos (ej. Ñ -> N, É -> E)
+ * - Convierte puntos, comas y demás puntuación en espacio (ej. "MA. PUEBLITO" === "MA PUEBLITO")
+ * - Colapsa espacios múltiples y recorta extremos en mayúsculas
+ */
+export function normalizePersonName(value?: string | null): string {
+  return String(value || '')
+    .normalize('NFD')
+    .replace(/[\u0300-\u036f]/g, '')
+    .toUpperCase()
+    .replace(/[^A-Z0-9\s]/g, ' ')
+    .replace(/\s+/g, ' ')
+    .trim();
+}
+
+/**
  * Formatea un número telefónico a solo 10 dígitos con formato "000 000 0000".
  * Elimina cualquier carácter no numérico y trunca a 10 dígitos.
  */

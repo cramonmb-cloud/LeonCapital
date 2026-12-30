@@ -60,7 +60,7 @@ import { IdScanner } from './id-scanner';
 import type { IdDataOutput } from '@/ai/flows/extract-id-data-flow';
 import { useAuth } from '@/hooks/use-auth';
 import { useRealtimeData } from '@/hooks/use-realtime-data';
-import { getCurrentLoanWeekNumber, parseEndorsement, getMexicoNow, getSaturdayOfWeek, getExtraWeekThreshold, doesLoanHavePenalty, formatPhoneNumber } from '@/lib/utils';
+import { getCurrentLoanWeekNumber, parseEndorsement, getMexicoNow, getSaturdayOfWeek, getExtraWeekThreshold, doesLoanHavePenalty, formatPhoneNumber, normalizePersonName } from '@/lib/utils';
 import {
   formatWeekLabelDMY,
   getActiveOperationalWeekForPlaza,
@@ -824,8 +824,11 @@ export function CreateLoanDialog({ clients, loanPlans, loans, plazas, localidade
     form.setValue('clientName', name);
     
     const trimmedName = name.trim();
-    // Check for exact match automatically (ignoring case, trimming whitespaces)
-    const exactMatch = clients.find(c => c.name.trim().toUpperCase() === trimmedName);
+    const normalizedInput = normalizePersonName(trimmedName);
+    // Check for exact match automatically (ignoring case, accents, periods/punctuation and extra spaces)
+    const exactMatch = normalizedInput
+      ? clients.find(c => normalizePersonName(c.name) === normalizedInput)
+      : undefined;
     if (exactMatch) {
         setSelectedClient(exactMatch);
         populateClientData(exactMatch);
@@ -835,9 +838,9 @@ export function CreateLoanDialog({ clients, loanPlans, loans, plazas, localidade
         setSelectedClient(null);
         setActiveLoanDetails(null);
 
-        if (trimmedName.length >= 2) {
+        if (normalizedInput.length >= 2) {
           const matches = clients
-            .filter((client) => client.name.trim().toUpperCase().includes(trimmedName))
+            .filter((client) => normalizePersonName(client.name).includes(normalizedInput))
             .slice(0, 15);
           setMatchingClients(matches);
         } else {
@@ -1180,9 +1183,11 @@ export function CreateLoanDialog({ clients, loanPlans, loans, plazas, localidade
             const nameUpper = data.name.toUpperCase();
             form.setValue('clientName', nameUpper);
             
-            const trimmedName = nameUpper.trim();
-            // Check for exact match with scanned name (ignoring case, trimming whitespaces)
-            const exactMatch = clients.find(c => c.name.trim().toUpperCase() === trimmedName);
+            const normalizedScanned = normalizePersonName(nameUpper);
+            // Check for exact match with scanned name (ignoring case, accents, periods/punctuation and extra spaces)
+            const exactMatch = normalizedScanned
+              ? clients.find(c => normalizePersonName(c.name) === normalizedScanned)
+              : undefined;
             if (exactMatch) {
                 selectClient(exactMatch);
                 return;

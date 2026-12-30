@@ -3,8 +3,18 @@
 import { useState, useMemo, useEffect, useDeferredValue } from 'react';
 import { 
   ChevronLeft, ChevronRight, ChevronsLeft, ChevronsRight, 
-  Search, ArrowUpAZ, ArrowDownZA, MapPin, Users 
+  Search, ArrowUpAZ, ArrowDownZA, MapPin, Users, Merge, X 
 } from 'lucide-react';
+import { Checkbox } from './ui/checkbox';
+import { Badge } from './ui/badge';
+import { useAuth } from '@/hooks/use-auth';
+import { useToast } from '@/hooks/use-toast';
+import { useRouter } from 'next/navigation';
+import {
+  DuplicateGroupsDialog,
+  MergeClientsModal,
+  detectDuplicateClientGroups,
+} from './merge-clients-dialog';
 import { Button } from '@/components/ui/button';
 import {
   Card,
@@ -48,6 +58,18 @@ export function ClientsClientPage({
   const [currentPage, setCurrentPage] = useState(1);
   const [pageSize, setPageSize] = useState<number | 'all'>(20);
   const [sortOrder, setSortOrder] = useState<'asc' | 'desc'>('asc');
+  const { appUser } = useAuth();
+  const { toast } = useToast();
+  const router = useRouter();
+
+  const isCristobalAdmin =
+    appUser?.role === 'admin' &&
+    (appUser?.username || '').trim().toUpperCase() === 'CRISTOBAL';
+
+  const [selectedIds, setSelectedIds] = useState<string[]>([]);
+  const [duplicatesDialogOpen, setDuplicatesDialogOpen] = useState(false);
+  const [mergeModalClients, setMergeModalClients] = useState<Client[]>([]);
+  const [mergeModalOpen, setMergeModalOpen] = useState(false);
 
   const { data } = useRealtimeData(
     {
@@ -160,6 +182,24 @@ export function ClientsClientPage({
 
   const toggleSortOrder = () => {
     setSortOrder((prev) => (prev === 'asc' ? 'desc' : 'asc'));
+  };
+
+  const duplicateGroups = useMemo(() => {
+    if (!isCristobalAdmin) return [];
+    return detectDuplicateClientGroups(clients, loanCountByClient);
+  }, [isCristobalAdmin, clients, loanCountByClient]);
+
+  const toggleSelectClient = (clientId: string) => {
+    setSelectedIds((prev) =>
+      prev.includes(clientId) ? prev.filter((id) => id !== clientId) : [...prev, clientId]
+    );
+  };
+
+  const openMergeForSelected = () => {
+    const picked = clients.filter((c) => selectedIds.includes(c.id));
+    if (picked.length < 2) return;
+    setMergeModalClients(picked);
+    setMergeModalOpen(true);
   };
 
   const renderPagination = (position: 'top' | 'bottom') => {
@@ -322,10 +362,28 @@ export function ClientsClientPage({
                 : `Un total de ${clients.length} clientes registrados.`}
             </CardDescription>
           </div>
+          {isCristobalAdmin && (
+            <Button
+              type="button"
+              variant="outline"
+              size="sm"
+              onClick={() => setDuplicatesDialogOpen(true)}
+              className="h-9 rounded-xl font-bold text-xs gap-2 self-start sm:self-auto"
+            >
+              <Merge className="h-3.5 w-3.5" />
+              <span>Posibles duplicados</span>
+              <Badge
+                variant={duplicateGroups.length > 0 ? 'default' : 'secondary'}
+                className="h-5 px-1.5 text-[10px] font-black"
+              >
+                {duplicateGroups.length}
+              </Badge>
+            </Button>
+          )}
         </CardHeader>
         <CardContent>
-          <div className="mb-4">
-            <div className="relative max-w-sm">
+          <div className="mb-4 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+            <div className="relative max-w-sm flex-1">
               <Search className="absolute left-3 top-1/2 -translate-y-1/2 h-4 w-4 text-slate-400" />
               <Input
                 placeholder="Buscar cliente por nombre, dirección, localidad o promotora..."
@@ -334,6 +392,34 @@ export function ClientsClientPage({
                 className="pl-9 uppercase text-xs font-bold rounded-xl"
               />
             </div>
+
+            {isCristobalAdmin && selectedIds.length > 0 && (
+              <div className="flex items-center gap-2 rounded-xl border border-primary/40 bg-primary/5 px-3 py-1.5">
+                <span className="text-xs font-bold text-foreground">
+                  {selectedIds.length} seleccionado{selectedIds.length === 1 ? '' : 's'}
+                </span>
+                <Button
+                  type="button"
+                  size="sm"
+                  disabled={selectedIds.length < 2}
+                  onClick={openMergeForSelected}
+                  className="h-7 text-[11px] font-bold gap-1"
+                >
+                  <Merge className="h-3.5 w-3.5" />
+                  Unificar seleccionados
+                </Button>
+                <Button
+                  type="button"
+                  variant="ghost"
+                  size="icon"
+                  onClick={() => setSelectedIds([])}
+                  className="h-7 w-7"
+                  title="Limpiar selección"
+                >
+                  <X className="h-3.5 w-3.5" />
+                </Button>
+              </div>
+            )}
           </div>
 
           {/* Paginación Superior */}
@@ -343,6 +429,11 @@ export function ClientsClientPage({
             <Table>
               <TableHeader className="bg-zinc-50 dark:bg-zinc-800/60 border-b border-border/60">
                 <TableRow>
+                  {isCristobalAdmin && (
+                    <TableHead className="w-10 py-2 text-center" title="Seleccionar para unificar">
+                      <Merge className="h-3.5 w-3.5 mx-auto text-muted-foreground" />
+                    </TableHead>
+                  )}
                   <TableHead className="font-extrabold text-[10px] uppercase py-2">
                     <button
                       type="button"
@@ -383,7 +474,16 @@ export function ClientsClientPage({
                   const activeInfo = clientLastActiveMap.get(client.id);
 
                   return (
-                    <TableRow key={client.id} className="hover:bg-zinc-50/80 dark:hover:bg-zinc-800/40">
+                    <TableRow key={client.id} className={cn('hover:bg-zinc-50/80 dark:hover:bg-zinc-800/40', isCristobalAdmin && selectedIds.includes(client.id) && 'bg-primary/5')}>
+                      {isCristobalAdmin && (
+                        <TableCell className="text-center py-2">
+                          <Checkbox
+                            checked={selectedIds.includes(client.id)}
+                            onCheckedChange={() => toggleSelectClient(client.id)}
+                            aria-label={`Seleccionar ${client.name} para unificar`}
+                          />
+                        </TableCell>
+                      )}
                       {/* Nombre y Avatar */}
                       <TableCell className="font-medium">
                         <div className="flex items-center gap-3">
@@ -466,7 +566,7 @@ export function ClientsClientPage({
                 {visibleClients.length === 0 && (
                   <TableRow>
                     <TableCell
-                      colSpan={7}
+                      colSpan={isCristobalAdmin ? 8 : 7}
                       className="h-24 text-center text-xs text-muted-foreground font-bold uppercase"
                     >
                       No se encontraron clientes que coincidan con la búsqueda.
@@ -481,6 +581,40 @@ export function ClientsClientPage({
           {renderPagination('bottom')}
         </CardContent>
       </Card>
+
+      {isCristobalAdmin && appUser && (
+        <>
+          <DuplicateGroupsDialog
+            open={duplicatesDialogOpen}
+            onOpenChange={setDuplicatesDialogOpen}
+            groups={duplicateGroups}
+            loanCountByClient={loanCountByClient}
+            clientLastActiveMap={clientLastActiveMap}
+            onSelectGroupToMerge={(groupClients) => {
+              setDuplicatesDialogOpen(false);
+              setMergeModalClients(groupClients);
+              setMergeModalOpen(true);
+            }}
+          />
+          <MergeClientsModal
+            open={mergeModalOpen}
+            onOpenChange={setMergeModalOpen}
+            clientsToMerge={mergeModalClients}
+            loanCountByClient={loanCountByClient}
+            clientLastActiveMap={clientLastActiveMap}
+            actorUserId={appUser.id}
+            onMerged={({ message }) => {
+              setSelectedIds([]);
+              setMergeModalClients([]);
+              toast({ title: 'Clientes unificados', description: message });
+              router.refresh();
+            }}
+            onError={(message) => {
+              toast({ variant: 'destructive', title: 'Error al unificar', description: message });
+            }}
+          />
+        </>
+      )}
     </div>
   );
 }

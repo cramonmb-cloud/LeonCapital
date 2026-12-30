@@ -5,7 +5,7 @@ import { collection, getDocs, writeBatch, doc, getDoc, addDoc, deleteDoc, setDoc
 import { revalidatePath, revalidateTag } from 'next/cache';
 import { CACHE_TAG_METADATA, CACHE_TAG_CLIENTS } from '@/lib/server-cache';
 import type { Plaza, Localidad, Promotora, AppUser, AppConfig, Loan, LoanPlan, Client, WalletTransaction, WhatsAppTemplates } from '@/lib/types';
-import { getCurrentLoanWeekNumber, parseLocalDate } from '@/lib/utils';
+import { getCurrentLoanWeekNumber, parseLocalDate, normalizePersonName } from '@/lib/utils';
 import {
     generateMcpApiKey,
     getMcpKeyPrefix,
@@ -968,10 +968,10 @@ export async function mergeDuplicateClientsAction() {
         const clientsSnap = await getDocs(collection(db, 'clients'));
         const clients = clientsSnap.docs.map(doc => ({ id: doc.id, ...doc.data() } as Client));
 
-        // Group clients by normalized name
+        // Group clients by canonical normalized name (ignores accents, periods e.g. "MA." === "MA", extra spaces)
         const groups: Record<string, Client[]> = {};
         clients.forEach(client => {
-            const normalizedName = (client.name || '').trim().toUpperCase();
+            const normalizedName = normalizePersonName(client.name);
             if (!normalizedName) return;
             if (!groups[normalizedName]) {
                 groups[normalizedName] = [];

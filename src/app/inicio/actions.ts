@@ -6,7 +6,7 @@ import { db } from '@/lib/firebase';
 import { revalidatePath, revalidateTag } from 'next/cache';
 import { getLoanPlan, getClient, getLoan, getAppConfig } from '@/lib/firestore-data';
 import { CACHE_TAG_CLIENTS, CACHE_TAG_CLOSURES, getCachedClients } from '@/lib/server-cache';
-import { getSaturdayOfWeek, getMexicoNow, getCurrentLoanWeekNumber, parseLocalDate, getExtraWeekThreshold, doesLoanHavePenalty, getPaymentCollectionDate } from '@/lib/utils';
+import { getSaturdayOfWeek, getMexicoNow, getCurrentLoanWeekNumber, parseLocalDate, getExtraWeekThreshold, doesLoanHavePenalty, getPaymentCollectionDate, normalizePersonName } from '@/lib/utils';
 import { computePromotoraWeekMetrics, getPreviousSaturdayStr } from '@/lib/settlement-calculator';
 import {
     buildPromotoraToPlazaMap,
@@ -81,32 +81,36 @@ export async function createLoanAction(input: CreateLoanInput) {
 
         if (!clientId) {
             const clientNameNormalized = input.client.name.trim().toUpperCase();
+            const clientNameKey = normalizePersonName(clientNameNormalized);
             const clientsRef = collection(db, 'clients');
             
-            // Search for client with same name (exact matching uppercase)
+            // Search for client with same name (exact uppercase fast path)
             const q = query(clientsRef, where('name', '==', clientNameNormalized));
             const querySnapshot = await getDocs(q);
             
             let matchedClientDocId: string | null = null;
+            let matchedExistingName: string | null = null;
             if (!querySnapshot.empty) {
                 matchedClientDocId = querySnapshot.docs[0].id;
-            } else {
-                // Use cached clients directory for trailing/leading space fallback
+                matchedExistingName = (querySnapshot.docs[0].data() as Client).name || clientNameNormalized;
+            } else if (clientNameKey) {
+                // Canonical fallback: ignores accents, periods (e.g. "MA." === "MA"), punctuation and extra spaces
                 cachedClientsList = await getCachedClients();
-                const matchedClient = cachedClientsList.find(c => (c.name || '').trim().toUpperCase() === clientNameNormalized);
+                const matchedClient = cachedClientsList.find(c => normalizePersonName(c.name) === clientNameKey);
                 if (matchedClient) {
                     matchedClientDocId = matchedClient.id;
+                    matchedExistingName = matchedClient.name || clientNameNormalized;
                 }
             }
 
             if (matchedClientDocId) {
                 clientId = matchedClientDocId;
-                // Synchronize the existing client information
+                // Synchronize the existing client information (preserving canonical existing display name)
                 const clientRef = doc(db, 'clients', clientId);
                 const { id, ...updateData } = input.client;
                 await updateDoc(clientRef, {
                     ...updateData,
-                    name: clientNameNormalized
+                    name: matchedExistingName || clientNameNormalized
                 });
                 clientsMutated = true;
             } else {

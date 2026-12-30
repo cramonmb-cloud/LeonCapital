@@ -1,15 +1,20 @@
 import crypto from 'node:crypto';
 import { Server } from '@modelcontextprotocol/sdk/server/index.js';
 import { CallToolRequestSchema, ListToolsRequestSchema } from '@modelcontextprotocol/sdk/types.js';
-import { addDoc, collection, doc, getDocs, query, updateDoc, where, writeBatch } from 'firebase/firestore';
+import { addDoc, collection, doc, getDoc, getDocs, query, updateDoc, where, writeBatch } from 'firebase/firestore';
 import { z } from 'zod';
 import { db } from '@/lib/firebase';
 import { registerPaymentAction, manualAdjustPaymentAction } from '@/app/inicio/actions';
 import { addGastoAction } from '@/app/inicio/gastos/actions';
+import { executePlazaClosureAction, reopenPlazaClosureAction } from '@/app/inicio/cierre-semanal/actions';
+import { summarizePlazaPendingAccumulation } from '@/lib/accumulation-utils';
 import {
   addWeeksToWeekStr,
+  formatWeekLabelDMY,
   getActiveOperationalWeekForPlaza,
   getClosureStartWeek,
+  getLaterClosedWeeksForPlaza,
+  getPreviousOpenWeeksForPlaza,
   getWeekSaturdayDate,
   isPlazaClosedInClosure,
   toWeekStr,
@@ -25,7 +30,19 @@ import {
 } from '@/lib/weekly-sheet-pdf';
 import { buildDebeConsolidatedDoc } from '@/lib/debe-sheet-pdf';
 import { buildDeterminacionFondosDoc } from '@/lib/determinacion-fondos-pdf';
-import type { Client, Loan, LoanPlan, Localidad, Plaza, PrecapturaGasto, Promotora, PromotoraSettlement } from '@/lib/types';
+import type {
+  Client,
+  Loan,
+  LoanPlan,
+  Localidad,
+  Plaza,
+  Precaptura,
+  PrecapturaGasto,
+  PrecapturaRow,
+  Promotora,
+  PromotoraSettlement,
+  WeeklyClosure,
+} from '@/lib/types';
 import {
   calculatePromotoraWeeklyDebeAndAbonosSalientes,
   calculateWeeklyQuota,
@@ -36,6 +53,7 @@ import {
   getPaymentCollectionDate,
   getSaturdayOfWeek,
   isLoanHiddenFromSheets,
+  normalizePersonName,
   parseEndorsement,
   parseLocalDate,
 } from '@/lib/utils';
@@ -155,6 +173,20 @@ const registrarGastoSchema = z.object({
   detalle: z.string().optional().default(''),
   plaza: z.string().optional(),
   idempotency_key: z.string().min(4).max(128),
+});
+
+const cerrarSemanaSchema = z.object({
+  plaza: z.string().min(1),
+  semana: z.string().min(10),
+  idempotency_key: z.string().min(4).max(128),
+  confirmar: z.boolean(),
+});
+
+const reabrirSemanaSchema = z.object({
+  plaza: z.string().min(1),
+  semana: z.string().min(10),
+  idempotency_key: z.string().min(4).max(128),
+  confirmar: z.boolean(),
 });
 
 const personJsonSchema = (includeEmail: boolean) => ({
@@ -372,6 +404,42 @@ export const MCP_TOOLS_CATALOG = [
       additionalProperties: false,
     },
   },
+  {
+    name: 'cerrar_semana',
+    title: 'Cerrar Semana de Plaza',
+    description:
+      'Cierra la semana operativa activa de una plaza usando exactamente la misma lógica, validaciones y cálculos de congelación que Operación > Cierre Semanal. Con confirmar=false (dry-run) no cierra nada y devuelve un resumen previo con totales. Con confirmar=true cierra, avanza la semana activa y deja registro en bitácora indicando MCP. Soporta idempotency_key sin doble cierre.',
+    annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: true },
+    inputSchema: {
+      type: 'object',
+      properties: {
+        plaza: { type: 'string', description: 'Nombre exacto de la plaza.' },
+        semana: { type: 'string', description: 'Fecha ISO de la semana a cerrar (YYYY-MM-DD).' },
+        idempotency_key: { type: 'string', minLength: 4, maxLength: 128, description: 'Llave única por operación.' },
+        confirmar: { type: 'boolean', description: 'false = resumen previo (dry-run) sin cambios; true = ejecutar cierre real.' },
+      },
+      required: ['plaza', 'semana', 'idempotency_key', 'confirmar'],
+      additionalProperties: false,
+    },
+  },
+  {
+    name: 'reabrir_semana',
+    title: 'Reabrir Semana de Plaza',
+    description:
+      'Reabre únicamente la semana cerrada más reciente de una plaza usando la misma lógica que Cierre Semanal, solo si la semana activa actual no tiene préstamos capturados ni movimientos registrados (si los tiene, devuelve error SEMANA_ACTIVA_CON_MOVIMIENTOS y nunca borra nada). Con confirmar=false devuelve resumen previo y viabilidad; con confirmar=true reabre y deja registro en bitácora indicando MCP.',
+    annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: true },
+    inputSchema: {
+      type: 'object',
+      properties: {
+        plaza: { type: 'string', description: 'Nombre exacto de la plaza.' },
+        semana: { type: 'string', description: 'Fecha ISO de la semana cerrada a reabrir (YYYY-MM-DD).' },
+        idempotency_key: { type: 'string', minLength: 4, maxLength: 128, description: 'Llave única por operación.' },
+        confirmar: { type: 'boolean', description: 'false = resumen previo y viabilidad sin cambios; true = ejecutar reapertura real.' },
+      },
+      required: ['plaza', 'semana', 'idempotency_key', 'confirmar'],
+      additionalProperties: false,
+    },
+  },
 ] as const;
 
 function formatEndorsementString(aval: {
@@ -442,6 +510,19 @@ function resolvePlaza(plazas: Plaza[], queryVal: string): Plaza {
     });
   }
   throw new McpToolError('PLAZA_NOT_FOUND', `No se encontró la plaza "${queryVal}".`);
+}
+
+function resolvePlazaExact(plazas: Plaza[], queryVal: string): Plaza {
+  const clean = String(queryVal || '').trim();
+  const norm = normalizeText(clean);
+  if (!norm) {
+    throw new McpToolError('PLAZA_NO_EXISTE', 'Debes especificar el nombre exacto de la plaza.');
+  }
+  const exact = plazas.find((p) => normalizeText(p.name) === norm);
+  if (exact) return exact;
+  throw new McpToolError('PLAZA_NO_EXISTE', `La plaza "${clean}" no existe. Verifica el nombre exacto.`, {
+    plazas_disponibles: plazas.map((p) => p.name).sort((a, b) => a.localeCompare(b, 'es')),
+  });
 }
 
 function resolveGroup(
@@ -667,9 +748,335 @@ async function runWriteTool(
   }
 }
 
+async function runRateLimitedAuditOnly(
+  toolName: string,
+  params: Record<string, unknown>,
+  idempotencyKey: string,
+  context: { clientIp: string; rateLimitKey: string },
+  handler: () => Promise<Record<string, unknown>>
+) {
+  const startedAt = Date.now();
+  const rl = checkMcpRateLimit(`write:${context.rateLimitKey}`, 20, 60_000);
+  if (!rl.ok) {
+    const err = new McpToolError(
+      'RATE_LIMIT_EXCEEDED',
+      `Límite de solicitudes excedido. Reintenta en ${rl.retryAfterSec}s.`,
+      { retry_after_sec: rl.retryAfterSec }
+    );
+    await writeMcpAuditLog({
+      tool: toolName,
+      params,
+      ok: false,
+      errorCode: err.code,
+      errorMessage: err.message,
+      idempotencyKey,
+      clientIp: context.clientIp,
+      durationMs: Date.now() - startedAt,
+    });
+    return formatMcpError(err);
+  }
+
+  try {
+    const result = await handler();
+    await writeMcpAuditLog({
+      tool: toolName,
+      params,
+      ok: true,
+      result,
+      idempotencyKey,
+      replayed: false,
+      clientIp: context.clientIp,
+      durationMs: Date.now() - startedAt,
+    });
+    return formatMcpSuccess(result);
+  } catch (err) {
+    const errorCode = err instanceof McpToolError ? err.code : 'INTERNAL_ERROR';
+    const errorMessage = err instanceof Error ? err.message : 'Error interno.';
+    await writeMcpAuditLog({
+      tool: toolName,
+      params,
+      ok: false,
+      errorCode,
+      errorMessage,
+      idempotencyKey,
+      clientIp: context.clientIp,
+      durationMs: Date.now() - startedAt,
+    });
+    return formatMcpError(err);
+  }
+}
+
+function sanitizeLivePrecapturaRowForClosure(rawPrecapturaRow?: Partial<PrecapturaRow> | null) {
+  if (!rawPrecapturaRow) return undefined;
+  return {
+    ...rawPrecapturaRow,
+    falla: undefined,
+    debeEntregar: undefined,
+    adelantosEntrantes: undefined,
+    adelantosSalientes: undefined,
+    recuperado: undefined,
+    totalEntregar: undefined,
+    diferencia: undefined,
+    venta:
+      rawPrecapturaRow.venta !== undefined && Number(rawPrecapturaRow.venta) > 0
+        ? rawPrecapturaRow.venta
+        : undefined,
+  };
+}
+
+function sanitizeLiveSavedSettlementForClosure(curSettlement?: PromotoraSettlement | null) {
+  if (!curSettlement) return undefined;
+  return {
+    ...curSettlement,
+    isClosed: false,
+    debeEntregar: undefined,
+    falla: undefined,
+    adelEnt: undefined,
+    adelSal: undefined,
+    recuperado: undefined,
+    efectivo: undefined,
+    total: undefined,
+    diferencia: undefined,
+    deuda: undefined,
+    venta:
+      curSettlement.venta !== undefined && Number(curSettlement.venta) > 0
+        ? curSettlement.venta
+        : undefined,
+  };
+}
+
+async function fetchLoansForPromotoras(promIds: string[]): Promise<Loan[]> {
+  const uniqueIds = Array.from(new Set(promIds.filter(Boolean)));
+  if (uniqueIds.length === 0) return [];
+  const loans: Loan[] = [];
+  for (let i = 0; i < uniqueIds.length; i += 30) {
+    const chunk = uniqueIds.slice(i, i + 30);
+    const snap = await getDocs(query(collection(db, 'loans'), where('promotoraId', 'in', chunk)));
+    snap.docs.forEach((d) => loans.push(normalizeLoan(d.id, d.data())));
+  }
+  return loans;
+}
+
+function getPlazaPromotorasScoped(plazaId: string, localidades: Localidad[], promotoras: Promotora[]) {
+  const locIds = new Set(localidades.filter((l) => l.plazaId === plazaId).map((l) => l.id));
+  return promotoras
+    .filter((p) => locIds.has(p.localidadId))
+    .sort((a, b) => (a.name || '').localeCompare(b.name || '', 'es'));
+}
+
+async function computePlazaClosureTotalsAndPending(params: {
+  plazaObj: Plaza;
+  weekStr: string;
+  config: any;
+  localidades: Localidad[];
+  promotoras: Promotora[];
+  loanPlans: LoanPlan[];
+}) {
+  const { plazaObj, weekStr, config, localidades, promotoras, loanPlans } = params;
+  const plazaProms = getPlazaPromotorasScoped(plazaObj.id, localidades, promotoras);
+  const promIds = plazaProms.map((p) => p.id);
+  const prevWeekStr = getPreviousSaturdayStr(weekStr);
+
+  const [loans, precapturaSnap, curSetSnap, prevSetSnap] = await Promise.all([
+    fetchLoansForPromotoras(promIds),
+    getDoc(doc(db, 'precapturas', `${plazaObj.id}_${weekStr}`)),
+    getDocs(query(collection(db, 'promotoraSettlements'), where('weekDate', '==', weekStr))),
+    getDocs(query(collection(db, 'promotoraSettlements'), where('weekDate', '==', prevWeekStr))),
+  ]);
+
+  const curSetMap = new Map<string, PromotoraSettlement>();
+  curSetSnap.docs.forEach((d) => {
+    const data = d.data() as PromotoraSettlement;
+    if (data.promotoraId) curSetMap.set(data.promotoraId, data);
+  });
+  const prevSetMap = new Map<string, PromotoraSettlement>();
+  prevSetSnap.docs.forEach((d) => {
+    const data = d.data() as PromotoraSettlement;
+    if (data.promotoraId) prevSetMap.set(data.promotoraId, data);
+  });
+
+  const loanPlansMap = indexLoanPlans(loanPlans);
+  const targetCutoffSat = getWeekSaturdayDate(weekStr);
+  const pendingAccumulation = summarizePlazaPendingAccumulation(loans, loanPlansMap, targetCutoffSat, config);
+  const precapturaData = precapturaSnap.exists() ? (precapturaSnap.data() as Precaptura) : null;
+  const nowRef = getMexicoNow();
+
+  let venta = 0;
+  let fallos = 0;
+  let recuperados = 0;
+  let adelantos = 0;
+  let debe = 0;
+
+  for (const prom of plazaProms) {
+    const pLoans = loans.filter((l) => l.promotoraId === prom.id);
+    const computed = computePromotoraWeekMetrics({
+      promotoraId: prom.id,
+      promotoraName: prom.name,
+      targetWeekStr: weekStr,
+      loans: [],
+      promotoraLoans: pLoans,
+      loanPlans,
+      loanPlansMap,
+      nowRef,
+      config,
+      prevSettlement: prevSetMap.get(prom.id) || null,
+      precapturaRow: sanitizeLivePrecapturaRowForClosure(precapturaData?.rows?.[prom.id]),
+      savedSettlement: sanitizeLiveSavedSettlementForClosure(curSetMap.get(prom.id) || null),
+    });
+    venta += Number(computed.venta) || 0;
+    fallos += Number(computed.falla) || 0;
+    recuperados += Number(computed.recuperado) || 0;
+    adelantos += Number(computed.adelEnt) || 0;
+    debe += Number(computed.debeEntregar) || 0;
+  }
+
+  return {
+    totalPromotoras: plazaProms.length,
+    pendingAccumulation,
+    totales: {
+      venta: roundMoney(venta),
+      fallos: roundMoney(fallos),
+      recuperados: roundMoney(recuperados),
+      adelantos: roundMoney(adelantos),
+      debe: roundMoney(debe),
+    },
+  };
+}
+
+async function inspectActiveWeekMovementsForPlaza(params: {
+  plazaObj: Plaza;
+  activeWeekStr: string;
+  localidades: Localidad[];
+  promotoras: Promotora[];
+}) {
+  const { plazaObj, activeWeekStr, localidades, promotoras } = params;
+  const plazaProms = getPlazaPromotorasScoped(plazaObj.id, localidades, promotoras);
+  const promById = new Map(plazaProms.map((p) => [p.id, p]));
+  const promIds = plazaProms.map((p) => p.id);
+
+  const [loans, precapturaSnap] = await Promise.all([
+    fetchLoansForPromotoras(promIds),
+    getDoc(doc(db, 'precapturas', `${plazaObj.id}_${activeWeekStr}`)),
+  ]);
+
+  const prestamosMuestra: Array<{ loan_id: string; grupo: string; monto: number; fecha_inicio: string }> = [];
+  let prestamosCount = 0;
+
+  const pagosMuestra: Array<{ loan_id: string; grupo: string; semana_numero: number; monto: number; tipo: string; fecha: string }> = [];
+  let pagosCount = 0;
+
+  for (const loan of loans) {
+    const groupName = promById.get(loan.promotoraId || '')?.name || loan.promotoraId || '';
+    if (toWeekStr(loan.startDate) === activeWeekStr) {
+      prestamosCount++;
+      if (prestamosMuestra.length < 5) {
+        prestamosMuestra.push({
+          loan_id: loan.id,
+          grupo: groupName,
+          monto: roundMoney(loan.amount),
+          fecha_inicio: toWeekStr(loan.startDate),
+        });
+      }
+    }
+
+    for (const p of loan.payments || []) {
+      if (p.isReverted || p.paymentType === 'assumed') continue;
+      const paymentWeek = p.registeredWeekDate
+        ? toWeekStr(p.registeredWeekDate)
+        : p.date
+          ? toWeekStr(getPaymentCollectionDate(p))
+          : '';
+      if (paymentWeek === activeWeekStr) {
+        pagosCount++;
+        if (pagosMuestra.length < 5) {
+          pagosMuestra.push({
+            loan_id: loan.id,
+            grupo: groupName,
+            semana_numero: Number(p.weekNumber) || 0,
+            monto: roundMoney(Number(p.amount) || 0),
+            tipo: String(p.paymentType || 'regular'),
+            fecha: paymentWeek,
+          });
+        }
+      }
+    }
+  }
+
+  const precapturaData = precapturaSnap.exists() ? (precapturaSnap.data() as Precaptura) : null;
+  const gastos = Array.isArray(precapturaData?.gastos) ? precapturaData!.gastos! : [];
+  const gastosMuestra = gastos.slice(0, 5).map((g) => ({
+    id: g.id,
+    concepto: g.concepto,
+    importe: roundMoney(Number(g.importe) || 0),
+  }));
+
+  const totalMovimientos = prestamosCount + pagosCount + gastos.length;
+  return {
+    totalMovimientos,
+    prestamosCount,
+    pagosCount,
+    gastosCount: gastos.length,
+    detalle: {
+      prestamos_capturados: prestamosCount,
+      pagos_registrados: pagosCount,
+      gastos_registrados: gastos.length,
+      ...(prestamosMuestra.length > 0 ? { muestras_prestamos: prestamosMuestra } : {}),
+      ...(pagosMuestra.length > 0 ? { muestras_pagos: pagosMuestra } : {}),
+      ...(gastosMuestra.length > 0 ? { muestras_gastos: gastosMuestra } : {}),
+    },
+  };
+}
+
+function simulateActiveWeekAfterClosureChange(
+  plazaId: string,
+  weekStr: string,
+  closures: WeeklyClosure[],
+  closureStartWeek: string,
+  mode: 'close' | 'reopen'
+): string {
+  const simulated = closures.map((c) => {
+    const cKey = /^\d{4}-\d{2}-\d{2}$/.test(c?.weekDate || c?.id || '')
+      ? c.weekDate || c.id
+      : toWeekStr(c.weekDate || c.id);
+    if (cKey !== weekStr) return c;
+    const prevIds = Array.isArray(c.closedPlazaIds) ? c.closedPlazaIds : [];
+    if (mode === 'close') {
+      return { ...c, closedPlazaIds: Array.from(new Set([...prevIds, plazaId])) };
+    }
+    return { ...c, isGlobalClosed: false, closedPlazaIds: prevIds.filter((id) => id !== plazaId) };
+  });
+
+  if (mode === 'close' && !simulated.some((c) => toWeekStr(c.weekDate || c.id) === weekStr)) {
+    simulated.push({
+      id: weekStr,
+      weekDate: weekStr,
+      isGlobalClosed: false,
+      closedPlazaIds: [plazaId],
+    });
+  }
+
+  return getActiveOperationalWeekForPlaza(plazaId, simulated, getMexicoNow(), closureStartWeek);
+}
+
+async function writeSystemBitacoraMcpEntry(description: string): Promise<boolean> {
+  try {
+    await addDoc(collection(db, 'walletTransactions'), {
+      type: 'credit',
+      amount: 0,
+      date: new Date(),
+      description,
+      userId: 'mcp',
+    });
+    return true;
+  } catch (err) {
+    console.error('Failed to write MCP bitácora entry:', err);
+    return false;
+  }
+}
+
 export async function handleBuscarCliente(rawArgs: unknown) {
   const { nombre, incluir_liquidados, page, limit } = parseOrThrow(buscarClienteSchema, rawArgs);
-  const cleanQuery = normalizeText(nombre);
+  const cleanQuery = normalizePersonName(nombre);
   const [{ config, plazas, localidades, promotoras, loanPlans, closures }, clientsSnap, loansSnap] =
     await Promise.all([
       fetchMetadata(),
@@ -689,10 +1096,10 @@ export async function handleBuscarCliente(rawArgs: unknown) {
   const allLoans = loansSnap.docs.map((d) => normalizeLoan(d.id, d.data()));
 
   const matched = allClients
-    .filter((c) => normalizeText(c.name).includes(cleanQuery))
+    .filter((c) => normalizePersonName(c.name).includes(cleanQuery))
     .sort((a, b) => {
-      const na = normalizeText(a.name);
-      const nb = normalizeText(b.name);
+      const na = normalizePersonName(a.name);
+      const nb = normalizePersonName(b.name);
       const ra = na === cleanQuery ? 0 : na.startsWith(cleanQuery) ? 1 : 2;
       const rb = nb === cleanQuery ? 0 : nb.startsWith(cleanQuery) ? 1 : 2;
       return ra - rb || na.localeCompare(nb, 'es');
@@ -2029,9 +2436,9 @@ export async function handleCapturarPrestamo(rawArgs: unknown, context: { client
     const allClients: Client[] = clientsSnap.docs.map((d) => ({ id: d.id, ...(d.data() as Omit<Client, 'id'>) }));
     const allLoans = loansSnap.docs.map((d) => normalizeLoan(d.id, d.data()));
 
-    const clientNameNorm = normalizeText(args.cliente.nombre);
-    const avalNameNorm = normalizeText(args.aval.nombre);
-    const existingClient = allClients.find((c) => normalizeText(c.name) === clientNameNorm);
+    const clientNameNorm = normalizePersonName(args.cliente.nombre);
+    const avalNameNorm = normalizePersonName(args.aval.nombre);
+    const existingClient = allClients.find((c) => normalizePersonName(c.name) === clientNameNorm);
     const endorsementStr = formatEndorsementString(args.aval);
 
     const maxGuarantorClients = Number(config?.maxGuarantorClients) || 0;
@@ -2042,7 +2449,7 @@ export async function handleCapturarPrestamo(rawArgs: unknown, context: { client
       if (l.status !== 'Active' && l.status !== 'Overdue') continue;
       const c = allClients.find((cl) => cl.id === l.clientId);
       if (!c?.endorsement) continue;
-      if (normalizeText(parseEndorsement(c.endorsement).name) === avalNameNorm) {
+      if (normalizePersonName(parseEndorsement(c.endorsement).name) === avalNameNorm) {
         backedClientIds.add(c.id);
         backedDetails.push({ cliente: c.name, prestamo_id: l.id, estado: STATUS_ES[l.status] });
       }
@@ -2357,6 +2764,350 @@ export async function handleRegistrarGasto(rawArgs: unknown, context: { clientIp
   });
 }
 
+export async function handleCerrarSemana(rawArgs: unknown, context: { clientIp: string; rateLimitKey: string }) {
+  const args = parseOrThrow(cerrarSemanaSchema, rawArgs);
+
+  const executeValidationAndPreview = async () => {
+    const weekStr = normalizeWeekInput(args.semana);
+    const { config, plazas, localidades, promotoras, loanPlans, closures } = await fetchMetadata();
+    const plazaObj = resolvePlazaExact(plazas, args.plaza);
+    const closureStartWeek = getClosureStartWeek(config);
+    const nowMx = getMexicoNow();
+    const calendarSatStr = toWeekStr(getSaturdayOfWeek(nowMx));
+    const maxClosableWeek = addWeeksToWeekStr(calendarSatStr, 1);
+
+    const closureForWeek = closures.find((c) => toWeekStr(c.weekDate || c.id) === weekStr);
+    if (isPlazaClosedInClosure(closureForWeek, plazaObj.id)) {
+      throw new McpToolError(
+        'SEMANA_YA_CERRADA',
+        `La semana ${weekStr} (${formatWeekLabelDMY(weekStr)}) ya se encuentra cerrada para la plaza "${plazaObj.name}". No se realizó ningún cambio.`,
+        { plaza: plazaObj.name, semana: weekStr, estado: 'CERRADA' }
+      );
+    }
+
+    const activeWeekStr = getActiveOperationalWeekForPlaza(plazaObj.id, closures, nowMx, closureStartWeek);
+    if (weekStr !== activeWeekStr) {
+      const openPrevious = getPreviousOpenWeeksForPlaza(plazaObj.id, weekStr, closures, closureStartWeek);
+      let message: string;
+      if (weekStr > maxClosableWeek) {
+        message = `No se puede cerrar la semana futura ${weekStr} (${formatWeekLabelDMY(weekStr)}) para la plaza "${plazaObj.name}". La semana activa actual es ${activeWeekStr} (${formatWeekLabelDMY(activeWeekStr)}) y el máximo permitido es ${maxClosableWeek}.`;
+      } else if (weekStr > activeWeekStr) {
+        message = `La semana ${weekStr} (${formatWeekLabelDMY(weekStr)}) no es la semana activa de la plaza "${plazaObj.name}". Debes cerrar primero la semana activa ${activeWeekStr} (${formatWeekLabelDMY(activeWeekStr)}).`;
+      } else {
+        message = `La semana ${weekStr} (${formatWeekLabelDMY(weekStr)}) no es la semana activa actual de la plaza "${plazaObj.name}". La semana activa actual es ${activeWeekStr} (${formatWeekLabelDMY(activeWeekStr)}).`;
+      }
+      throw new McpToolError('SEMANA_NO_ES_LA_ACTIVA', message, {
+        plaza: plazaObj.name,
+        semana_solicitada: weekStr,
+        semana_activa_actual: activeWeekStr,
+        maximo_permitido: maxClosableWeek,
+        ...(openPrevious.length > 0 ? { semanas_anteriores_abiertas: openPrevious } : {}),
+      });
+    }
+
+    const summary = await computePlazaClosureTotalsAndPending({
+      plazaObj,
+      weekStr,
+      config,
+      localidades,
+      promotoras,
+      loanPlans,
+    });
+    const nextActiveWeekStr = simulateActiveWeekAfterClosureChange(
+      plazaObj.id,
+      weekStr,
+      closures,
+      closureStartWeek,
+      'close'
+    );
+
+    return { weekStr, plazaObj, localidades, promotoras, closures, closureStartWeek, summary, nextActiveWeekStr };
+  };
+
+  if (!args.confirmar) {
+    return runRateLimitedAuditOnly('cerrar_semana', args, args.idempotency_key, context, async () => {
+      const { weekStr, plazaObj, summary, nextActiveWeekStr } = await executeValidationAndPreview();
+      const pending = summary.pendingAccumulation;
+      const viable = pending.pendingLoansCount === 0;
+      const bloqueo = viable
+        ? null
+        : {
+            codigo: 'PAGOS_PENDIENTES_POR_ACUMULAR',
+            mensaje: `No se puede cerrar la semana ${formatWeekLabelDMY(weekStr)} para "${plazaObj.name}" porque aún tiene ${pending.pendingLoansCount} préstamo(s) (${pending.pendingPaymentsCount} abono(s)) sin acumular hasta esa fecha. Acumula primero los pagos de la plaza desde la interfaz.`,
+          };
+
+      return {
+        ok: true,
+        dry_run: true,
+        confirmado: false,
+        viable,
+        bloqueo,
+        plaza: plazaObj.name,
+        plaza_id: plazaObj.id,
+        semana_a_cerrar: weekStr,
+        semana_siguiente_activa: nextActiveWeekStr,
+        venta: summary.totales.venta,
+        fallos: summary.totales.fallos,
+        recuperados: summary.totales.recuperados,
+        adelantos: summary.totales.adelantos,
+        debe: summary.totales.debe,
+        totales: summary.totales,
+        total_grupos: summary.totalPromotoras,
+        pagos_pendientes_por_acumular: {
+          prestamos: pending.pendingLoansCount,
+          abonos: pending.pendingPaymentsCount,
+        },
+        mensaje: viable
+          ? `Resumen previo listo. Envía confirmar=true para cerrar la semana ${weekStr} de "${plazaObj.name}".`
+          : bloqueo!.mensaje,
+      };
+    });
+  }
+
+  return runWriteTool('cerrar_semana', args, args.idempotency_key, context, async () => {
+    const { weekStr, plazaObj, localidades, promotoras, closures, closureStartWeek, summary } =
+      await executeValidationAndPreview();
+    const pending = summary.pendingAccumulation;
+    if (pending.pendingLoansCount > 0) {
+      throw new McpToolError(
+        'PAGOS_PENDIENTES_POR_ACUMULAR',
+        `No se puede cerrar la semana ${formatWeekLabelDMY(weekStr)} para la plaza "${plazaObj.name}" porque aún tiene ${pending.pendingLoansCount} préstamo(s) (${pending.pendingPaymentsCount} abono(s)) sin acumular hasta esa fecha. Acumula primero los pagos de la plaza.`,
+        {
+          plaza: plazaObj.name,
+          semana: weekStr,
+          prestamos_pendientes: pending.pendingLoansCount,
+          abonos_pendientes: pending.pendingPaymentsCount,
+        }
+      );
+    }
+
+    const closeResult = await executePlazaClosureAction({
+      plazaId: plazaObj.id,
+      weekDate: weekStr,
+      username: 'MCP',
+    });
+    if (!closeResult.success) {
+      throw new McpToolError('CLOSURE_FAILED', closeResult.message || 'No se pudo cerrar la semana.');
+    }
+
+    // Read frozen settlement totals persisted by executePlazaClosureAction
+    const plazaPromIds = new Set(getPlazaPromotorasScoped(plazaObj.id, localidades, promotoras).map((p) => p.id));
+    let frozenTotals = summary.totales;
+    try {
+      const frozenSnap = await getDocs(
+        query(collection(db, 'promotoraSettlements'), where('weekDate', '==', weekStr))
+      );
+      let venta = 0;
+      let fallos = 0;
+      let recuperados = 0;
+      let adelantos = 0;
+      let debe = 0;
+      let matched = 0;
+      frozenSnap.docs.forEach((d) => {
+        const s = d.data() as PromotoraSettlement;
+        if (!plazaPromIds.has(s.promotoraId)) return;
+        matched++;
+        venta += Number(s.venta) || 0;
+        fallos += Number(s.falla) || 0;
+        recuperados += Number(s.recuperado) || 0;
+        adelantos += Number(s.adelEnt) || 0;
+        debe += Number(s.debeEntregar) || 0;
+      });
+      if (matched > 0) {
+        frozenTotals = {
+          venta: roundMoney(venta),
+          fallos: roundMoney(fallos),
+          recuperados: roundMoney(recuperados),
+          adelantos: roundMoney(adelantos),
+          debe: roundMoney(debe),
+        };
+      }
+    } catch (readErr) {
+      console.error('Failed to re-read frozen settlement totals after MCP closure:', readErr);
+    }
+
+    const closedAtIso = new Date().toISOString();
+    const newActiveWeekStr = simulateActiveWeekAfterClosureChange(
+      plazaObj.id,
+      weekStr,
+      closures,
+      closureStartWeek,
+      'close'
+    );
+    const bitacoraOk = await writeSystemBitacoraMcpEntry(
+      `CIERRE SEMANAL VÍA MCP — Plaza: ${plazaObj.name} (${plazaObj.id}) | Semana cerrada: ${weekStr} | Nueva semana activa: ${newActiveWeekStr} | Venta: $${frozenTotals.venta.toLocaleString('es-MX')} | Fallos: $${frozenTotals.fallos.toLocaleString('es-MX')} | Recuperados: $${frozenTotals.recuperados.toLocaleString('es-MX')} | Adelantos: $${frozenTotals.adelantos.toLocaleString('es-MX')} | Debe: $${frozenTotals.debe.toLocaleString('es-MX')} | Fecha/Hora: ${closedAtIso} | IdempotencyKey: ${args.idempotency_key}.`
+    );
+
+    return {
+      ok: true,
+      plaza: plazaObj.name,
+      plaza_id: plazaObj.id,
+      semana_cerrada: weekStr,
+      estado: 'CERRADA',
+      semana_activa_nueva: newActiveWeekStr,
+      fecha_hora_cierre: closedAtIso,
+      venta: frozenTotals.venta,
+      fallos: frozenTotals.fallos,
+      recuperados: frozenTotals.recuperados,
+      adelantos: frozenTotals.adelantos,
+      debe: frozenTotals.debe,
+      totales: frozenTotals,
+      bitacora_registrada: bitacoraOk,
+      mensaje: closeResult.message,
+    };
+  });
+}
+
+export async function handleReabrirSemana(rawArgs: unknown, context: { clientIp: string; rateLimitKey: string }) {
+  const args = parseOrThrow(reabrirSemanaSchema, rawArgs);
+
+  const inspectReopenState = async () => {
+    const weekStr = normalizeWeekInput(args.semana);
+    const { config, plazas, localidades, promotoras, closures } = await fetchMetadata();
+    const plazaObj = resolvePlazaExact(plazas, args.plaza);
+    const closureStartWeek = getClosureStartWeek(config);
+    const nowMx = getMexicoNow();
+
+    const closureForWeek = closures.find((c) => toWeekStr(c.weekDate || c.id) === weekStr);
+    if (!isPlazaClosedInClosure(closureForWeek, plazaObj.id)) {
+      throw new McpToolError(
+        'SEMANA_NO_CERRADA',
+        `La semana ${weekStr} (${formatWeekLabelDMY(weekStr)}) no está cerrada para la plaza "${plazaObj.name}". No hay nada que reabrir.`,
+        { plaza: plazaObj.name, semana: weekStr, estado: 'ABIERTA' }
+      );
+    }
+
+    const activeWeekStr = getActiveOperationalWeekForPlaza(plazaObj.id, closures, nowMx, closureStartWeek);
+    const laterClosed = getLaterClosedWeeksForPlaza(plazaObj.id, weekStr, closures);
+    const latestClosed = laterClosed.length > 0 ? laterClosed[laterClosed.length - 1] : weekStr;
+
+    if (laterClosed.length > 0) {
+      return {
+        weekStr,
+        plazaObj,
+        closures,
+        closureStartWeek,
+        activeWeekStr,
+        viable: false,
+        bloqueo: {
+          codigo: 'SEMANA_NO_ES_LA_MAS_RECIENTE',
+          mensaje: `Solo se puede reabrir la semana cerrada más reciente de la plaza "${plazaObj.name}". Existen semanas posteriores cerradas (${laterClosed.map(formatWeekLabelDMY).join(', ')}). Reabre primero desde la semana ${latestClosed} (${formatWeekLabelDMY(latestClosed)}).`,
+        },
+        movimientos: null,
+        laterClosed,
+        latestClosed,
+      };
+    }
+
+    const checkWeekStr = activeWeekStr > weekStr ? activeWeekStr : addWeeksToWeekStr(weekStr, 1);
+    const movements = await inspectActiveWeekMovementsForPlaza({
+      plazaObj,
+      activeWeekStr: checkWeekStr,
+      localidades,
+      promotoras,
+    });
+
+    if (movements.totalMovimientos > 0) {
+      return {
+        weekStr,
+        plazaObj,
+        closures,
+        closureStartWeek,
+        activeWeekStr: checkWeekStr,
+        viable: false,
+        bloqueo: {
+          codigo: 'SEMANA_ACTIVA_CON_MOVIMIENTOS',
+          mensaje: `No se puede reabrir la semana ${weekStr} (${formatWeekLabelDMY(weekStr)}) porque la semana activa actual ${checkWeekStr} (${formatWeekLabelDMY(checkWeekStr)}) tiene ${movements.prestamosCount} préstamo(s) capturado(s), ${movements.pagosCount} pago(s)/movimiento(s) y ${movements.gastosCount} gasto(s) registrado(s). Primero hay que mover o borrar esos movimientos desde la interfaz web; el servidor MCP nunca borra movimientos automáticamente.`,
+        },
+        movimientos: movements.detalle,
+        laterClosed: [],
+        latestClosed: weekStr,
+      };
+    }
+
+    return {
+      weekStr,
+      plazaObj,
+      closures,
+      closureStartWeek,
+      activeWeekStr: checkWeekStr,
+      viable: true,
+      bloqueo: null,
+      movimientos: movements.detalle,
+      laterClosed: [],
+      latestClosed: weekStr,
+    };
+  };
+
+  if (!args.confirmar) {
+    return runRateLimitedAuditOnly('reabrir_semana', args, args.idempotency_key, context, async () => {
+      const state = await inspectReopenState();
+      return {
+        ok: true,
+        dry_run: true,
+        confirmado: false,
+        plaza: state.plazaObj.name,
+        plaza_id: state.plazaObj.id,
+        semana_a_reabrir: state.weekStr,
+        semana_activa_actual: state.activeWeekStr,
+        viable: state.viable,
+        bloqueo: state.bloqueo,
+        ...(state.movimientos ? { detalle_movimientos: state.movimientos } : {}),
+        ...(state.laterClosed.length > 0 ? { semanas_posteriores_cerradas: state.laterClosed } : {}),
+        mensaje: state.viable
+          ? `La reapertura es viable. Envía confirmar=true para reabrir la semana ${state.weekStr} de "${state.plazaObj.name}".`
+          : state.bloqueo!.mensaje,
+      };
+    });
+  }
+
+  return runWriteTool('reabrir_semana', args, args.idempotency_key, context, async () => {
+    const state = await inspectReopenState();
+    if (!state.viable && state.bloqueo) {
+      throw new McpToolError(state.bloqueo.codigo, state.bloqueo.mensaje, {
+        plaza: state.plazaObj.name,
+        semana_a_reabrir: state.weekStr,
+        semana_activa_actual: state.activeWeekStr,
+        ...(state.movimientos ? { detalle_movimientos: state.movimientos } : {}),
+        ...(state.laterClosed.length > 0 ? { semanas_posteriores_cerradas: state.laterClosed } : {}),
+      });
+    }
+
+    const reopenResult = await reopenPlazaClosureAction({
+      plazaId: state.plazaObj.id,
+      weekDate: state.weekStr,
+      username: 'MCP',
+    });
+    if (!reopenResult.success) {
+      throw new McpToolError('REOPEN_FAILED', reopenResult.message || 'No se pudo reabrir la semana.');
+    }
+
+    const reopenedAtIso = new Date().toISOString();
+    const newActiveWeekStr = simulateActiveWeekAfterClosureChange(
+      state.plazaObj.id,
+      state.weekStr,
+      state.closures,
+      state.closureStartWeek,
+      'reopen'
+    );
+    const bitacoraOk = await writeSystemBitacoraMcpEntry(
+      `REAPERTURA SEMANAL VÍA MCP — Plaza: ${state.plazaObj.name} (${state.plazaObj.id}) | Semana reabierta: ${state.weekStr} | Semana activa: ${newActiveWeekStr} | Semana activa previa: ${state.activeWeekStr} | Fecha/Hora: ${reopenedAtIso} | IdempotencyKey: ${args.idempotency_key}.`
+    );
+
+    return {
+      ok: true,
+      plaza: state.plazaObj.name,
+      plaza_id: state.plazaObj.id,
+      semana_reabierta: state.weekStr,
+      estado: 'ABIERTA',
+      semana_activa: newActiveWeekStr,
+      fecha_hora_reapertura: reopenedAtIso,
+      bitacora_registrada: bitacoraOk,
+      mensaje: reopenResult.message,
+    };
+  });
+}
+
 export function createMcpServer(context: { clientIp: string; rateLimitKey: string }): Server {
   const server = new Server(
     { name: 'credicontrol-mcp', version: '1.0.0' },
@@ -2391,6 +3142,10 @@ export function createMcpServer(context: { clientIp: string; rateLimitKey: strin
           return await handleRegistrarRecuperado(args, context);
         case 'registrar_gasto':
           return await handleRegistrarGasto(args, context);
+        case 'cerrar_semana':
+          return await handleCerrarSemana(args, context);
+        case 'reabrir_semana':
+          return await handleReabrirSemana(args, context);
         default:
           throw new McpToolError('TOOL_NOT_FOUND', `Herramienta desconocida: "${toolName}".`);
       }
